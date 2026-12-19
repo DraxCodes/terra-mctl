@@ -27,8 +27,9 @@ use crate::config::{AppConfig, ProjectionMode, StyleTheme};
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
 use crate::feeds::{
-    request_aggregated_weather, request_aircraft_enrichment, request_street_labels, spawn_feeds,
-    SelectedTarget, SharedTelemetry, TelemetryState,
+    request_aggregated_weather, request_aircraft_enrichment, request_local_radar,
+    request_regional_weather, request_street_labels, spawn_feeds, SelectedTarget, SharedTelemetry,
+    TelemetryState,
 };
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
@@ -361,6 +362,27 @@ impl TerraApp {
                 }
             }
         }
+        let mut clicked_regional_wx: Option<(String, f64, f64)> = None;
+        if self.config.layers.weather_badges {
+            let pts: &[crate::feeds::weather::RegionalWeatherPoint] =
+                if self.camera.altitude_km() > 7_500.0 {
+                    &tele.global_weather.zone_badges
+                } else {
+                    &tele.regional_weather
+                };
+            for pt in pts {
+                let g = geodetic_to_world_vec3(pt.lat_deg, pt.lon_deg, 1_500.0);
+                let f = geodetic_to_flat_vec2(pt.lat_deg, pt.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::WeatherPoint);
+                        clicked_regional_wx = Some((pt.name.clone(), pt.lat_deg, pt.lon_deg));
+                    }
+                }
+            }
+        }
         if self.config.layers.internet_outages {
             for o in &tele.internet_outages {
                 let g = geodetic_to_world_vec3(o.lat_deg, o.lon_deg, 5_000.0);
@@ -537,6 +559,11 @@ impl TerraApp {
                 SelectedTarget::WeatherStation(ref icao) => {
                     if let Some(st) = tele.weather_stations.iter().find(|s| &s.icao_id == icao) {
                         fetch_wx = Some((format!("{} ({})", st.name, st.icao_id), st.lat_deg, st.lon_deg));
+                    }
+                }
+                SelectedTarget::WeatherPoint => {
+                    if let Some(rw) = clicked_regional_wx {
+                        fetch_wx = Some(rw);
                     }
                 }
                 _ => {}
@@ -717,11 +744,32 @@ impl TerraApp {
         );
 
         // Progressive zoom-in street detail via tile-cached Photon reverse geocoder (< 250 km altitude)
-        if self.config.layers.street_detail && self.camera.altitude_km() < 250.0 {
+        let cam_alt_km = self.camera.altitude_km();
+        if self.config.layers.street_detail && cam_alt_km < 250.0 {
             request_street_labels(
                 self.telemetry.clone(),
                 self.camera.lat_deg,
                 self.camera.lon_deg,
+                self.config.relay_url.clone(),
+            );
+        }
+
+        // High-res z=5 local Doppler radar patch when zoomed in (< 2,200 km)
+        if self.config.layers.weather_radar && cam_alt_km < 2_200.0 {
+            request_local_radar(
+                self.telemetry.clone(),
+                self.camera.lat_deg,
+                self.camera.lon_deg,
+            );
+        }
+
+        // Zoom-adaptive Regional / City / Local-Area / Pinpoint weather badges & auto-aggregation
+        if self.config.layers.weather_badges && cam_alt_km <= 7_500.0 {
+            request_regional_weather(
+                self.telemetry.clone(),
+                self.camera.lat_deg,
+                self.camera.lon_deg,
+                cam_alt_km,
                 self.config.relay_url.clone(),
             );
         }
@@ -1176,14 +1224,30 @@ pub fn render_headless_screenshot(
     let telemetry = Arc::new(std::sync::Mutex::new(TelemetryState::new()));
     if wait_live_secs > 0 {
         spawn_feeds(telemetry.clone(), &config);
+        if config.layers.weather_badges && config.initial_altitude_km <= 7_500.0 {
+            request_regional_weather(
+                telemetry.clone(),
+                config.initial_lat_deg,
+                config.initial_lon_deg,
+                config.initial_altitude_km,
+                config.relay_url.clone(),
+            );
+        }
         log::info!(
-            "Waiting {wait_live_secs}s for live API telemetry (Space, Ocean, Seismic, Disasters, ADS-B, AIS, Aurora, DSN, Lightning)..."
+            "Waiting {wait_live_secs}s for live API telemetry (Space, Ocean, Seismic, Disasters, ADS-B, AIS, Aurora, Weather/Radar, DSN, Lightning)..."
         );
         // Tick elapsed_sec so live lightning arrivals get fresh timestamps
         for step in 0..(wait_live_secs * 5) {
             std::thread::sleep(std::time::Duration::from_millis(200));
             if let Ok(mut g) = telemetry.lock() {
                 g.elapsed_sec = step as f32 * 0.2;
+            }
+            if config.layers.weather_radar && config.initial_altitude_km < 2_200.0 {
+                request_local_radar(
+                    telemetry.clone(),
+                    config.initial_lat_deg,
+                    config.initial_lon_deg,
+                );
             }
         }
     }
@@ -1193,6 +1257,15 @@ pub fn render_headless_screenshot(
     if let Ok(mut tele) = telemetry.lock() {
         tele.elapsed_sec = final_sec;
         tele.propagate_satellites(utc_now);
+        log::info!(
+            "Live weather/radar snapshot: global_wx={}, global_radar_v={}, local_radar={}, regional_wx={}, metars={}, news={}",
+            tele.global_weather.valid,
+            tele.global_radar.version,
+            tele.local_radar.valid,
+            tele.regional_weather.len(),
+            tele.weather_stations.len(),
+            tele.news_items.len(),
+        );
         log::info!(
             "Live telemetry snapshot: sats={}, launches={}, aircraft={}, ships={}, buoys={} (DART={}), argo={}, gliders={}, quakes={}, lightning={}, warnings={}, events={}, outages={}, gpsjam={}, dsn={}, aurora_max={}% (Kp={:.1}, SW={:?}km/s, XRAY={}, R{}S{}G{})",
             tele.satellites.len(),

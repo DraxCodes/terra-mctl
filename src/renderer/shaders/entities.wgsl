@@ -25,6 +25,7 @@
 //  23 = Fishing Vessel (emerald-lime trawler hull #4EFF9A)
 //  24 = Live Surface Weather Station (METAR circle + flight category color)
 //  25 = Geolocated News / Military Dispatch (broadcast diamond: gold #FFD86B or crimson #FF6E54)
+//  26 = Animated Live Wind Streamline Particle (sleek tapered directional wind streak)
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -104,6 +105,7 @@ fn vs_entity(
     else if (inst.kind == 5u || inst.kind == 8u || inst.kind == 17u) { z_flat = 0.0036; }
     else if (inst.kind == 1u) { z_flat = 0.0038; }
     else if (inst.kind == 0u) { z_flat = 0.0044; }
+    else if (inst.kind == 26u) { z_flat = 0.0026; }
     else if (inst.kind >= 10u) { z_flat = 0.0052; }
     else if (inst.kind == 2u || inst.kind == 3u || inst.kind == 6u) { z_flat = 0.0058; }
 
@@ -141,7 +143,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
     var fill_mask = 0.0;
     var outline_mask = 0.0;
 
-    if (in.kind == 0u) {
+    switch (in.kind) {
+    case 0u: {
         // Aircraft: swept-wing directional dart (#F5DF79 — semantic gold preserved even in Matrix!)
         let rp = rot2d(p, in.param0);
         let tip_y = 0.72 - abs(rp.x) * 1.12;
@@ -151,7 +154,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         outline_mask = smoothstep(0.24, 0.06, d_shape);
         fill_col = hex_rgb(245.0, 223.0, 121.0) * 0.80;
         if (theme == 1) { fill_col = hex_rgb(255.0, 224.0, 130.0) * 0.80; }
-    } else if (in.kind == 1u) {
+    }
+    case 1u: {
         // Ship: pointed bow, flat stern hull (#39EED0)
         let rp = rot2d(p, in.param0);
         let bow = rp.y - (0.76 - abs(rp.x) * 1.45);
@@ -162,7 +166,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         outline_mask = smoothstep(0.24, 0.06, d_hull);
         fill_col = hex_rgb(57.0, 238.0, 208.0) * 0.74;
         if (theme == 1) { fill_col = hex_rgb(255.0, 162.0, 72.0) * 0.75; }
-    } else if (in.kind == 2u) {
+    }
+    case 2u: {
         // Satellite: central body + horizontal solar bars, color-coded by mission category (param1)
         let body = abs(p.x) + abs(p.y) - 0.30;
         let wings = max(abs(p.y) - 0.12, max(abs(p.x) - 0.82, 0.28 - abs(p.x)));
@@ -178,7 +183,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         else if (cat == 6) { fill_col = hex_rgb(255.0, 214.0, 108.0) * 0.82; } // GNSS (gold)
         else if (cat == 7) { fill_col = hex_rgb(92.0, 244.0, 162.0) * 0.82; }  // Earth Obs (mint)
         else if (theme >= 3) { fill_col = hex_rgb(192.0, 222.0, 252.0) * 0.68; }
-    } else if (in.kind == 3u) {
+    }
+    case 3u: {
         // ISS / Priority Station: double solar-array truss silhouette + pulsing target ring
         let pulse = 0.85 + 0.15 * sin(time * 3.8);
         let truss = max(abs(p.y) - 0.07, abs(p.x) - 0.56);
@@ -192,14 +198,16 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         outline_mask = smoothstep(0.16, 0.045, d_all);
         fill_col = hex_rgb(255.0, 241.0, 166.0) * 1.45 * pulse;
         if (theme == 5) { fill_col = hex_rgb(255.0, 136.0, 186.0) * 1.48 * pulse; }
-    } else if (in.kind == 4u) {
+    }
+    case 4u: {
         // Cable Landing Station: hollow circle
         let d_ring = abs(r - 0.56) - 0.16;
         fill_mask = smoothstep(0.10, -0.06, d_ring) * 0.55;
         outline_mask = smoothstep(0.24, 0.10, d_ring) * 0.40;
         fill_col = hex_rgb(37.0, 218.0, 177.0) * 0.55;
         if (theme == 3 || theme == 4) { fill_col = hex_rgb(73.0, 202.0, 255.0) * 0.58; }
-    } else if (in.kind == 5u) {
+    }
+    case 5u: {
         // Tier-1 IXP Hub: diamond + center dot
         let d_diam = abs((abs(p.x) + abs(p.y)) - 0.68) - 0.09;
         let d_dot = r - 0.24;
@@ -208,7 +216,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         outline_mask = smoothstep(0.20, 0.07, d_ixp);
         fill_col = hex_rgb(56.0, 255.0, 210.0) * 0.85;
         if (theme == 3 || theme == 4) { fill_col = hex_rgb(96.0, 210.0, 255.0) * 0.85; }
-    } else if (in.kind == 6u) {
+    }
+    case 6u: {
         // Selected target tactical corner brackets
         let ax = abs(p.x);
         let ay = abs(p.y);
@@ -217,7 +226,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.09, 0.025, abs(outer - 0.84)) * corner_mask;
         outline_mask = smoothstep(0.18, 0.08, abs(outer - 0.84)) * corner_mask;
         fill_col = hex_rgb(255.0, 245.0, 185.0) * 1.25;
-    } else if (in.kind == 7u) {
+    }
+    case 7u: {
         // NDBC Ocean Weather Buoy: hollow circle + vertical antenna mast (#70D9FF)
         let ring = abs(r - 0.44) - 0.11;
         let mast = sd_segment(p, vec2<f32>(0.0, 0.44), vec2<f32>(0.0, 0.86)) - 0.08;
@@ -225,7 +235,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.08, -0.04, d) * 0.85;
         outline_mask = smoothstep(0.22, 0.08, d) * 0.65;
         fill_col = hex_rgb(112.0, 217.0, 255.0) * 0.78;
-    } else if (in.kind == 8u) {
+    }
+    case 8u: {
         // DART Deep-Ocean Tsunami Station: double-ring buoy + center dot (#38D7EF)
         let r_out = abs(r - 0.76) - 0.07;
         let r_in  = abs(r - 0.44) - 0.07;
@@ -234,7 +245,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.07, -0.03, d) * 0.94;
         outline_mask = smoothstep(0.19, 0.07, d) * 0.75;
         fill_col = hex_rgb(56.0, 215.0, 239.0) * 0.95;
-    } else if (in.kind == 9u) {
+    }
+    case 9u: {
         // Argo Robotic Diving Ocean Float: narrow capsule + downward depth chevron (#8C9FFF)
         let cap = sd_segment(p, vec2<f32>(0.0, -0.22), vec2<f32>(0.0, 0.56)) - 0.18;
         let chev_l = sd_segment(p, vec2<f32>(-0.34, -0.34), vec2<f32>(0.0, -0.68)) - 0.07;
@@ -243,7 +255,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.08, -0.04, d) * 0.82;
         outline_mask = smoothstep(0.22, 0.08, d) * 0.60;
         fill_col = hex_rgb(140.0, 159.0, 255.0) * 0.80;
-    } else if (in.kind == 10u) {
+    }
+    case 10u: {
         // USGS Earthquake: magnitude-scaled expanding concentric seismic waves + center crosshair!
         // param0 = magnitude (e.g. 2.5..8.5), param1 = stable phase seed (0..1)
         let mag = in.param0;
@@ -275,7 +288,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = clamp(max(rings_alpha, epi), 0.0, 1.0);
         outline_mask = smoothstep(0.24, 0.14, r) * 0.7;
         fill_col = qcol * select(0.95, 1.38, mag >= 5.5);
-    } else if (in.kind == 11u) {
+    }
+    case 11u: {
         // Real-Time Lightning Strike (Blitzortung):
         // param0 = age_sec (0..1.5s), param1 = strike seed (0..1)
         let age = max(0.0, in.param0);
@@ -319,7 +333,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_col = (flash_col * starburst + bolt_col * bolt + ring_col * ring) / max(w_sum, 0.001);
         fill_mask = clamp(max(max(starburst, bolt), ring), 0.0, 1.0);
         outline_mask = 0.0;
-    } else if (in.kind == 12u) {
+    }
+    case 12u: {
         // Wildfire (flame silhouette #FF702D) or FIRMS thermal hotspot (filled square #FF963B if param1 > 0.5)
         if (in.param1 > 0.5) {
             let sq = max(abs(p.x), abs(p.y)) - 0.52;
@@ -335,7 +350,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
             outline_mask = smoothstep(0.22, 0.06, d_flame) * smoothstep(0.92, 0.72, p.y) * smoothstep(-0.86, -0.60, p.y);
             fill_col = hex_rgb(255.0, 112.0, 45.0) * 1.10;
         }
-    } else if (in.kind == 13u) {
+    }
+    case 13u: {
         // Volcano: triangle cone + top plume dot (#FF6150)
         let tri = max(max(p.y + 0.45 - (0.95 - abs(p.x) * 1.45), -0.65 - p.y), abs(p.x) - 0.72);
         let plume = length(p - vec2<f32>(0.0, 0.68)) - 0.16;
@@ -343,7 +359,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.07, -0.03, d);
         outline_mask = smoothstep(0.22, 0.07, d);
         fill_col = hex_rgb(255.0, 97.0, 80.0) * 1.15;
-    } else if (in.kind == 14u) {
+    }
+    case 14u: {
         // Cyclone (two-arm spiral #74CFFF) or Tornado/Severe Warning (funnel #FF49B2 if param1 > 0.5)
         if (in.param1 > 0.5) {
             // Tornado funnel
@@ -362,7 +379,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
             outline_mask = smoothstep(0.92, 0.65, r) * 0.35;
             fill_col = hex_rgb(116.0, 207.0, 255.0) * 1.15;
         }
-    } else if (in.kind == 15u) {
+    }
+    case 15u: {
         // Conflict / Explosion: eight-point hollow burst (#FF5265)
         let ang = atan2(p.y, p.x);
         let spikes = 0.56 + 0.24 * cos(8.0 * ang);
@@ -372,7 +390,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.07, -0.03, d);
         outline_mask = smoothstep(0.20, 0.07, d);
         fill_col = hex_rgb(255.0, 82.0, 101.0) * 1.32;
-    } else if (in.kind == 16u) {
+    }
+    case 16u: {
         // Internet Disruption / IODA Outage: broken hexagon with diagonal slash (#B394FF)
         let q = abs(p);
         let hex_d = max(q.x * 0.866025 + q.y * 0.5, q.y) - 0.68;
@@ -382,7 +401,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.07, -0.03, d);
         outline_mask = smoothstep(0.20, 0.07, d);
         fill_col = hex_rgb(179.0, 148.0, 255.0) * 1.15;
-    } else if (in.kind == 17u) {
+    }
+    case 17u: {
         // GPS/GNSS Electronic Warfare Jamming Zone: subtle pulsing hex ring (#FF6448)
         let q = abs(p);
         let hex_d = max(q.x * 0.866025 + q.y * 0.5, q.y) - 0.72;
@@ -391,7 +411,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = clamp(max(smoothstep(0.08, -0.03, ring) * 0.72, fill_in), 0.0, 1.0);
         outline_mask = 0.0;
         fill_col = hex_rgb(255.0, 100.0, 72.0) * (0.75 + 0.25 * in.param1);
-    } else if (in.kind == 18u) {
+    }
+    case 18u: {
         // NASA Deep Space Network Ground Complex Dish Reticle (#52E4FF)
         let pulse = 0.85 + 0.15 * sin(time * 3.0);
         let ring = abs(r - 0.72) - 0.08;
@@ -401,7 +422,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.06, -0.03, d);
         outline_mask = smoothstep(0.18, 0.06, d);
         fill_col = hex_rgb(82.0, 228.0, 255.0) * 1.25 * pulse;
-    } else if (in.kind == 19u) {
+    }
+    case 19u: {
         // Orbital Rocket Launch Pad: crisp upward rocket chevron + pad ring (#6CFFBA)
         let pulse = 0.86 + 0.14 * sin(time * 3.2);
         let nose = max(max(p.y - (0.76 - abs(p.x) * 1.75), -0.45 - p.y), abs(p.x) - 0.34);
@@ -411,7 +433,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.06, -0.03, d);
         outline_mask = smoothstep(0.19, 0.06, d);
         fill_col = hex_rgb(108.0, 255.0, 186.0) * 1.25 * pulse;
-    } else if (in.kind == 20u) {
+    }
+    case 20u: {
         // NOAA Tsunami Bulletin: pulsing double wave crest + warning ring (#38F0FF)
         let phase = fract(time * 0.45);
         let wave_ring = smoothstep(0.06, 0.015, abs(r - (0.25 + phase * 0.68))) * (1.0 - phase);
@@ -422,7 +445,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = clamp(max(crest_m, wave_ring), 0.0, 1.0);
         outline_mask = smoothstep(0.18, 0.06, crests) * 0.7;
         fill_col = select(hex_rgb(56.0, 240.0, 255.0) * 1.25, hex_rgb(255.0, 104.0, 96.0) * 1.45, in.param1 > 0.5);
-    } else if (in.kind == 21u) {
+    }
+    case 21u: {
         // Military Aircraft: crisp delta-wing fighter/tactical silhouette + sharp crimson-amber glow (#FF5E42)
         let rp = rot2d(p, in.param0);
         let delta = max(max(rp.y - (0.82 - abs(rp.x) * 1.42), -0.52 - rp.y), abs(rp.x) - 0.72);
@@ -433,7 +457,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.06, -0.03, d);
         outline_mask = smoothstep(0.22, 0.06, d_mil);
         fill_col = hex_rgb(255.0, 94.0, 66.0) * 1.18;
-    } else if (in.kind == 22u) {
+    }
+    case 22u: {
         // Military / Naval Vessel: angular warship hull + tactical radar halo (#FF5A4E)
         let rp = rot2d(p, in.param0);
         let bow = rp.y - (0.82 - abs(rp.x) * 1.75);
@@ -445,7 +470,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.06, -0.03, d);
         outline_mask = smoothstep(0.22, 0.06, d_hull);
         fill_col = hex_rgb(255.0, 90.0, 78.0) * 1.15;
-    } else if (in.kind == 23u) {
+    }
+    case 23u: {
         // Fishing Vessel: compact trawler hull + vivid emerald-lime marker (#4EFF9A)
         let rp = rot2d(p, in.param0);
         let bow = rp.y - (0.72 - abs(rp.x) * 1.35);
@@ -455,7 +481,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.06, -0.04, d_hull);
         outline_mask = smoothstep(0.24, 0.06, d_hull);
         fill_col = hex_rgb(78.0, 255.0, 154.0) * 0.94;
-    } else if (in.kind == 24u) {
+    }
+    case 24u: {
         // Live Surface Weather Station (METAR): hollow ring + center barometer dot
         // param1: 0=VFR (emerald), 1=MVFR (sky), 2=IFR (amber), 3=LIFR (magenta)
         let ring = abs(r - 0.62) - 0.12;
@@ -468,7 +495,8 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         if (cat == 1)      { fill_col = hex_rgb(104.0, 200.0, 255.0) * 0.92; }
         else if (cat == 2) { fill_col = hex_rgb(255.0, 184.0, 74.0) * 1.05; }
         else if (cat >= 3) { fill_col = hex_rgb(255.0, 92.0, 200.0) * 1.15; }
-    } else {
+    }
+    case 25u: {
         // kind == 25u: Geolocated News / Military Dispatch (broadcast diamond + inner pulse)
         let pulse = 0.86 + 0.14 * sin(time * 2.8);
         let diam = abs((abs(p.x) + abs(p.y)) - 0.66) - 0.10;
@@ -481,6 +509,26 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
             hex_rgb(255.0, 110.0, 84.0) * 1.24 * pulse,
             in.param1 > 0.5
         );
+    }
+    default: {
+        // kind == 26u: Animated Live Wind Streamline Streak (Zoom Earth style in TERRA-MCTL palette)
+        // param0 = screen-space rotation angle (rad), param1 = speed_norm * life_fade (0..1)
+        let rp = rot2d(p, in.param0);
+        // Tapered streak pointing toward +Y (wind direction) with soft glowing tail toward -Y
+        let along = clamp((rp.y + 0.85) / 1.70, 0.0, 1.0); // 0 = tail, 1 = head
+        let width = mix(0.04, 0.14, along);
+        let core = smoothstep(width, 0.015, abs(rp.x))
+                 * smoothstep(-0.88, -0.10, rp.y)
+                 * smoothstep(0.90, 0.62, rp.y);
+        let alpha_w = core * along * in.param1 * 0.76;
+        if (alpha_w < 0.02) {
+            discard;
+        }
+        var wcol = hex_rgb(214.0, 246.0, 255.0) * 1.08;
+        if (theme == 1) { wcol = hex_rgb(255.0, 224.0, 168.0) * 1.02; }
+        else if (theme == 2) { wcol = hex_rgb(138.0, 255.0, 198.0) * 1.05; }
+        return vec4<f32>(wcol, alpha_w);
+    }
     }
 
     let alpha = clamp(max(fill_mask, outline_mask * 0.72), 0.0, 1.0);

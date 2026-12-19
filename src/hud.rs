@@ -14,7 +14,9 @@ use egui::{
 };
 
 use crate::camera::PlanetCamera;
-use crate::config::{AppConfig, LayerPreset, ProjectionMode, StyleTheme};
+use crate::config::{
+    AppConfig, LayerPreset, ProjectionMode, StyleTheme, WeatherBadgeMetric, WeatherHeatmapMode,
+};
 use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::{HUBBLE_NORAD_ID, ISS_NORAD_ID, TIANGONG_NORAD_ID};
@@ -334,6 +336,13 @@ pub fn draw_hud(
         draw_right_target_inspector(ctx, telemetry, geo, &pal, now, hud_h, &mut action);
     }
 
+    // 8. Pinpoint Aggregated Local Weather Banner when zoomed into neighborhood/street scale (< 320 km)
+    if config.layers.weather_badges && camera.altitude_km() < 320.0 && !config.wallpaper_mode {
+        if let Some(ref w) = telemetry.active_weather {
+            draw_pinpoint_weather_banner(ctx, w, &pal, &mut action, &mut telemetry.selected);
+        }
+    }
+
     action
 }
 
@@ -548,6 +557,87 @@ fn draw_screen_callouts(
                 let f = geodetic_to_flat_vec2(st.lat_deg, st.lon_deg);
                 draw_map_label(g, f, &st.name, 8.5_f32, street_col, true);
             }
+        }
+    }
+
+    // Priority 0b: Zoom-Adaptive Regional / City / Local-Area Weather Badges (IMG_1818 style in TERRA-MCTL palette!)
+    if config.layers.weather_badges {
+        let alt_km = camera.altitude_km();
+        let points: &[crate::feeds::weather::RegionalWeatherPoint] = if alt_km > 7_500.0 {
+            &telemetry.global_weather.zone_badges
+        } else if !telemetry.regional_weather.is_empty() {
+            &telemetry.regional_weather
+        } else {
+            &telemetry.global_weather.zone_badges
+        };
+
+        let mut wx_rects: Vec<Rect> = Vec::with_capacity(32);
+        for pt in points {
+            let g = geodetic_to_world_vec3(pt.lat_deg, pt.lon_deg, 1_500.0);
+            let f = geodetic_to_flat_vec2(pt.lat_deg, pt.lon_deg);
+            let Some(center) = project_pt(g, f) else {
+                continue;
+            };
+            let Some((val_str, pill_col)) = format_weather_badge_value(pt, config.weather_metric) else {
+                continue;
+            };
+
+            let name_galley = painter.layout_no_wrap(
+                truncate_label(&pt.name, 16),
+                FontId::monospace(if alt_km > 7_500.0 { 8.5_f32 } else { 9.5_f32 }),
+                Color32::from_rgb(235, 245, 250),
+            );
+            let val_galley = painter.layout_no_wrap(
+                val_str,
+                FontId::monospace(9.5_f32),
+                Color32::from_rgb(6, 12, 16),
+            );
+
+            let pill_pad = Vec2::new(5.0_f32, 1.5_f32);
+            let pill_sz = val_galley.size() + pill_pad * 2.0_f32;
+            let name_sz = name_galley.size();
+            let total_w = name_sz.x.max(pill_sz.x);
+            let total_h = name_sz.y + 2.0_f32 + pill_sz.y;
+            let total_rect = Rect::from_center_size(center, Vec2::new(total_w, total_h));
+            if !bounds.contains_rect(total_rect) {
+                continue;
+            }
+            if wx_rects.iter().any(|r| r.expand(5.0_f32).intersects(total_rect)) {
+                continue;
+            }
+            wx_rects.push(total_rect);
+            placed_labels.push(total_rect);
+
+            // Crisp place name with dark readability shadow
+            let name_pos = Pos2::new(center.x - name_sz.x * 0.5_f32, total_rect.top());
+            painter.galley(
+                name_pos + Vec2::new(1.0_f32, 1.0_f32),
+                painter.layout_no_wrap(
+                    truncate_label(&pt.name, 16),
+                    FontId::monospace(if alt_km > 7_500.0 { 8.5_f32 } else { 9.5_f32 }),
+                    Color32::from_rgba_unmultiplied(2, 6, 10, 225),
+                ),
+                Color32::from_rgba_unmultiplied(2, 6, 10, 225),
+            );
+            painter.galley(name_pos, name_galley, Color32::from_rgb(235, 245, 250));
+
+            // Sleek tactical color-coded metric pill right below place name
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(center.x - pill_sz.x * 0.5_f32, name_pos.y + name_sz.y + 2.0_f32),
+                pill_sz,
+            );
+            painter.rect_filled(pill_rect, CornerRadius::same(4), pill_col);
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(4, 10, 14, 180)),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                pill_rect.min + pill_pad,
+                val_galley,
+                Color32::from_rgb(6, 12, 16),
+            );
         }
     }
 
@@ -2088,9 +2178,121 @@ fn draw_left_layer_browser(
                                 .strong(),
                         )
                         .id_salt("grp_weather_seismic")
-                        .default_open(false)
+                        .default_open(true)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            let radar_cnt = if telemetry.local_radar.valid && camera.altitude_km() < 2_400.0 {
+                                "Z5 HI-RES"
+                            } else {
+                                "GLOBAL"
+                            };
+                            layer_feed_row_meta(
+                                ui,
+                                "Rain Radar",
+                                &mut config.layers.weather_radar,
+                                radar_cnt,
+                                &telemetry.radar_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Cloud Cover",
+                                &mut config.layers.weather_clouds,
+                                "24x12",
+                                &telemetry.global_weather_meta,
+                                now,
+                                pal,
+                            );
+                            layer_simple_row(
+                                ui,
+                                "Fog Density",
+                                &mut config.layers.weather_fog,
+                                Some("VIS/RH"),
+                                pal,
+                            );
+                            layer_simple_row(
+                                ui,
+                                "Wind Streaks",
+                                &mut config.layers.weather_wind,
+                                Some("LIVE UV"),
+                                pal,
+                            );
+                            let zoom_tier_tag = if camera.altitude_km() > 7_500.0 {
+                                "ZONES"
+                            } else if camera.altitude_km() > 1_200.0 {
+                                "CITIES"
+                            } else if camera.altitude_km() > 320.0 {
+                                "LOCAL"
+                            } else {
+                                "PINPOINT"
+                            };
+                            layer_simple_row(
+                                ui,
+                                "Regional Badges",
+                                &mut config.layers.weather_badges,
+                                Some(zoom_tier_tag),
+                                pal,
+                            );
+
+                            // Badge metric selector (Temp / Wind / AQI / Rain / Fog / Humidity)
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(3.0_f32, 3.0_f32);
+                                ui.label(
+                                    RichText::new("DATA:")
+                                        .font(FontId::monospace(8.5_f32))
+                                        .color(pal.text_dim),
+                                );
+                                for m in WeatherBadgeMetric::ALL {
+                                    let active = config.weather_metric == m;
+                                    let btn = Button::new(
+                                        RichText::new(m.label())
+                                            .font(FontId::monospace(8.5_f32))
+                                            .color(if active { pal.accent_bright } else { pal.text_dim })
+                                            .strong(),
+                                    )
+                                    .fill(if active { pal.bg_active } else { pal.bg_deep })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if active { pal.accent } else { pal.border_dim },
+                                    ))
+                                    .corner_radius(CornerRadius::same(1))
+                                    .min_size(Vec2::new(30.0_f32, 16.0_f32));
+                                    if ui.add(btn).clicked() {
+                                        config.weather_metric = m;
+                                    }
+                                }
+                            });
+
+                            // Global heatmap overlay selector (Off / Temp / AQI / Wind)
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(3.0_f32, 3.0_f32);
+                                ui.label(
+                                    RichText::new("HEAT:")
+                                        .font(FontId::monospace(8.5_f32))
+                                        .color(pal.text_dim),
+                                );
+                                for hm in WeatherHeatmapMode::ALL {
+                                    let active = config.weather_heatmap == hm;
+                                    let btn = Button::new(
+                                        RichText::new(hm.label())
+                                            .font(FontId::monospace(8.5_f32))
+                                            .color(if active { pal.accent_bright } else { pal.text_dim })
+                                            .strong(),
+                                    )
+                                    .fill(if active { pal.bg_active } else { pal.bg_deep })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if active { pal.accent } else { pal.border_dim },
+                                    ))
+                                    .corner_radius(CornerRadius::same(1))
+                                    .min_size(Vec2::new(38.0_f32, 16.0_f32));
+                                    if ui.add(btn).clicked() {
+                                        config.weather_heatmap = hm;
+                                    }
+                                }
+                            });
+
                             layer_feed_row_meta(
                                 ui,
                                 "USGS Quakes",
@@ -4434,4 +4636,163 @@ fn format_rtlt(sec: f64) -> String {
     } else {
         format!("{:.2} s", sec)
     }
+}
+
+fn format_weather_badge_value(
+    pt: &crate::feeds::weather::RegionalWeatherPoint,
+    metric: WeatherBadgeMetric,
+) -> Option<(String, Color32)> {
+    match metric {
+        WeatherBadgeMetric::Temp => {
+            let t = pt.temp_c?;
+            let col = if t <= -10.0 {
+                Color32::from_rgb(138, 168, 255)
+            } else if t <= 0.0 {
+                Color32::from_rgb(88, 212, 255)
+            } else if t <= 10.0 {
+                Color32::from_rgb(84, 232, 224)
+            } else if t <= 20.0 {
+                Color32::from_rgb(92, 240, 164)
+            } else if t <= 30.0 {
+                Color32::from_rgb(255, 206, 86)
+            } else {
+                Color32::from_rgb(255, 108, 96)
+            };
+            Some((format!("{:.0}°", t.round()), col))
+        }
+        WeatherBadgeMetric::Wind => {
+            let ws = pt.wind_speed_mps?;
+            let kt = ws / 0.514_444;
+            let col = if kt < 8.0 {
+                Color32::from_rgb(96, 224, 216)
+            } else if kt < 18.0 {
+                Color32::from_rgb(104, 198, 255)
+            } else if kt < 30.0 {
+                Color32::from_rgb(245, 168, 86)
+            } else {
+                Color32::from_rgb(255, 92, 178)
+            };
+            Some((format!("{:.0}kt", kt.round()), col))
+        }
+        WeatherBadgeMetric::Aqi => {
+            let aqi = pt.us_aqi?;
+            let col = if aqi <= 50 {
+                Color32::from_rgb(86, 236, 148)
+            } else if aqi <= 100 {
+                Color32::from_rgb(248, 224, 92)
+            } else if aqi <= 150 {
+                Color32::from_rgb(255, 152, 74)
+            } else {
+                Color32::from_rgb(255, 86, 104)
+            };
+            Some((format!("AQ{aqi}"), col))
+        }
+        WeatherBadgeMetric::Precip => {
+            let pr = pt.precip_mm?;
+            let col = if pr < 0.1 {
+                Color32::from_rgb(122, 184, 214)
+            } else if pr < 1.5 {
+                Color32::from_rgb(84, 178, 255)
+            } else if pr < 5.0 {
+                Color32::from_rgb(174, 114, 255)
+            } else {
+                Color32::from_rgb(255, 96, 128)
+            };
+            Some((format!("{pr:.1}mm"), col))
+        }
+        WeatherBadgeMetric::FogVis => {
+            let v = pt.visibility_km?;
+            let col = if v < 1.5 {
+                Color32::from_rgb(255, 162, 92)
+            } else if v < 6.0 {
+                Color32::from_rgb(242, 218, 134)
+            } else {
+                Color32::from_rgb(112, 232, 196)
+            };
+            Some((format!("{v:.0}km"), col))
+        }
+        WeatherBadgeMetric::Humidity => {
+            let h = pt.humidity_pct?;
+            let col = if h >= 85.0 {
+                Color32::from_rgb(96, 196, 255)
+            } else if h >= 55.0 {
+                Color32::from_rgb(98, 236, 192)
+            } else {
+                Color32::from_rgb(248, 214, 116)
+            };
+            Some((format!("{h:.0}%"), col))
+        }
+    }
+}
+
+fn draw_pinpoint_weather_banner(
+    ctx: &Context,
+    w: &crate::feeds::weather::AggregatedWeather,
+    pal: &HudPalette,
+    action: &mut HudAction,
+    selected: &mut Option<SelectedTarget>,
+) {
+    Area::new(Id::new("terra_pinpoint_wx_banner"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0_f32, 36.0_f32))
+        .order(Order::Middle)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(pal.bg)
+                .stroke(Stroke::new(1.0_f32, pal.info))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        draw_provenance_badge(ui, "PINPOINT WX", pal.info);
+                        ui.label(
+                            RichText::new(truncate_label(&w.label, 22))
+                                .font(FontId::monospace(10.0_f32))
+                                .color(pal.accent_bright)
+                                .strong(),
+                        );
+                        if let Some(t) = w.temp_c {
+                            let sp = w.temp_spread_c.map(|s| format!(" ±{s:.1}°")).unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!("{t:.1}°C{sp}"))
+                                    .font(FontId::monospace(10.5_f32))
+                                    .color(pal.ok)
+                                    .strong(),
+                            );
+                        }
+                        if let Some(ws) = w.wind_speed_mps {
+                            ui.label(
+                                RichText::new(format!("{:.0}kt", ws / 0.514_444))
+                                    .font(FontId::monospace(9.5_f32))
+                                    .color(pal.text),
+                            );
+                        }
+                        if let Some(aqi) = w.air_quality.us_aqi {
+                            ui.label(
+                                RichText::new(format!("AQI {aqi}"))
+                                    .font(FontId::monospace(9.5_f32))
+                                    .color(pal.text),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("{} SRC · {}%", w.providers.len(), w.confidence_pct))
+                                .font(FontId::monospace(8.5_f32))
+                                .color(pal.text_dim),
+                        );
+                        let btn = Button::new(
+                            RichText::new("[DETAILS]")
+                                .font(FontId::monospace(8.5_f32))
+                                .color(pal.accent_bright),
+                        )
+                        .fill(pal.bg_active)
+                        .stroke(Stroke::new(1.0_f32, pal.accent))
+                        .corner_radius(CornerRadius::same(1));
+                        if ui.add(btn).clicked() {
+                            *selected = Some(SelectedTarget::WeatherPoint);
+                            action.query_weather = None;
+                        }
+                    });
+                });
+        });
 }

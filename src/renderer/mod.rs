@@ -20,6 +20,9 @@ use crate::config::AppConfig;
 use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
+use crate::feeds::weather::{
+    ATMOS_TEX_H, ATMOS_TEX_W, GLOBAL_RADAR_H, GLOBAL_RADAR_W, LOCAL_RADAR_H, LOCAL_RADAR_W,
+};
 use crate::feeds::{SelectedTarget, TelemetryState};
 use crate::geo_data::{GeoDataset, LineVertex, SurfaceVertex};
 use crate::geodesy::{
@@ -45,6 +48,22 @@ pub struct FrameUniforms {
     pub sun_dir: [f32; 4],
     pub viewport: [f32; 4],
     pub fx_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct WeatherUniforms {
+    pub flags: [f32; 4],
+    pub local_bounds: [f32; 4],
+    pub meta: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WindParticle {
+    lat_deg: f64,
+    lon_deg: f64,
+    age: f32,
+    max_age: f32,
 }
 
 #[repr(C)]
@@ -93,13 +112,30 @@ pub struct PlanetRenderer {
     aurora_bind_group: wgpu::BindGroup,
     uploaded_aurora_version: u64,
 
+    // Live Global Atmospheric Field + RainViewer Doppler Radar GPU textures
+    weather_uniform_buf: wgpu::Buffer,
+    atmos_texture: wgpu::Texture,
+    aux_texture: wgpu::Texture,
+    global_radar_texture: wgpu::Texture,
+    local_radar_texture: wgpu::Texture,
+    weather_bind_group: wgpu::BindGroup,
+    uploaded_weather_grid_version: u64,
+    uploaded_global_radar_version: u64,
+    uploaded_local_radar_version: u64,
+
     // Render pipelines
     surface_pipeline: wgpu::RenderPipeline,
     atmosphere_pipeline: wgpu::RenderPipeline,
     aurora_pipeline: wgpu::RenderPipeline,
+    weather_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     entity_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
+
+    // Animated live wind streamline particles
+    wind_particles: Vec<WindParticle>,
+    wind_last_sec: f32,
+    wind_rng: u64,
 
     // Offscreen HDR + Depth targets & Post-FX bind group
     post_bgl: wgpu::BindGroupLayout,
@@ -291,6 +327,10 @@ impl PlanetRenderer {
             label: Some("aurora.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/aurora.wgsl").into()),
         });
+        let weather_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("weather_overlay.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/weather_overlay.wgsl").into()),
+        });
         let lines_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lines.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lines.wgsl").into()),
@@ -315,6 +355,125 @@ impl PlanetRenderer {
                 bind_group_layouts: &[&uniform_bgl, &texture_bgl],
                 push_constant_ranges: &[],
             });
+
+        // Global Atmospheric + RainViewer Doppler Radar GPU textures & bind group
+        let weather_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("WeatherUniforms"),
+            contents: bytemuck::bytes_of(&WeatherUniforms {
+                flags: [0.0; 4],
+                local_bounds: [0.0; 4],
+                meta: [0.0; 4],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let make_rgba_tex = |label: &str, w: u32, h: u32| -> wgpu::Texture {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let atmos_texture = make_rgba_tex("AtmosGridTex", ATMOS_TEX_W as u32, ATMOS_TEX_H as u32);
+        let aux_texture = make_rgba_tex("AuxGridTex", ATMOS_TEX_W as u32, ATMOS_TEX_H as u32);
+        let global_radar_texture =
+            make_rgba_tex("GlobalRadarTex", GLOBAL_RADAR_W as u32, GLOBAL_RADAR_H as u32);
+        let local_radar_texture =
+            make_rgba_tex("LocalRadarTex", LOCAL_RADAR_W as u32, LOCAL_RADAR_H as u32);
+        let wx_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("WeatherSampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let weather_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("WeatherOverlayBGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let atmos_view = atmos_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let aux_view = aux_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let glob_rad_view = global_radar_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let loc_rad_view = local_radar_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let weather_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("WeatherOverlayBG"),
+            layout: &weather_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: weather_uniform_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atmos_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&aux_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&glob_rad_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&loc_rad_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&wx_sampler) },
+            ],
+        });
+        let weather_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("WeatherPipelineLayout"),
+            bind_group_layouts: &[&uniform_bgl, &weather_bgl],
+            push_constant_ranges: &[],
+        });
 
         let surface_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<SurfaceVertex>() as u64,
@@ -419,7 +578,7 @@ impl PlanetRenderer {
             vertex: wgpu::VertexState {
                 module: &aurora_shader,
                 entry_point: Some("vs_aurora"),
-                buffers: &[surface_layout],
+                buffers: &[surface_layout.clone()],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -435,6 +594,42 @@ impl PlanetRenderer {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let weather_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("WeatherOverlayPipeline"),
+            layout: Some(&weather_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &weather_shader,
+                entry_point: Some("vs_weather"),
+                buffers: &[surface_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &weather_shader,
+                entry_point: Some("fs_weather"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -606,12 +801,35 @@ impl PlanetRenderer {
             aurora_texture,
             aurora_bind_group,
             uploaded_aurora_version: 0,
+            weather_uniform_buf,
+            atmos_texture,
+            aux_texture,
+            global_radar_texture,
+            local_radar_texture,
+            weather_bind_group,
+            uploaded_weather_grid_version: 0,
+            uploaded_global_radar_version: 0,
+            uploaded_local_radar_version: 0,
             surface_pipeline,
             atmosphere_pipeline,
             aurora_pipeline,
+            weather_pipeline,
             line_pipeline,
             entity_pipeline,
             post_pipeline,
+            wind_particles: (0..900)
+                .map(|i| {
+                    let f = i as f64;
+                    WindParticle {
+                        lat_deg: ((f * 37.13) % 150.0) - 75.0,
+                        lon_deg: ((f * 83.71) % 360.0) - 180.0,
+                        age: (i % 100) as f32 * 0.04,
+                        max_age: 2.2 + (i % 17) as f32 * 0.14,
+                    }
+                })
+                .collect(),
+            wind_last_sec: 0.0,
+            wind_rng: 0x9E37_79B9_7F4A_7C15,
             post_bgl: texture_bgl,
             post_sampler,
             hdr_view,
@@ -691,6 +909,127 @@ impl PlanetRenderer {
             );
             self.uploaded_aurora_version = telemetry.aurora.version;
         }
+
+        // Upload live Global Atmospheric Grid textures (only when fresh 15m data arrives!)
+        if telemetry.global_weather.version != self.uploaded_weather_grid_version
+            && telemetry.global_weather.valid
+            && telemetry.global_weather.atmos_tex.len() == (ATMOS_TEX_W * ATMOS_TEX_H * 4)
+            && telemetry.global_weather.aux_tex.len() == (ATMOS_TEX_W * ATMOS_TEX_H * 4)
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atmos_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &telemetry.global_weather.atmos_tex,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((ATMOS_TEX_W * 4) as u32),
+                    rows_per_image: Some(ATMOS_TEX_H as u32),
+                },
+                wgpu::Extent3d {
+                    width: ATMOS_TEX_W as u32,
+                    height: ATMOS_TEX_H as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.aux_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &telemetry.global_weather.aux_tex,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((ATMOS_TEX_W * 4) as u32),
+                    rows_per_image: Some(ATMOS_TEX_H as u32),
+                },
+                wgpu::Extent3d {
+                    width: ATMOS_TEX_W as u32,
+                    height: ATMOS_TEX_H as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.uploaded_weather_grid_version = telemetry.global_weather.version;
+        }
+
+        // Upload Global RainViewer Doppler Radar texture (only on 10m updates)
+        if telemetry.global_radar.version != self.uploaded_global_radar_version
+            && telemetry.global_radar.rgba.len() == (GLOBAL_RADAR_W * GLOBAL_RADAR_H * 4)
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.global_radar_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &telemetry.global_radar.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((GLOBAL_RADAR_W * 4) as u32),
+                    rows_per_image: Some(GLOBAL_RADAR_H as u32),
+                },
+                wgpu::Extent3d {
+                    width: GLOBAL_RADAR_W as u32,
+                    height: GLOBAL_RADAR_H as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.uploaded_global_radar_version = telemetry.global_radar.version;
+        }
+
+        // Upload Local Zoom-In z=5 RainViewer Doppler Radar patch (only when panning/zooming new region)
+        if telemetry.local_radar.version != self.uploaded_local_radar_version
+            && telemetry.local_radar.valid
+            && telemetry.local_radar.rgba.len() == (LOCAL_RADAR_W * LOCAL_RADAR_H * 4)
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.local_radar_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &telemetry.local_radar.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((LOCAL_RADAR_W * 4) as u32),
+                    rows_per_image: Some(LOCAL_RADAR_H as u32),
+                },
+                wgpu::Extent3d {
+                    width: LOCAL_RADAR_W as u32,
+                    height: LOCAL_RADAR_H as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.uploaded_local_radar_version = telemetry.local_radar.version;
+        }
+
+        let wx_uniforms = WeatherUniforms {
+            flags: [
+                if config.layers.weather_radar { 1.0 } else { 0.0 },
+                if config.layers.weather_clouds { 1.0 } else { 0.0 },
+                if config.layers.weather_fog { 1.0 } else { 0.0 },
+                (config.weather_heatmap as u32) as f32,
+            ],
+            local_bounds: telemetry.local_radar.bounds,
+            meta: [
+                if telemetry.local_radar.valid && camera.altitude_km() < 2_400.0 {
+                    1.0
+                } else {
+                    0.0
+                },
+                if telemetry.global_weather.valid { 1.0 } else { 0.0 },
+                if telemetry.global_radar.version > 0 { 1.0 } else { 0.0 },
+                0.0,
+            ],
+        };
+        queue.write_buffer(&self.weather_uniform_buf, 0, bytemuck::bytes_of(&wx_uniforms));
 
         let suppress_city = if (config.layers.lightning && !telemetry.lightning.is_empty())
             || (config.layers.thermal_firms
@@ -1503,6 +1842,81 @@ impl PlanetRenderer {
             }
         }
 
+        // 2l2. Animated Live Wind Streamlines (Zoom Earth style streaks advected along global wind grid!)
+        if config.layers.weather_wind && telemetry.global_weather.valid {
+            let dt = (elapsed_sec - self.wind_last_sec).clamp(0.0, 0.1);
+            self.wind_last_sec = elapsed_sec;
+            let alt_km = camera.altitude_km();
+            let half_lat = (alt_km / 170.0).clamp(0.35, 78.0);
+            let cos_c = camera.lat_deg.to_radians().cos().abs().max(0.25);
+            let half_lon = ((half_lat * 1.55) / cos_c).clamp(0.45, 180.0);
+            let advect_scale = (half_lat / 18.0).clamp(0.02, 1.35) * dt as f64;
+            let streak_px = (12.0 + zoom * 10.0).clamp(11.0, 22.0);
+
+            let mut next_rand = || -> f64 {
+                self.wind_rng ^= self.wind_rng << 13;
+                self.wind_rng ^= self.wind_rng >> 7;
+                self.wind_rng ^= self.wind_rng << 17;
+                (self.wind_rng as f64) / (u64::MAX as f64)
+            };
+
+            for p in &mut self.wind_particles {
+                p.age += dt;
+                let mut dlon_c = p.lon_deg - camera.lon_deg;
+                if dlon_c > 180.0 { dlon_c -= 360.0; }
+                if dlon_c < -180.0 { dlon_c += 360.0; }
+                let out_of_box = (p.lat_deg - camera.lat_deg).abs() > half_lat * 1.18
+                    || dlon_c.abs() > half_lon * 1.18;
+
+                if p.age >= p.max_age || out_of_box {
+                    p.lat_deg = (camera.lat_deg + (next_rand() * 2.0 - 1.0) * half_lat)
+                        .clamp(-80.0, 80.0);
+                    let lon_raw = camera.lon_deg + (next_rand() * 2.0 - 1.0) * half_lon;
+                    p.lon_deg = ((lon_raw + 180.0).rem_euclid(360.0)) - 180.0;
+                    p.max_age = 1.6 + (next_rand() as f32) * 1.8;
+                    p.age = if out_of_box {
+                        0.3 + (next_rand() as f32) * (p.max_age * 0.55)
+                    } else {
+                        0.0
+                    };
+                }
+
+                let (u_mps, v_mps) = telemetry.global_weather.sample_wind_mps(p.lat_deg, p.lon_deg);
+                let spd = (u_mps * u_mps + v_mps * v_mps).sqrt();
+                if spd < 0.4 {
+                    continue;
+                }
+                let cos_p = p.lat_deg.to_radians().cos().abs().max(0.2);
+                p.lat_deg = (p.lat_deg + (v_mps as f64) * 0.11 * advect_scale).clamp(-82.0, 82.0);
+                let nl = p.lon_deg + ((u_mps as f64) / cos_p) * 0.11 * advect_scale;
+                p.lon_deg = ((nl + 180.0).rem_euclid(360.0)) - 180.0;
+
+                if self.entity_scratch.len() >= MAX_ENTITIES - 16 {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(p.lat_deg, p.lon_deg, 3_400.0);
+                let pf = geodetic_to_flat_vec2(p.lat_deg, p.lon_deg);
+                if cam.project_to_screen(pg, pf).is_none() {
+                    continue;
+                }
+                // Compute screen-space heading angle matching wind flow vector (u=east, v=north)
+                let heading_deg = (u_mps.atan2(v_mps)).to_degrees() as f64;
+                let screen_angle = cam.project_heading_rad(p.lat_deg, p.lon_deg, heading_deg, pg, pf);
+                let life_t = (p.age / p.max_age).clamp(0.0, 1.0);
+                let life_fade = (life_t * 4.0).min(1.0) * ((1.0 - life_t) * 3.0).min(1.0);
+                let speed_norm = (spd / 16.0).clamp(0.25, 1.0);
+
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: screen_angle,
+                    size_px: streak_px * (0.65 + 0.55 * speed_norm),
+                    kind: 26,
+                    param1: speed_norm * life_fade,
+                });
+            }
+        }
+
         // 2m. Selected target corner brackets (always drawn on top!)
         if let Some(sel) = &telemetry.selected {
             if let Some((pg, pf)) = resolve_selected_pos(sel, telemetry, geo, now) {
@@ -1578,6 +1992,19 @@ impl PlanetRenderer {
                 rpass.set_vertex_buffer(0, self.ocean_vb.slice(..));
                 rpass.set_index_buffer(self.ocean_ib.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..self.ocean_index_count, 0, 0..5);
+            }
+
+            // 2b. Live Global-to-Local Atmospheric & Doppler Radar Overlay (Clouds, Fog, Radar, Heatmaps)
+            if config.layers.weather_radar
+                || config.layers.weather_clouds
+                || config.layers.weather_fog
+                || config.weather_heatmap != crate::config::WeatherHeatmapMode::Off
+            {
+                rpass.set_pipeline(&self.weather_pipeline);
+                rpass.set_bind_group(1, &self.weather_bind_group, &[]);
+                rpass.set_vertex_buffer(0, self.ocean_vb.slice(..));
+                rpass.set_index_buffer(self.ocean_ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.ocean_index_count, 0, 0..1);
             }
 
             // 3. Vector Lines (Graticule, Shipping, Borders, Coastlines, Cables, Orbits, DSN Beams, NWS Polygons)
