@@ -37,7 +37,7 @@ use crate::feeds::space_weather::{
 };
 use crate::feeds::weather::{
     AggregatedWeather, GlobalRadarGrid, GlobalWeatherGrid, LocalRadarPatch, RadarFrameMeta,
-    RegionalWeatherPoint, WeatherStation,
+    RegionalWeatherPoint, RegionalWindGrid, WeatherStation,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +195,8 @@ pub struct TelemetryState {
     pub pinpoint_weather: Option<AggregatedWeather>,
     pub global_weather: GlobalWeatherGrid,
     pub global_weather_meta: FeedMeta,
+    pub regional_wind: RegionalWindGrid,
+    pub regional_wind_key: Option<(u8, i32, i32)>,
     pub global_radar: GlobalRadarGrid,
     pub local_radar: LocalRadarPatch,
     pub radar_meta: FeedMeta,
@@ -273,6 +275,8 @@ impl TelemetryState {
             pinpoint_weather: None,
             global_weather: GlobalWeatherGrid::empty(),
             global_weather_meta: FeedMeta::default(),
+            regional_wind: RegionalWindGrid::empty(),
+            regional_wind_key: None,
             global_radar: GlobalRadarGrid::empty(),
             local_radar: LocalRadarPatch::empty(),
             radar_meta: FeedMeta::default(),
@@ -3584,6 +3588,85 @@ pub fn request_regional_weather(
                     lon_deg,
                     WeatherTargetSlot::Pinpoint,
                 );
+            }
+        });
+    }
+}
+
+/// On-demand zoom-adaptive `7x7` (49-point) regional Open-Meteo wind grid when `weather_wind`
+/// is enabled and camera altitude drops below `2,500 km`. Tile-cached so panning stays polite.
+pub fn request_regional_wind(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, alt_km: f64) {
+    if alt_km >= 2_500.0 {
+        return;
+    }
+    let tier: u8 = if alt_km < 600.0 { 2 } else { 1 };
+    let scale = if tier == 2 { 2.0 } else { 0.45 };
+    let key = (
+        tier,
+        (lat_deg * scale).round() as i32,
+        (lon_deg * scale).round() as i32,
+    );
+    {
+        let Ok(mut g) = state.lock() else { return };
+        if g.regional_wind_key == Some(key) {
+            return;
+        }
+        g.regional_wind_key = Some(key);
+    }
+
+    let (min_lat, max_lat, min_lon, max_lon, lats, lons) =
+        weather::RegionalWindGrid::build_grid_coords(lat_deg, lon_deg, alt_km);
+    let url = weather::open_meteo_regional_wind_url(&lats, &lons);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::Builder::new()
+            .name("terra-regional-wind".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    let Ok(client) = reqwest::Client::builder()
+                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
+                        .timeout(std::time::Duration::from_secs(9))
+                        .gzip(true)
+                        .build()
+                    else {
+                        return;
+                    };
+                    if let Ok(r) = client.get(&url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(body) = r.text().await {
+                                if let Some(grid) = weather::parse_open_meteo_regional_wind(
+                                    &body, min_lat, max_lat, min_lon, max_lon,
+                                ) {
+                                    if let Ok(mut g) = state.lock() {
+                                        g.regional_wind = grid;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            })
+            .ok();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(body) = wasm_fetch_text(&url, &[]).await {
+                if let Some(grid) = weather::parse_open_meteo_regional_wind(
+                    &body, min_lat, max_lat, min_lon, max_lon,
+                ) {
+                    if let Ok(mut g) = state.lock() {
+                        g.regional_wind = grid;
+                    }
+                }
             }
         });
     }

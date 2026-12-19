@@ -28,8 +28,8 @@ use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
 use crate::feeds::{
     request_aggregated_weather, request_aircraft_enrichment, request_local_radar,
-    request_regional_weather, request_street_labels, spawn_feeds, SelectedTarget, SharedTelemetry,
-    TelemetryState, WeatherTargetSlot,
+    request_regional_weather, request_regional_wind, request_street_labels, spawn_feeds,
+    SelectedTarget, SharedTelemetry, TelemetryState, WeatherTargetSlot,
 };
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
@@ -774,6 +774,16 @@ impl TerraApp {
             );
         }
 
+        // High-res 7x7 regional Open-Meteo wind grid when zoomed in (< 2,500 km)
+        if self.config.layers.weather_wind && cam_alt_km < 2_500.0 {
+            request_regional_wind(
+                self.telemetry.clone(),
+                self.camera.lat_deg,
+                self.camera.lon_deg,
+                cam_alt_km,
+            );
+        }
+
         // Zoom-adaptive Regional / City / Local-Area / Pinpoint weather badges & auto-aggregation
         if self.config.layers.weather_badges && cam_alt_km <= 7_500.0 {
             request_regional_weather(
@@ -1249,6 +1259,14 @@ pub fn render_headless_screenshot(
                 config.initial_lon_deg,
                 config.initial_altitude_km,
                 config.relay_url.clone(),
+            );
+        }
+        if config.layers.weather_wind && config.initial_altitude_km < 2_500.0 {
+            request_regional_wind(
+                telemetry.clone(),
+                config.initial_lat_deg,
+                config.initial_lon_deg,
+                config.initial_altitude_km,
             );
         }
         log::info!(

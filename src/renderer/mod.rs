@@ -27,7 +27,7 @@ use crate::feeds::{SelectedTarget, TelemetryState};
 use crate::geo_data::{GeoDataset, LineVertex, SurfaceVertex};
 use crate::geodesy::{
     dead_reckon, enu_basis, geodetic_to_flat_vec2, geodetic_to_world_dvec3,
-    geodetic_to_world_vec3, subsolar_point,
+    geodetic_to_world_vec3, subsolar_point, FLAT_MAP_HALF_HEIGHT, FLAT_MAP_HALF_WIDTH,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,6 +37,9 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_DYNAMIC_LINE_VERTS: usize = 65_536;
 const MAX_ENTITIES: usize = 50_000;
+const MAX_WIND_RIBBON_SEGS: usize = 6_000;
+const WIND_STREAMLINE_COUNT: usize = 420;
+const WIND_STREAMLINE_SEGS: usize = 9;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -77,6 +80,17 @@ pub struct EntityInstance {
     pub param1: f32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct WindSegInstance {
+    pub pos_globe_a: [f32; 3],
+    pub pos_globe_b: [f32; 3],
+    pub pos_flat_a: [f32; 2],
+    pub pos_flat_b: [f32; 2],
+    pub t_range: [f32; 2],
+    pub params: [f32; 3],
+}
+
 pub struct PlanetRenderer {
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
@@ -101,11 +115,13 @@ pub struct PlanetRenderer {
     cable_vb: wgpu::Buffer,
     cable_count: u32,
 
-    // Dynamic per-frame GPU buffers (orbits + DSN beams + NWS warning polygons + instanced entities)
+    // Dynamic per-frame GPU buffers (orbits + DSN beams + NWS warning polygons + instanced entities + curved wind ribbons)
     dynamic_line_vb: wgpu::Buffer,
     dynamic_line_count: u32,
     entity_vb: wgpu::Buffer,
     entity_count: u32,
+    wind_ribbon_vb: wgpu::Buffer,
+    wind_ribbon_count: u32,
 
     // Live 360x181 NOAA SWPC OVATION Aurora GPU texture
     aurora_texture: wgpu::Texture,
@@ -129,13 +145,15 @@ pub struct PlanetRenderer {
     aurora_pipeline: wgpu::RenderPipeline,
     weather_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    wind_ribbon_pipeline: wgpu::RenderPipeline,
     entity_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
 
-    // Animated live wind streamline particles
+    // Animated live curved wind streamline particles
     wind_particles: Vec<WindParticle>,
     wind_last_sec: f32,
     wind_rng: u64,
+    wind_ribbon_scratch: Vec<WindSegInstance>,
 
     // Offscreen HDR + Depth targets & Post-FX bind group
     post_bgl: wgpu::BindGroupLayout,
@@ -317,6 +335,12 @@ impl PlanetRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let wind_ribbon_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("WindRibbonVB"),
+            size: (MAX_WIND_RIBBON_SEGS * std::mem::size_of::<WindSegInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         // Compile WGSL shaders
         let earth_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -334,6 +358,10 @@ impl PlanetRenderer {
         let lines_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lines.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lines.wgsl").into()),
+        });
+        let wind_ribbon_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wind_ribbons.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/wind_ribbons.wgsl").into()),
         });
         let entities_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("entities.wgsl"),
@@ -747,6 +775,54 @@ impl PlanetRenderer {
             cache: None,
         });
 
+        let wind_ribbon_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<WindSegInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 32, shader_location: 3, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 40, shader_location: 4, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 48, shader_location: 5, format: wgpu::VertexFormat::Float32x3 },
+            ],
+        };
+
+        let wind_ribbon_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("WindRibbonPipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &wind_ribbon_shader,
+                entry_point: Some("vs_wind_ribbon"),
+                buffers: &[wind_ribbon_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &wind_ribbon_shader,
+                entry_point: Some("fs_wind_ribbon"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("PostPipeline"),
             layout: Some(&textured_scene_layout),
@@ -802,6 +878,8 @@ impl PlanetRenderer {
             dynamic_line_count: 0,
             entity_vb,
             entity_count: 0,
+            wind_ribbon_vb,
+            wind_ribbon_count: 0,
             aurora_texture,
             aurora_bind_group,
             uploaded_aurora_version: 0,
@@ -819,21 +897,23 @@ impl PlanetRenderer {
             aurora_pipeline,
             weather_pipeline,
             line_pipeline,
+            wind_ribbon_pipeline,
             entity_pipeline,
             post_pipeline,
-            wind_particles: (0..900)
+            wind_particles: (0..WIND_STREAMLINE_COUNT)
                 .map(|i| {
                     let f = i as f64;
                     WindParticle {
                         lat_deg: ((f * 37.13) % 150.0) - 75.0,
                         lon_deg: ((f * 83.71) % 360.0) - 180.0,
-                        age: (i % 100) as f32 * 0.04,
-                        max_age: 2.2 + (i % 17) as f32 * 0.14,
+                        age: 0.4 + (i % 60) as f32 * 0.04,
+                        max_age: 2.6 + (i % 19) as f32 * 0.14,
                     }
                 })
                 .collect(),
             wind_last_sec: 0.0,
             wind_rng: 0x9E37_79B9_7F4A_7C15,
+            wind_ribbon_scratch: Vec::with_capacity(MAX_WIND_RIBBON_SEGS),
             post_bgl: texture_bgl,
             post_sampler,
             hdr_view,
@@ -1850,16 +1930,34 @@ impl PlanetRenderer {
             }
         }
 
-        // 2l2. Animated Live Wind Streamlines (Zoom Earth style streaks advected along global wind grid!)
+        // 2l2. Multi-Segment Curved RK2 Wind Streamline Ribbons (Global 24x12 + Zoomed 7x7 Regional Grid!)
+        self.wind_ribbon_scratch.clear();
         if config.layers.weather_wind && telemetry.global_weather.valid {
             let dt = (elapsed_sec - self.wind_last_sec).clamp(0.0, 0.1);
             self.wind_last_sec = elapsed_sec;
             let alt_km = camera.altitude_km();
-            let half_lat = (alt_km / 170.0).clamp(0.35, 78.0);
-            let cos_c = camera.lat_deg.to_radians().cos().abs().max(0.25);
-            let half_lon = ((half_lat * 1.55) / cos_c).clamp(0.45, 180.0);
-            let advect_scale = (half_lat / 18.0).clamp(0.02, 1.35) * dt as f64;
-            let streak_px = (12.0 + zoom * 10.0).clamp(11.0, 22.0);
+            let (center_lat, center_lon, half_lat, half_lon) = if camera.morph > 0.5 {
+                let c_lat = (camera.flat_center.y as f64 / FLAT_MAP_HALF_HEIGHT * 90.0)
+                    .clamp(-78.0, 78.0);
+                let c_lon = (camera.flat_center.x as f64 / FLAT_MAP_HALF_WIDTH * 180.0)
+                    .clamp(-180.0, 180.0);
+                let h_lat = ((camera.flat_half_height() / FLAT_MAP_HALF_HEIGHT) * 86.0)
+                    .clamp(1.2, 82.0);
+                let h_lon = ((camera.flat_half_height() * camera.aspect / FLAT_MAP_HALF_WIDTH)
+                    * 178.0)
+                    .clamp(1.8, 179.0);
+                (c_lat, c_lon, h_lat, h_lon)
+            } else {
+                let h_lat = (alt_km / 155.0).clamp(0.35, 78.0);
+                let cos_c = camera.lat_deg.to_radians().cos().abs().max(0.26);
+                let h_lon = ((h_lat * 1.55) / cos_c).clamp(0.50, 179.0);
+                (camera.lat_deg, camera.lon_deg, h_lat, h_lon)
+            };
+
+            let advect_scale = (half_lat / 16.0).clamp(0.025, 1.45) * dt as f64;
+            let base_width_px = (1.65 + zoom * 0.95).clamp(1.45, 2.75);
+            let grid_cols = 21usize;
+            let grid_rows = (WIND_STREAMLINE_COUNT + grid_cols - 1) / grid_cols;
 
             let mut next_rand = || -> f64 {
                 self.wind_rng ^= self.wind_rng << 13;
@@ -1868,61 +1966,143 @@ impl PlanetRenderer {
                 (self.wind_rng as f64) / (u64::MAX as f64)
             };
 
-            for p in &mut self.wind_particles {
+            for (idx, p) in self.wind_particles.iter_mut().enumerate() {
                 p.age += dt;
-                let mut dlon_c = p.lon_deg - camera.lon_deg;
-                if dlon_c > 180.0 { dlon_c -= 360.0; }
-                if dlon_c < -180.0 { dlon_c += 360.0; }
-                let out_of_box = (p.lat_deg - camera.lat_deg).abs() > half_lat * 1.18
-                    || dlon_c.abs() > half_lon * 1.18;
+                let mut dlon_c = p.lon_deg - center_lon;
+                if dlon_c > 180.0 {
+                    dlon_c -= 360.0;
+                }
+                if dlon_c < -180.0 {
+                    dlon_c += 360.0;
+                }
+                let out_of_box = (p.lat_deg - center_lat).abs() > half_lat * 1.15
+                    || dlon_c.abs() > half_lon * 1.15;
 
                 if p.age >= p.max_age || out_of_box {
-                    p.lat_deg = (camera.lat_deg + (next_rand() * 2.0 - 1.0) * half_lat)
-                        .clamp(-80.0, 80.0);
-                    let lon_raw = camera.lon_deg + (next_rand() * 2.0 - 1.0) * half_lon;
+                    // Stratified jittered respawn keeps wind coverage balanced across the whole viewport
+                    let gx = (idx % grid_cols) as f64;
+                    let gy = (idx / grid_cols) as f64;
+                    let u_strat = ((gx + next_rand()) / grid_cols as f64) * 2.0 - 1.0;
+                    let v_strat = ((gy + next_rand()) / grid_rows as f64) * 2.0 - 1.0;
+                    p.lat_deg = (center_lat + v_strat * half_lat).clamp(-81.0, 81.0);
+                    let lon_raw = center_lon + u_strat * half_lon;
                     p.lon_deg = ((lon_raw + 180.0).rem_euclid(360.0)) - 180.0;
-                    p.max_age = 1.6 + (next_rand() as f32) * 1.8;
+                    p.max_age = 2.2 + (next_rand() as f32) * 1.8;
                     p.age = if out_of_box {
-                        0.3 + (next_rand() as f32) * (p.max_age * 0.55)
+                        0.45 + (next_rand() as f32) * (p.max_age * 0.45)
                     } else {
                         0.0
                     };
                 }
 
-                let (u_mps, v_mps) = telemetry.global_weather.sample_wind_mps(p.lat_deg, p.lon_deg);
-                let spd = (u_mps * u_mps + v_mps * v_mps).sqrt();
-                if spd < 0.4 {
+                // Advect particle head forward along blended (global + 7x7 regional) wind vector
+                let (u0, v0) = telemetry
+                    .global_weather
+                    .sample_wind_blended(&telemetry.regional_wind, p.lat_deg, p.lon_deg);
+                let spd = (u0 * u0 + v0 * v0).sqrt();
+                if spd < 0.35 {
                     continue;
                 }
-                let cos_p = p.lat_deg.to_radians().cos().abs().max(0.2);
-                p.lat_deg = (p.lat_deg + (v_mps as f64) * 0.11 * advect_scale).clamp(-82.0, 82.0);
-                let nl = p.lon_deg + ((u_mps as f64) / cos_p) * 0.11 * advect_scale;
+                let cos_p = p.lat_deg.to_radians().cos().abs().max(0.22);
+                p.lat_deg = (p.lat_deg + (v0 as f64) * 0.13 * advect_scale).clamp(-82.0, 82.0);
+                let nl = p.lon_deg + ((u0 as f64) / cos_p) * 0.13 * advect_scale;
                 p.lon_deg = ((nl + 180.0).rem_euclid(360.0)) - 180.0;
 
-                if self.entity_scratch.len() >= MAX_ENTITIES - 16 {
+                if self.wind_ribbon_scratch.len() + WIND_STREAMLINE_SEGS >= MAX_WIND_RIBBON_SEGS {
                     break;
                 }
-                let pg = geodetic_to_world_vec3(p.lat_deg, p.lon_deg, 3_400.0);
-                let pf = geodetic_to_flat_vec2(p.lat_deg, p.lon_deg);
-                if cam.project_to_screen(pg, pf).is_none() {
+
+                // Trace curved streamline backward from head via RK2 midpoint integration so even
+                // frame 0 and zoomed views show smooth, organically curved flow ribbons!
+                let speed_norm = (spd / 20.0).clamp(0.12, 1.0);
+                let life_t = (p.age / p.max_age).clamp(0.0, 1.0);
+                let life_fade = (life_t * 3.8).min(1.0) * ((1.0 - life_t) * 2.8).min(1.0);
+                if life_fade < 0.05 {
                     continue;
                 }
-                // Compute screen-space heading angle matching wind flow vector (u=east, v=north)
-                let heading_deg = (u_mps.atan2(v_mps)).to_degrees() as f64;
-                let screen_angle = cam.project_heading_rad(p.lat_deg, p.lon_deg, heading_deg, pg, pf);
-                let life_t = (p.age / p.max_age).clamp(0.0, 1.0);
-                let life_fade = (life_t * 4.0).min(1.0) * ((1.0 - life_t) * 3.0).min(1.0);
-                let speed_norm = (spd / 16.0).clamp(0.25, 1.0);
 
-                self.entity_scratch.push(EntityInstance {
-                    pos_globe: pg.to_array(),
-                    pos_flat: pf.to_array(),
-                    param0: screen_angle,
-                    size_px: streak_px * (0.65 + 0.55 * speed_norm),
-                    kind: 26,
-                    param1: speed_norm * life_fade,
-                });
+                let total_deg = half_lat * (0.068 + 0.145 * speed_norm as f64);
+                let step_deg = total_deg / WIND_STREAMLINE_SEGS as f64;
+                let mut pts: [(f64, f64); WIND_STREAMLINE_SEGS + 1] = [(p.lat_deg, p.lon_deg); WIND_STREAMLINE_SEGS + 1];
+                let mut cur_lat = p.lat_deg;
+                let mut cur_lon = p.lon_deg;
+                let mut valid_steps = 0usize;
+
+                for s in 1..=WIND_STREAMLINE_SEGS {
+                    let (wu1, wv1) = telemetry.global_weather.sample_wind_blended(
+                        &telemetry.regional_wind,
+                        cur_lat,
+                        cur_lon,
+                    );
+                    let s1 = (wu1 * wu1 + wv1 * wv1).sqrt();
+                    if s1 < 0.25 {
+                        break;
+                    }
+                    let d1_lat = -(wv1 as f64 / s1 as f64) * step_deg;
+                    let cos1 = cur_lat.to_radians().cos().abs().max(0.22);
+                    let d1_lon = -(wu1 as f64 / s1 as f64) * (step_deg / cos1);
+
+                    let mid_lat = (cur_lat + d1_lat * 0.5).clamp(-83.0, 83.0);
+                    let mid_lon = ((cur_lon + d1_lon * 0.5 + 180.0).rem_euclid(360.0)) - 180.0;
+                    let (wu2, wv2) = telemetry.global_weather.sample_wind_blended(
+                        &telemetry.regional_wind,
+                        mid_lat,
+                        mid_lon,
+                    );
+                    let s2 = (wu2 * wu2 + wv2 * wv2).sqrt().max(0.25);
+                    let cos2 = mid_lat.to_radians().cos().abs().max(0.22);
+                    let next_lat = (cur_lat - (wv2 as f64 / s2 as f64) * step_deg).clamp(-83.0, 83.0);
+                    let next_lon =
+                        ((cur_lon - (wu2 as f64 / s2 as f64) * (step_deg / cos2) + 180.0)
+                            .rem_euclid(360.0))
+                            - 180.0;
+                    if (next_lon - cur_lon).abs() > 80.0 {
+                        break;
+                    }
+                    cur_lat = next_lat;
+                    cur_lon = next_lon;
+                    pts[s] = (cur_lat, cur_lon);
+                    valid_steps = s;
+                }
+
+                if valid_steps < 2 {
+                    continue;
+                }
+
+                // Emit segments ordered from tail (t=0) -> head (t=1)
+                let width_px = base_width_px * (0.82 + 0.42 * speed_norm);
+                for seg in (0..valid_steps).rev() {
+                    let (lat_a, lon_a) = pts[seg + 1]; // nearer tail
+                    let (lat_b, lon_b) = pts[seg];     // nearer head
+                    let pg_a = geodetic_to_world_vec3(lat_a, lon_a, 3_200.0);
+                    let pg_b = geodetic_to_world_vec3(lat_b, lon_b, 3_200.0);
+                    let pf_a = geodetic_to_flat_vec2(lat_a, lon_a);
+                    let pf_b = geodetic_to_flat_vec2(lat_b, lon_b);
+                    if cam.project_to_screen(pg_a, pf_a).is_none()
+                        || cam.project_to_screen(pg_b, pf_b).is_none()
+                    {
+                        continue;
+                    }
+                    let t0 = 1.0 - (seg + 1) as f32 / valid_steps as f32;
+                    let t1 = 1.0 - seg as f32 / valid_steps as f32;
+                    self.wind_ribbon_scratch.push(WindSegInstance {
+                        pos_globe_a: pg_a.to_array(),
+                        pos_globe_b: pg_b.to_array(),
+                        pos_flat_a: pf_a.to_array(),
+                        pos_flat_b: pf_b.to_array(),
+                        t_range: [t0, t1],
+                        params: [width_px, speed_norm, life_fade],
+                    });
+                }
             }
+        }
+        self.wind_ribbon_count = self.wind_ribbon_scratch.len().min(MAX_WIND_RIBBON_SEGS) as u32;
+        if self.wind_ribbon_count > 0 {
+            queue.write_buffer(
+                &self.wind_ribbon_vb,
+                0,
+                bytemuck::cast_slice(&self.wind_ribbon_scratch[..self.wind_ribbon_count as usize]),
+            );
         }
 
         // 2m. Selected target corner brackets (always drawn on top!)
@@ -2040,6 +2220,13 @@ impl PlanetRenderer {
             if self.dynamic_line_count > 0 {
                 rpass.set_vertex_buffer(0, self.dynamic_line_vb.slice(..));
                 rpass.draw(0..self.dynamic_line_count, 0..1);
+            }
+
+            // 3b. Curved Multi-Segment Wind Streamline Ribbons (smoothly above radar & coastlines)
+            if config.layers.weather_wind && self.wind_ribbon_count > 0 {
+                rpass.set_pipeline(&self.wind_ribbon_pipeline);
+                rpass.set_vertex_buffer(0, self.wind_ribbon_vb.slice(..));
+                rpass.draw(0..6, 0..self.wind_ribbon_count);
             }
 
             // 4. Instanced SDF Entities & Event Effects

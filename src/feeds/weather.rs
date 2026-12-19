@@ -766,6 +766,22 @@ impl GlobalWeatherGrid {
         (c.wind_u_mps, c.wind_v_mps)
     }
 
+    /// Sample wind vector `(u_east, v_north)` in m/s, seamlessly blending a zoomed-in regional
+    /// 7x7 high-res wind grid when available and valid.
+    pub fn sample_wind_blended(
+        &self,
+        regional: &RegionalWindGrid,
+        lat_deg: f64,
+        lon_deg: f64,
+    ) -> (f32, f32) {
+        let g = self.sample_wind_mps(lat_deg, lon_deg);
+        if let Some((ru, rv, blend)) = regional.sample_with_blend(lat_deg, lon_deg) {
+            (g.0 + (ru - g.0) * blend, g.1 + (rv - g.1) * blend)
+        } else {
+            g
+        }
+    }
+
     pub fn rebuild_textures_and_zones(&mut self) {
         self.atmos_tex.resize(ATMOS_TEX_W * ATMOS_TEX_H * 4, 0);
         self.aux_tex.resize(ATMOS_TEX_W * ATMOS_TEX_H * 4, 0);
@@ -985,6 +1001,167 @@ pub fn parse_open_meteo_global_grid(
     };
     grid.rebuild_textures_and_zones();
     Some(grid)
+}
+
+// ============================================================================
+// ZOOM-ADAPTIVE 7x7 REGIONAL HIGH-RES WIND GRID (OPEN-METEO BATCH)
+// ============================================================================
+
+pub const REGIONAL_WIND_N: usize = 7;
+
+#[derive(Debug, Clone)]
+pub struct RegionalWindGrid {
+    pub min_lat: f64,
+    pub max_lat: f64,
+    pub min_lon: f64,
+    pub max_lon: f64,
+    /// Row-major `7x7` wind vectors `(u_east_mps, v_north_mps)`
+    pub uv_mps: Vec<(f32, f32)>,
+    pub valid: bool,
+}
+
+impl RegionalWindGrid {
+    pub fn empty() -> Self {
+        Self {
+            min_lat: 0.0,
+            max_lat: 0.0,
+            min_lon: 0.0,
+            max_lon: 0.0,
+            uv_mps: Vec::new(),
+            valid: false,
+        }
+    }
+
+    /// Build a `7x7` coordinate lattice centered on `(center_lat, center_lon)` scaled to camera altitude.
+    pub fn build_grid_coords(
+        center_lat: f64,
+        center_lon: f64,
+        alt_km: f64,
+    ) -> (f64, f64, f64, f64, Vec<f64>, Vec<f64>) {
+        let half_lat = (alt_km / 145.0).clamp(0.45, 16.0);
+        let cos_c = center_lat.to_radians().cos().abs().max(0.28);
+        let half_lon = ((half_lat * 1.45) / cos_c).clamp(0.60, 26.0);
+        let min_lat = (center_lat - half_lat).clamp(-82.0, 80.0);
+        let max_lat = (center_lat + half_lat).clamp(min_lat + 0.4, 82.0);
+        let min_lon = center_lon - half_lon;
+        let max_lon = center_lon + half_lon;
+
+        let mut lats = Vec::with_capacity(REGIONAL_WIND_N * REGIONAL_WIND_N);
+        let mut lons = Vec::with_capacity(REGIONAL_WIND_N * REGIONAL_WIND_N);
+        for iy in 0..REGIONAL_WIND_N {
+            let fy = iy as f64 / (REGIONAL_WIND_N - 1) as f64;
+            let lat = min_lat + fy * (max_lat - min_lat);
+            for ix in 0..REGIONAL_WIND_N {
+                let fx = ix as f64 / (REGIONAL_WIND_N - 1) as f64;
+                let lon = ((min_lon + fx * (max_lon - min_lon) + 180.0).rem_euclid(360.0)) - 180.0;
+                lats.push(lat);
+                lons.push(lon);
+            }
+        }
+        (min_lat, max_lat, min_lon, max_lon, lats, lons)
+    }
+
+    /// Bilinearly sample `(u_mps, v_mps, edge_blend_01)` inside this regional grid with smooth 16%
+    /// border feathering so transitions into the global 24x12 grid are completely seamless.
+    pub fn sample_with_blend(&self, lat_deg: f64, lon_deg: f64) -> Option<(f32, f32, f32)> {
+        if !self.valid || self.uv_mps.len() != REGIONAL_WIND_N * REGIONAL_WIND_N {
+            return None;
+        }
+        let dlat = self.max_lat - self.min_lat;
+        let dlon = self.max_lon - self.min_lon;
+        if dlat <= 1e-4 || dlon <= 1e-4 {
+            return None;
+        }
+        if lat_deg < self.min_lat || lat_deg > self.max_lat {
+            return None;
+        }
+        // Unwrap lon relative to patch center
+        let mid_lon = 0.5 * (self.min_lon + self.max_lon);
+        let mut off = lon_deg - mid_lon;
+        while off > 180.0 {
+            off -= 360.0;
+        }
+        while off < -180.0 {
+            off += 360.0;
+        }
+        let lon_u = mid_lon + off;
+        if lon_u < self.min_lon || lon_u > self.max_lon {
+            return None;
+        }
+
+        let u_norm = ((lon_u - self.min_lon) / dlon).clamp(0.0, 1.0);
+        let v_norm = ((lat_deg - self.min_lat) / dlat).clamp(0.0, 1.0);
+
+        let gx = (u_norm * (REGIONAL_WIND_N - 1) as f64) as f32;
+        let gy = (v_norm * (REGIONAL_WIND_N - 1) as f64) as f32;
+        let x0 = (gx.floor() as usize).min(REGIONAL_WIND_N - 1);
+        let y0 = (gy.floor() as usize).min(REGIONAL_WIND_N - 1);
+        let x1 = (x0 + 1).min(REGIONAL_WIND_N - 1);
+        let y1 = (y0 + 1).min(REGIONAL_WIND_N - 1);
+        let tx = gx.fract();
+        let ty = gy.fract();
+
+        let c00 = self.uv_mps[y0 * REGIONAL_WIND_N + x0];
+        let c10 = self.uv_mps[y0 * REGIONAL_WIND_N + x1];
+        let c01 = self.uv_mps[y1 * REGIONAL_WIND_N + x0];
+        let c11 = self.uv_mps[y1 * REGIONAL_WIND_N + x1];
+
+        let u = (c00.0 + (c10.0 - c00.0) * tx) * (1.0 - ty)
+            + (c01.0 + (c11.0 - c01.0) * tx) * ty;
+        let v = (c00.1 + (c10.1 - c00.1) * tx) * (1.0 - ty)
+            + (c01.1 + (c11.1 - c01.1) * tx) * ty;
+
+        let edge = u_norm.min(1.0 - u_norm).min(v_norm).min(1.0 - v_norm) as f32;
+        let blend = (edge / 0.16).clamp(0.0, 1.0);
+        let smooth_blend = blend * blend * (3.0 - 2.0 * blend);
+        Some((u, v, smooth_blend))
+    }
+}
+
+pub fn open_meteo_regional_wind_url(lats: &[f64], lons: &[f64]) -> String {
+    let lat_s: Vec<String> = lats.iter().map(|v| format!("{v:.3}")).collect();
+    let lon_s: Vec<String> = lons.iter().map(|v| format!("{v:.3}")).collect();
+    format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=wind_speed_10m,wind_direction_10m&wind_speed_unit=ms",
+        lat_s.join(","),
+        lon_s.join(",")
+    )
+}
+
+pub fn parse_open_meteo_regional_wind(
+    json: &str,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+) -> Option<RegionalWindGrid> {
+    let arr: Vec<Value> = serde_json::from_str(json).ok()?;
+    if arr.len() != REGIONAL_WIND_N * REGIONAL_WIND_N {
+        return None;
+    }
+    let mut uv_mps = Vec::with_capacity(arr.len());
+    for item in &arr {
+        let cur = item.get("current");
+        let spd = cur
+            .and_then(|c| c.get("wind_speed_10m"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .max(0.0) as f32;
+        let dir_from = cur
+            .and_then(|c| c.get("wind_direction_10m"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        let to_rad = (dir_from + 180.0).to_radians();
+        uv_mps.push((spd * to_rad.sin(), spd * to_rad.cos()));
+    }
+    Some(RegionalWindGrid {
+        min_lat,
+        max_lat,
+        min_lon,
+        max_lon,
+        uv_mps,
+        valid: true,
+    })
 }
 
 // ============================================================================
@@ -1770,5 +1947,30 @@ mod tests {
         assert_eq!(host, "https://tilecache.rainviewer.com");
         assert_eq!(frames.len(), 3);
         assert!(!frames[0].is_nowcast && !frames[1].is_nowcast && frames[2].is_nowcast);
+    }
+
+    #[test]
+    fn regional_wind_grid_samples_bilinearly_and_feathers_at_edges() {
+        let (min_lat, max_lat, min_lon, max_lon, lats, lons) =
+            RegionalWindGrid::build_grid_coords(53.0, -1.5, 900.0);
+        assert_eq!(lats.len(), REGIONAL_WIND_N * REGIONAL_WIND_N);
+        assert_eq!(lons.len(), REGIONAL_WIND_N * REGIONAL_WIND_N);
+        let grid = RegionalWindGrid {
+            min_lat,
+            max_lat,
+            min_lon,
+            max_lon,
+            uv_mps: vec![(10.0, 5.0); REGIONAL_WIND_N * REGIONAL_WIND_N],
+            valid: true,
+        };
+        // Center sample has full blend = 1.0
+        let (u, v, b_center) = grid.sample_with_blend(53.0, -1.5).unwrap();
+        assert!((u - 10.0).abs() < 1e-4 && (v - 5.0).abs() < 1e-4);
+        assert!((b_center - 1.0).abs() < 1e-4);
+        // Very near edge smoothly feathers toward 0.0
+        let (_, _, b_edge) = grid.sample_with_blend(min_lat + 0.01, -1.5).unwrap();
+        assert!(b_edge < 0.25);
+        // Outside returns None
+        assert!(grid.sample_with_blend(min_lat - 1.0, -1.5).is_none());
     }
 }
