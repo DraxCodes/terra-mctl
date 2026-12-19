@@ -46,7 +46,7 @@ const PI: f32 = 3.14159265359;
 @vertex
 fn vs_street(in: StreetIn) -> StreetOut {
     var out: StreetOut;
-    let morph = frame.viewport.w;
+    let morph = frame.camera_right.w;
     // In 2D flat mode sit at z = 0.00095 (above land 0.0008, below weather 0.0011, borders & entities!)
     let flat_p = vec3<f32>(in.pos_flat.x, in.pos_flat.y, 0.00095);
     let pos = mix(in.pos_globe, flat_p, morph);

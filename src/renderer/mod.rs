@@ -1467,11 +1467,12 @@ impl PlanetRenderer {
         };
         let zoom_wx = ((15_000.0_f32 / (alt_km_wx.max(200.0) as f32)).ln() / 75.0_f32.ln())
             .clamp(0.0, 1.0);
+        let street_cloud_fade = ((alt_km_wx - 12.0) / 35.0).clamp(0.0, 1.0) as f32;
         let wx_uniforms = WeatherUniforms {
             flags: [
                 if config.layers.weather_radar { 1.0 } else { 0.0 },
-                if config.layers.weather_clouds { 1.0 } else { 0.0 },
-                if config.layers.weather_fog { 1.0 } else { 0.0 },
+                if config.layers.weather_clouds { street_cloud_fade } else { 0.0 },
+                if config.layers.weather_fog { street_cloud_fade } else { 0.0 },
                 (config.weather_heatmap as u32) as f32,
             ],
             local_bounds: telemetry.local_radar.bounds,

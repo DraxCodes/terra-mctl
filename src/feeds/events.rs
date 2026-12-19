@@ -1842,9 +1842,39 @@ pub fn parse_photon_search_pin(json: &str) -> Option<(f64, f64, String, Location
     Some((lat, lon, addr, precision))
 }
 
+fn strip_tag_block(input: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(&open) {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        if let Some(end_rel) = lower[start..].find(&close) {
+            cursor = start + end_rel + close.len();
+        } else {
+            cursor = input.len();
+            break;
+        }
+    }
+    if cursor < input.len() {
+        out.push_str(&input[cursor..]);
+    }
+    out
+}
+
 /// Clean native HTML-to-Article-Body extractor for TERRA-MCTL's styled Article Reader modal.
-/// Strips scripts/styles/nav/chrome and extracts clean readable paragraphs without embedding a browser.
+/// Strips scripts/styles/svgs/figcaptions/nav and extracts clean readable paragraphs without embedding a browser.
 pub fn extract_article_body_from_html(html: &str) -> Option<String> {
+    let no_svg = strip_tag_block(
+        &strip_tag_block(
+            &strip_tag_block(&strip_tag_block(html, "script"), "style"),
+            "svg",
+        ),
+        "figcaption",
+    );
+    let html = no_svg.as_str();
     // Narrow to <article> or <main> if present for higher signal-to-noise
     let lower = html.to_ascii_lowercase();
     let slice = if let Some(a_start) = lower.find("<article") {

@@ -1606,7 +1606,7 @@ pub fn render_headless_screenshot(
     }
     if let Ok(tele) = telemetry.lock() {
         log::info!(
-            "Live weather/radar snapshot: global_wx={}, global_sat_v={} (imerg={}, ir={}, owm={}), global_radar_v={}, local_radar={}, regional_wx={}, metars={}, news={}",
+            "Live weather/radar snapshot: global_wx={}, global_sat_v={} (imerg={}, ir={}, owm={}), global_radar_v={}, local_radar={}, street_patch={} (z={}), regional_wx={}, metars={}, news={}",
             tele.global_weather.valid,
             tele.global_sat_weather.version,
             tele.global_sat_weather.has_imerg,
@@ -1614,6 +1614,8 @@ pub fn render_headless_screenshot(
             tele.global_sat_weather.has_owm,
             tele.global_radar.version,
             tele.local_radar.valid,
+            tele.street_patch.valid,
+            tele.street_patch.zoom,
             tele.regional_weather.len(),
             tele.weather_stations.len(),
             tele.news_items.len(),
@@ -1661,8 +1663,8 @@ pub fn render_headless_screenshot(
     camera.set_projection(config.projection);
     if config.projection == ProjectionMode::FlatMctl {
         camera.morph = 1.0;
-        camera.flat_center = Vec2::ZERO;
-        camera.flat_zoom = 1.0;
+        camera.flat_center = camera.target_flat_center;
+        camera.flat_zoom = camera.target_flat_zoom;
     }
 
     pollster::block_on(async move {

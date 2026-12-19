@@ -373,11 +373,13 @@ impl PlanetCamera {
         self.altitude_km
     }
 
-    /// Ellipsoid-aware 3D eye: `surface_point + geodetic_up * altitude_km / WGS84_A_KM`.
+    /// Ellipsoid-aware 3D eye: `surface_point + geodetic_up * (altitude_km + LAND_DATUM_KM) / WGS84_A_KM`.
+    /// Offsetting by the 3.45 km land/street mesh datum ensures `altitude_km` is true height AGL above
+    /// the rendered terrain & street-tile patch so zooming to 0.8 km NEVER plunges beneath the +3.2 km land mesh!
     fn globe_eye_dvec3(&self) -> DVec3 {
         let surf = geodetic_to_world_dvec3(self.lat_deg, self.lon_deg, 0.0);
         let (_, _, up) = enu_basis(self.lat_deg, self.lon_deg);
-        surf + up * (self.altitude_km / WGS84_A_KM)
+        surf + up * ((self.altitude_km + 3.45) / WGS84_A_KM)
     }
 
     /// Safe, non-collapsing eye interpolation (spherical slerp/arc around origin so eye NEVER passes through 0!).
