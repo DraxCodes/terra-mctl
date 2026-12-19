@@ -631,6 +631,753 @@ pub fn in_central_europe(lat: f64, lon: f64) -> bool {
     (44.0..=57.0).contains(&lat) && (2.0..=18.0).contains(&lon)
 }
 
+// ============================================================================
+// GLOBAL ATMOSPHERIC FIELD GRID (24x12 Open-Meteo + AQI) & GPU TEXTURES
+// ============================================================================
+
+pub const GLOBAL_GRID_LON: usize = 24;
+pub const GLOBAL_GRID_LAT: usize = 12;
+pub const ATMOS_TEX_W: usize = 180;
+pub const ATMOS_TEX_H: usize = 90;
+pub const GLOBAL_RADAR_W: usize = 512;
+pub const GLOBAL_RADAR_H: usize = 256;
+pub const LOCAL_RADAR_W: usize = 512;
+pub const LOCAL_RADAR_H: usize = 512;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GridCell {
+    pub temp_c: f32,
+    pub cloud_cover: f32,   // 0..100 %
+    pub cloud_low: f32,     // 0..100 %
+    pub cloud_high: f32,    // 0..100 %
+    pub precip_mm: f32,     // mm/h
+    pub wind_u_mps: f32,    // eastward m/s
+    pub wind_v_mps: f32,    // northward m/s
+    pub wind_speed_mps: f32,
+    pub visibility_m: f32,  // meters
+    pub humidity_pct: f32,  // 0..100 %
+    pub fog_density: f32,   // 0..1
+    pub us_aqi: f32,        // 0..300+
+}
+
+#[derive(Debug, Clone)]
+pub struct RegionalWeatherPoint {
+    pub name: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    /// 0 = Continental/Climatic Zone, 1 = City, 2 = Local Area / District / Suburb
+    pub tier: u8,
+    pub temp_c: Option<f32>,
+    pub wind_speed_mps: Option<f32>,
+    pub wind_dir_deg: Option<f32>,
+    pub us_aqi: Option<u16>,
+    pub precip_mm: Option<f32>,
+    pub visibility_km: Option<f32>,
+    pub fog_density: f32,
+    pub humidity_pct: Option<f32>,
+    pub cloud_cover_pct: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalWeatherGrid {
+    pub cells: Vec<GridCell>,
+    /// 180x90 RGBA8: R=temp[-40..45C], G=fog[0..1], B=aqi[0..300], A=cloud_cover[0..100%]
+    pub atmos_tex: Vec<u8>,
+    /// 180x90 RGBA8: R=model_precip[0..12mm/h], G=cloud_high, B=wind_speed[0..30m/s], A=cloud_low
+    pub aux_tex: Vec<u8>,
+    pub zone_badges: Vec<RegionalWeatherPoint>,
+    pub version: u64,
+    pub valid: bool,
+}
+
+impl GlobalWeatherGrid {
+    pub fn empty() -> Self {
+        Self {
+            cells: vec![GridCell::default(); GLOBAL_GRID_LON * GLOBAL_GRID_LAT],
+            atmos_tex: vec![0u8; ATMOS_TEX_W * ATMOS_TEX_H * 4],
+            aux_tex: vec![0u8; ATMOS_TEX_W * ATMOS_TEX_H * 4],
+            zone_badges: Vec::new(),
+            version: 0,
+            valid: false,
+        }
+    }
+
+    pub fn grid_coords() -> (Vec<f64>, Vec<f64>) {
+        let mut lats = Vec::with_capacity(GLOBAL_GRID_LON * GLOBAL_GRID_LAT);
+        let mut lons = Vec::with_capacity(GLOBAL_GRID_LON * GLOBAL_GRID_LAT);
+        for iy in 0..GLOBAL_GRID_LAT {
+            let lat = -82.5 + (iy as f64) * 15.0;
+            for ix in 0..GLOBAL_GRID_LON {
+                let lon = -172.5 + (ix as f64) * 15.0;
+                lats.push(lat);
+                lons.push(lon);
+            }
+        }
+        (lats, lons)
+    }
+
+    /// Bilinear interpolation of any cell at `(lat_deg, lon_deg)`.
+    pub fn sample(&self, lat_deg: f64, lon_deg: f64) -> GridCell {
+        if !self.valid || self.cells.len() != GLOBAL_GRID_LON * GLOBAL_GRID_LAT {
+            return GridCell::default();
+        }
+        let fx = (((lon_deg + 172.5).rem_euclid(360.0)) / 15.0) as f32;
+        let fy = (((lat_deg + 82.5) / 15.0).clamp(0.0, (GLOBAL_GRID_LAT - 1) as f64)) as f32;
+
+        let x0 = (fx.floor() as usize) % GLOBAL_GRID_LON;
+        let x1 = (x0 + 1) % GLOBAL_GRID_LON;
+        let y0 = (fy.floor() as usize).min(GLOBAL_GRID_LAT - 1);
+        let y1 = (y0 + 1).min(GLOBAL_GRID_LAT - 1);
+        let tx = fx.fract();
+        let ty = fy.fract();
+
+        let c00 = self.cells[y0 * GLOBAL_GRID_LON + x0];
+        let c10 = self.cells[y0 * GLOBAL_GRID_LON + x1];
+        let c01 = self.cells[y1 * GLOBAL_GRID_LON + x0];
+        let c11 = self.cells[y1 * GLOBAL_GRID_LON + x1];
+
+        let bilerp = |a: f32, b: f32, c: f32, d: f32| -> f32 {
+            let top = a + (b - a) * tx;
+            let bot = c + (d - c) * tx;
+            top + (bot - top) * ty
+        };
+
+        let u = bilerp(c00.wind_u_mps, c10.wind_u_mps, c01.wind_u_mps, c11.wind_u_mps);
+        let v = bilerp(c00.wind_v_mps, c10.wind_v_mps, c01.wind_v_mps, c11.wind_v_mps);
+
+        GridCell {
+            temp_c: bilerp(c00.temp_c, c10.temp_c, c01.temp_c, c11.temp_c),
+            cloud_cover: bilerp(c00.cloud_cover, c10.cloud_cover, c01.cloud_cover, c11.cloud_cover),
+            cloud_low: bilerp(c00.cloud_low, c10.cloud_low, c01.cloud_low, c11.cloud_low),
+            cloud_high: bilerp(c00.cloud_high, c10.cloud_high, c01.cloud_high, c11.cloud_high),
+            precip_mm: bilerp(c00.precip_mm, c10.precip_mm, c01.precip_mm, c11.precip_mm),
+            wind_u_mps: u,
+            wind_v_mps: v,
+            wind_speed_mps: (u * u + v * v).sqrt(),
+            visibility_m: bilerp(c00.visibility_m, c10.visibility_m, c01.visibility_m, c11.visibility_m),
+            humidity_pct: bilerp(c00.humidity_pct, c10.humidity_pct, c01.humidity_pct, c11.humidity_pct),
+            fog_density: bilerp(c00.fog_density, c10.fog_density, c01.fog_density, c11.fog_density),
+            us_aqi: bilerp(c00.us_aqi, c10.us_aqi, c01.us_aqi, c11.us_aqi),
+        }
+    }
+
+    pub fn sample_wind_mps(&self, lat_deg: f64, lon_deg: f64) -> (f32, f32) {
+        let c = self.sample(lat_deg, lon_deg);
+        (c.wind_u_mps, c.wind_v_mps)
+    }
+
+    pub fn rebuild_textures_and_zones(&mut self) {
+        self.atmos_tex.resize(ATMOS_TEX_W * ATMOS_TEX_H * 4, 0);
+        self.aux_tex.resize(ATMOS_TEX_W * ATMOS_TEX_H * 4, 0);
+
+        // Texture row 0 = North Pole (+90°), row H-1 = South Pole (-90°) to match shader uv.y = (90 - lat)/180
+        for py in 0..ATMOS_TEX_H {
+            let lat = 90.0 - ((py as f64 + 0.5) / ATMOS_TEX_H as f64) * 180.0;
+            for px in 0..ATMOS_TEX_W {
+                let lon = -180.0 + ((px as f64 + 0.5) / ATMOS_TEX_W as f64) * 360.0;
+                let s = self.sample(lat, lon);
+                let idx = (py * ATMOS_TEX_W + px) * 4;
+
+                let temp_u8 = (((s.temp_c + 40.0) / 85.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let fog_u8 = (s.fog_density.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let aqi_u8 = ((s.us_aqi / 300.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let cloud_u8 = ((s.cloud_cover / 100.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+
+                self.atmos_tex[idx] = temp_u8;
+                self.atmos_tex[idx + 1] = fog_u8;
+                self.atmos_tex[idx + 2] = aqi_u8;
+                self.atmos_tex[idx + 3] = cloud_u8;
+
+                let precip_u8 = ((s.precip_mm / 10.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let chigh_u8 = ((s.cloud_high / 100.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let wind_u8 = ((s.wind_speed_mps / 28.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let clow_u8 = ((s.cloud_low / 100.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+
+                self.aux_tex[idx] = precip_u8;
+                self.aux_tex[idx + 1] = chigh_u8;
+                self.aux_tex[idx + 2] = wind_u8;
+                self.aux_tex[idx + 3] = clow_u8;
+            }
+        }
+
+        // Compute 24 continental/regional zone averages for zoomed-out planetary view
+        const ZONES: &[(&str, f64, f64)] = &[
+            ("UK & IRELAND", 54.0, -2.5),
+            ("W. EUROPE", 47.0, 6.0),
+            ("NORDICS", 62.5, 16.0),
+            ("E. EUROPE", 51.0, 27.0),
+            ("MEDITERRANEAN", 38.5, 17.0),
+            ("MIDDLE EAST", 27.5, 46.0),
+            ("W. RUSSIA", 57.0, 44.0),
+            ("SIBERIA", 62.0, 96.0),
+            ("CENTRAL ASIA", 43.0, 67.0),
+            ("INDIA", 22.0, 79.0),
+            ("CHINA", 35.0, 108.0),
+            ("JAPAN & KOREA", 36.5, 136.0),
+            ("SE ASIA", 12.0, 106.0),
+            ("AUSTRALIA", -25.5, 135.0),
+            ("NEW ZEALAND", -41.5, 173.0),
+            ("N. AFRICA", 25.0, 12.0),
+            ("W. AFRICA", 9.0, -2.0),
+            ("E. AFRICA", 2.0, 38.0),
+            ("S. AFRICA", -28.0, 24.0),
+            ("CANADA", 56.0, -104.0),
+            ("US WEST", 39.0, -118.0),
+            ("US CENTRAL", 39.0, -96.0),
+            ("US EAST", 38.5, -78.0),
+            ("MEXICO & CARIB", 21.0, -94.0),
+            ("AMAZON", -4.0, -61.0),
+            ("S. AMERICA S.", -32.0, -64.0),
+        ];
+
+        self.zone_badges.clear();
+        for &(name, lat, lon) in ZONES {
+            // 5-point regional average around zone center (±5° box)
+            let offsets = [(0.0, 0.0), (4.5, 0.0), (-4.5, 0.0), (0.0, 5.5), (0.0, -5.5)];
+            let mut sum_t = 0.0f32;
+            let mut sum_u = 0.0f32;
+            let mut sum_v = 0.0f32;
+            let mut sum_aqi = 0.0f32;
+            let mut sum_pr = 0.0f32;
+            let mut sum_vis = 0.0f32;
+            let mut sum_fog = 0.0f32;
+            let mut sum_hum = 0.0f32;
+            let mut sum_cld = 0.0f32;
+            for &(dl, dlo) in &offsets {
+                let s = self.sample((lat + dl).clamp(-85.0, 85.0), lon + dlo);
+                sum_t += s.temp_c;
+                sum_u += s.wind_u_mps;
+                sum_v += s.wind_v_mps;
+                sum_aqi += s.us_aqi;
+                sum_pr += s.precip_mm;
+                sum_vis += s.visibility_m;
+                sum_fog += s.fog_density;
+                sum_hum += s.humidity_pct;
+                sum_cld += s.cloud_cover;
+            }
+            let n = offsets.len() as f32;
+            let u = sum_u / n;
+            let v = sum_v / n;
+            let spd = (u * u + v * v).sqrt();
+            let dir = (270.0 - v.atan2(u).to_degrees()).rem_euclid(360.0);
+            self.zone_badges.push(RegionalWeatherPoint {
+                name: name.to_string(),
+                lat_deg: lat,
+                lon_deg: lon,
+                tier: 0,
+                temp_c: Some(sum_t / n),
+                wind_speed_mps: Some(spd),
+                wind_dir_deg: Some(dir),
+                us_aqi: Some((sum_aqi / n).round() as u16),
+                precip_mm: Some(sum_pr / n),
+                visibility_km: Some((sum_vis / n) / 1000.0),
+                fog_density: sum_fog / n,
+                humidity_pct: Some(sum_hum / n),
+                cloud_cover_pct: Some(sum_cld / n),
+            });
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+}
+
+pub fn fog_density_from_obs(visibility_m: Option<f32>, humidity_pct: Option<f32>) -> f32 {
+    let vis_fog = match visibility_m {
+        Some(v) if v < 12_000.0 => ((12_000.0 - v) / 11_500.0).clamp(0.0, 1.0).powf(1.6),
+        _ => 0.0,
+    };
+    let hum_boost = match humidity_pct {
+        Some(h) if h >= 92.0 => ((h - 92.0) / 8.0).clamp(0.0, 1.0) * 0.45,
+        _ => 0.0,
+    };
+    vis_fog.max(hum_boost).clamp(0.0, 1.0)
+}
+
+pub fn open_meteo_global_grid_url() -> String {
+    let (lats, lons) = GlobalWeatherGrid::grid_coords();
+    let lat_s: Vec<String> = lats.iter().map(|v| format!("{v:.1}")).collect();
+    let lon_s: Vec<String> = lons.iter().map(|v| format!("{v:.1}")).collect();
+    format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,cloud_cover,cloud_cover_low,cloud_cover_high,precipitation,wind_speed_10m,wind_direction_10m,visibility,relative_humidity_2m&wind_speed_unit=ms",
+        lat_s.join(","),
+        lon_s.join(",")
+    )
+}
+
+pub fn open_meteo_global_aq_grid_url() -> String {
+    let (lats, lons) = GlobalWeatherGrid::grid_coords();
+    let lat_s: Vec<String> = lats.iter().map(|v| format!("{v:.1}")).collect();
+    let lon_s: Vec<String> = lons.iter().map(|v| format!("{v:.1}")).collect();
+    format!(
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={}&longitude={}&current=us_aqi",
+        lat_s.join(","),
+        lon_s.join(",")
+    )
+}
+
+pub fn parse_open_meteo_global_grid(
+    wx_json: &str,
+    aq_json: Option<&str>,
+    prev_version: u64,
+) -> Option<GlobalWeatherGrid> {
+    let wx_arr: Vec<Value> = serde_json::from_str(wx_json).ok()?;
+    let expected = GLOBAL_GRID_LON * GLOBAL_GRID_LAT;
+    if wx_arr.len() != expected {
+        return None;
+    }
+    let aq_arr: Option<Vec<Value>> = aq_json.and_then(|s| serde_json::from_str(s).ok());
+
+    let mut cells = Vec::with_capacity(expected);
+    for (i, item) in wx_arr.iter().enumerate() {
+        let cur = item.get("current");
+        let f = |k: &str, def: f32| -> f32 {
+            cur.and_then(|c| c.get(k))
+                .and_then(|v| v.as_f64())
+                .map(|x| x as f32)
+                .unwrap_or(def)
+        };
+        let temp_c = f("temperature_2m", 14.0);
+        let cloud_cover = f("cloud_cover", 0.0);
+        let cloud_low = f("cloud_cover_low", cloud_cover * 0.5);
+        let cloud_high = f("cloud_cover_high", cloud_cover * 0.5);
+        let precip_mm = f("precipitation", 0.0).max(0.0);
+        let wspd = f("wind_speed_10m", 0.0).max(0.0);
+        let wdir_from = f("wind_direction_10m", 0.0);
+        // Meteorological wind_direction is direction wind blows FROM (deg CW from North).
+        // Convert to flow vector (u = east m/s, v = north m/s) blowing TOWARD:
+        let to_rad = (wdir_from + 180.0).to_radians();
+        let wind_u_mps = wspd * to_rad.sin();
+        let wind_v_mps = wspd * to_rad.cos();
+        let vis_opt = cur.and_then(|c| c.get("visibility")).and_then(|v| v.as_f64()).map(|x| x as f32);
+        let hum_opt = cur.and_then(|c| c.get("relative_humidity_2m")).and_then(|v| v.as_f64()).map(|x| x as f32);
+        let fog_density = fog_density_from_obs(vis_opt, hum_opt);
+        let us_aqi = aq_arr
+            .as_ref()
+            .and_then(|a| a.get(i))
+            .and_then(|x| x.get("current"))
+            .and_then(|c| c.get("us_aqi"))
+            .and_then(|v| v.as_f64())
+            .map(|x| x as f32)
+            .unwrap_or(20.0);
+
+        cells.push(GridCell {
+            temp_c,
+            cloud_cover,
+            cloud_low,
+            cloud_high,
+            precip_mm,
+            wind_u_mps,
+            wind_v_mps,
+            wind_speed_mps: wspd,
+            visibility_m: vis_opt.unwrap_or(24_000.0),
+            humidity_pct: hum_opt.unwrap_or(60.0),
+            fog_density,
+            us_aqi,
+        });
+    }
+
+    let mut grid = GlobalWeatherGrid {
+        cells,
+        atmos_tex: Vec::new(),
+        aux_tex: Vec::new(),
+        zone_badges: Vec::new(),
+        version: prev_version,
+        valid: true,
+    };
+    grid.rebuild_textures_and_zones();
+    Some(grid)
+}
+
+// ============================================================================
+// RAINVIEWER GLOBAL + LOCAL ZOOM-IN DOPPLER PRECIPITATION RADAR
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct GlobalRadarGrid {
+    pub rgba: Vec<u8>,
+    pub host: String,
+    pub path: String,
+    pub radar_time: i64,
+    pub version: u64,
+}
+
+impl GlobalRadarGrid {
+    pub fn empty() -> Self {
+        Self {
+            rgba: vec![0u8; GLOBAL_RADAR_W * GLOBAL_RADAR_H * 4],
+            host: String::new(),
+            path: String::new(),
+            radar_time: 0,
+            version: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalRadarPatch {
+    pub rgba: Vec<u8>,
+    /// `[min_lat, max_lat, min_lon, max_lon]` in degrees
+    pub bounds: [f32; 4],
+    pub version: u64,
+    pub valid: bool,
+}
+
+impl LocalRadarPatch {
+    pub fn empty() -> Self {
+        Self {
+            rgba: vec![0u8; LOCAL_RADAR_W * LOCAL_RADAR_H * 4],
+            bounds: [0.0, 0.0, 0.0, 0.0],
+            version: 0,
+            valid: false,
+        }
+    }
+}
+
+pub fn rainviewer_maps_url() -> &'static str {
+    "https://api.rainviewer.com/public/weather-maps.json"
+}
+
+/// Returns `(host, latest_radar_path, unix_timestamp)` from RainViewer `weather-maps.json`.
+pub fn parse_rainviewer_latest_radar(json: &str) -> Option<(String, String, i64)> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let host = root.get("host")?.as_str()?.trim_end_matches('/').to_string();
+    let past = root.get("radar")?.get("past")?.as_array()?;
+    let last = past.last()?;
+    let path = last.get("path")?.as_str()?.to_string();
+    let ts = last.get("time")?.as_i64().unwrap_or(0);
+    Some((host, path, ts))
+}
+
+pub fn rainviewer_tile_url(host: &str, path: &str, z: u32, x: u32, y: u32) -> String {
+    format!("{host}{path}/256/{z}/{x}/{y}/2/1_1.png")
+}
+
+/// Convert WGS-84 `(lat_deg, lon_deg)` to Web Mercator fractional tile coordinates at zoom `z`.
+pub fn lat_lon_to_mercator_tile_f(lat_deg: f64, lon_deg: f64, z: u32) -> (f64, f64) {
+    let n = (1u32 << z) as f64;
+    let x = ((lon_deg + 180.0) / 360.0) * n;
+    let lat_rad = lat_deg.clamp(-85.0511, 85.0511).to_radians();
+    let y = (1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) * 0.5 * n;
+    (x, y)
+}
+
+pub fn mercator_tile_y_to_lat_deg(ty: f64, z: u32) -> f64 {
+    let n = (1u32 << z) as f64;
+    let rad = (std::f64::consts::PI * (1.0 - 2.0 * ty / n)).sinh().atan();
+    rad.to_degrees()
+}
+
+/// Reproject a `z=2` (`4x4`) array of RainViewer 256×256 PNG byte buffers into a `512×256`
+/// equirectangular RGBA8 buffer (row 0 = +90°N, row H-1 = -90°S).
+pub fn reproject_rainviewer_z2_global(tiles: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut decoded: Vec<Option<image::RgbaImage>> = vec![None; 16];
+    for (tx, ty, bytes) in tiles {
+        if *tx < 4 && *ty < 4 {
+            if let Ok(img) = image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
+                decoded[(*ty * 4 + *tx) as usize] = Some(img.to_rgba8());
+            }
+        }
+    }
+
+    let mut out = vec![0u8; GLOBAL_RADAR_W * GLOBAL_RADAR_H * 4];
+    for py in 0..GLOBAL_RADAR_H {
+        let lat = 90.0 - ((py as f64 + 0.5) / GLOBAL_RADAR_H as f64) * 180.0;
+        if lat.abs() > 85.0 {
+            continue;
+        }
+        for px in 0..GLOBAL_RADAR_W {
+            let lon = -180.0 + ((px as f64 + 0.5) / GLOBAL_RADAR_W as f64) * 360.0;
+            let (fx, fy) = lat_lon_to_mercator_tile_f(lat, lon, 2);
+            let tx = (fx.floor() as u32).min(3);
+            let ty = (fy.floor() as u32).min(3);
+            if let Some(ref img) = decoded[(ty * 4 + tx) as usize] {
+                let u = ((fx - tx as f64) * img.width() as f64).clamp(0.0, (img.width() - 1) as f64) as u32;
+                let v = ((fy - ty as f64) * img.height() as f64).clamp(0.0, (img.height() - 1) as f64) as u32;
+                let p = img.get_pixel(u, v).0;
+                if p[3] > 8 {
+                    let idx = (py * GLOBAL_RADAR_W + px) * 4;
+                    out[idx..idx + 4].copy_from_slice(&p);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reproject a `3x3` local grid of `z=5` RainViewer tiles centered on `(center_tx, center_ty)`
+/// into a sharp `512×512` equirectangular RGBA8 patch + `[min_lat, max_lat, min_lon, max_lon]`.
+pub fn reproject_rainviewer_z5_local(
+    center_tx: u32,
+    center_ty: u32,
+    tiles: &[(u32, u32, Vec<u8>)],
+    prev_version: u64,
+) -> LocalRadarPatch {
+    let n = 32u32; // 2^5
+    let min_tx = center_tx as i32 - 1;
+    let min_ty = (center_ty as i32 - 1).clamp(0, (n - 3) as i32);
+    let max_ty = min_ty + 3;
+
+    let min_lon = (min_tx as f64 / n as f64) * 360.0 - 180.0;
+    let max_lon = ((min_tx + 3) as f64 / n as f64) * 360.0 - 180.0;
+    let max_lat = mercator_tile_y_to_lat_deg(min_ty as f64, 5);
+    let min_lat = mercator_tile_y_to_lat_deg(max_ty as f64, 5);
+
+    let mut decoded: Vec<(u32, u32, image::RgbaImage)> = Vec::with_capacity(9);
+    for (tx, ty, bytes) in tiles {
+        if let Ok(img) = image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
+            decoded.push((*tx, *ty, img.to_rgba8()));
+        }
+    }
+
+    let mut out = vec![0u8; LOCAL_RADAR_W * LOCAL_RADAR_H * 4];
+    for py in 0..LOCAL_RADAR_H {
+        // Row 0 = max_lat (north), row H-1 = min_lat (south)
+        let lat = max_lat - ((py as f64 + 0.5) / LOCAL_RADAR_H as f64) * (max_lat - min_lat);
+        for px in 0..LOCAL_RADAR_W {
+            let lon = min_lon + ((px as f64 + 0.5) / LOCAL_RADAR_W as f64) * (max_lon - min_lon);
+            let lon_wrapped = ((lon + 180.0).rem_euclid(360.0)) - 180.0;
+            let (fx, fy) = lat_lon_to_mercator_tile_f(lat, lon_wrapped, 5);
+            let tx = (fx.floor() as i32).rem_euclid(n as i32) as u32;
+            let ty = (fy.floor() as u32).min(n - 1);
+            if let Some((_, _, img)) = decoded.iter().find(|(x, y, _)| *x == tx && *y == ty) {
+                let u = ((fx - fx.floor()) * img.width() as f64).clamp(0.0, (img.width() - 1) as f64) as u32;
+                let v = ((fy - fy.floor()) * img.height() as f64).clamp(0.0, (img.height() - 1) as f64) as u32;
+                let p = img.get_pixel(u, v).0;
+                if p[3] > 8 {
+                    let idx = (py * LOCAL_RADAR_W + px) * 4;
+                    out[idx..idx + 4].copy_from_slice(&p);
+                }
+            }
+        }
+    }
+
+    LocalRadarPatch {
+        rgba: out,
+        bounds: [min_lat as f32, max_lat as f32, min_lon as f32, max_lon as f32],
+        version: prev_version.wrapping_add(1),
+        valid: !decoded.is_empty(),
+    }
+}
+
+// ============================================================================
+// ZOOM-ADAPTIVE CITY & LOCAL-AREA WEATHER GAZETTEER + BATCH PARSER
+// ============================================================================
+
+/// Curated global & regional cities (~155) for crisp mid-zoom weather badges (`IMG_1818.png` style).
+pub const WORLD_WEATHER_CITIES: &[(&str, f64, f64)] = &[
+    // United Kingdom & Ireland (dense regional coverage)
+    ("London", 51.507, -0.128), ("Sheffield", 53.381, -1.470), ("Leeds", 53.801, -1.549),
+    ("Manchester", 53.481, -2.243), ("Birmingham", 52.486, -1.890), ("Liverpool", 53.408, -2.992),
+    ("Nottingham", 52.955, -1.158), ("Newcastle", 54.978, -1.618), ("Edinburgh", 55.953, -3.188),
+    ("Glasgow", 55.864, -4.252), ("Bristol", 51.454, -2.588), ("Cardiff", 51.482, -3.179),
+    ("Belfast", 54.597, -5.930), ("Dublin", 53.350, -6.260), ("York", 53.960, -1.087),
+    ("Middlesbrough", 54.574, -1.235), ("Durham", 54.775, -1.585), ("Harrogate", 53.992, -1.542),
+    ("Blackburn", 53.749, -2.482), ("Chester", 53.193, -2.893), ("Stoke-on-Trent", 53.003, -2.179),
+    ("Leicester", 52.637, -1.139), ("Lincoln", 53.231, -0.541), ("Peterborough", 52.570, -0.241),
+    ("Cambridge", 52.205, 0.122), ("Oxford", 51.752, -1.258), ("Milton Keynes", 52.041, -0.759),
+    ("Northampton", 52.241, -0.903), ("Southampton", 50.910, -1.404), ("Brighton", 50.823, -0.137),
+    ("Norwich", 52.631, 1.297), ("Plymouth", 50.376, -4.143), ("Aberdeen", 57.150, -2.094),
+    ("Inverness", 57.478, -4.225), ("Cork", 51.898, -8.476),
+    // Continental Europe
+    ("Paris", 48.857, 2.352), ("Lyon", 45.764, 4.836), ("Marseille", 43.296, 5.370),
+    ("Bordeaux", 44.838, -0.579), ("Brussels", 50.850, 4.352), ("Amsterdam", 52.368, 4.904),
+    ("Berlin", 52.520, 13.405), ("Munich", 48.135, 11.582), ("Frankfurt", 50.111, 8.682),
+    ("Hamburg", 53.551, 9.994), ("Zurich", 47.377, 8.542), ("Vienna", 48.208, 16.374),
+    ("Madrid", 40.417, -3.704), ("Barcelona", 41.387, 2.169), ("Lisbon", 38.722, -9.139),
+    ("Rome", 41.903, 12.496), ("Milan", 45.464, 9.190), ("Naples", 40.852, 14.268),
+    ("Athens", 37.984, 23.728), ("Istanbul", 41.008, 28.978), ("Prague", 50.076, 14.438),
+    ("Warsaw", 52.230, 21.012), ("Budapest", 47.498, 19.040), ("Bucharest", 44.427, 26.103),
+    ("Kyiv", 50.450, 30.523), ("Copenhagen", 55.676, 12.568), ("Oslo", 59.914, 10.752),
+    ("Stockholm", 59.329, 18.069), ("Helsinki", 60.170, 24.938), ("Reykjavik", 64.147, -21.943),
+    ("Moscow", 55.756, 37.617), ("St Petersburg", 59.934, 30.335),
+    // North America
+    ("New York", 40.713, -74.006), ("Boston", 42.360, -71.059), ("Washington DC", 38.907, -77.037),
+    ("Miami", 25.762, -80.192), ("Atlanta", 33.749, -84.388), ("Chicago", 41.878, -87.630),
+    ("Detroit", 42.331, -83.046), ("Minneapolis", 44.978, -93.265), ("Dallas", 32.777, -96.797),
+    ("Houston", 29.760, -95.370), ("Denver", 39.739, -104.990), ("Phoenix", 33.448, -112.074),
+    ("Los Angeles", 34.052, -118.244), ("San Francisco", 37.775, -122.419), ("Seattle", 47.606, -122.332),
+    ("Las Vegas", 36.169, -115.140), ("Anchorage", 61.218, -149.900), ("Honolulu", 21.307, -157.858),
+    ("Toronto", 43.653, -79.383), ("Montreal", 45.502, -73.567), ("Vancouver", 49.283, -123.121),
+    ("Calgary", 51.045, -114.072), ("Mexico City", 19.433, -99.133), ("Guadalajara", 20.660, -103.350),
+    ("Havana", 23.114, -82.367), ("Panama City", 8.982, -79.519),
+    // South America
+    ("Bogota", 4.711, -74.072), ("Lima", -12.046, -77.043), ("Santiago", -33.449, -70.669),
+    ("Buenos Aires", -34.604, -58.382), ("Sao Paulo", -23.551, -46.633), ("Rio de Janeiro", -22.907, -43.173),
+    ("Brasilia", -15.794, -47.883), ("Caracas", 10.481, -66.904), ("Quito", -0.181, -78.468),
+    // Middle East & Africa
+    ("Cairo", 30.044, 31.236), ("Casablanca", 33.573, -7.590), ("Algiers", 36.754, 3.059),
+    ("Lagos", 6.524, 3.379), ("Accra", 5.604, -0.187), ("Nairobi", -1.292, 36.822),
+    ("Addis Ababa", 9.032, 38.747), ("Johannesburg", -26.204, 28.047), ("Cape Town", -33.925, 18.424),
+    ("Riyadh", 24.714, 46.675), ("Dubai", 25.205, 55.271), ("Doha", 25.285, 51.531),
+    ("Tel Aviv", 32.085, 34.782), ("Tehran", 35.689, 51.389), ("Baghdad", 33.315, 44.366),
+    // Asia & Oceania
+    ("Mumbai", 19.076, 72.878), ("Delhi", 28.614, 77.209), ("Bengaluru", 12.972, 77.595),
+    ("Kolkata", 22.573, 88.364), ("Karachi", 24.861, 67.001), ("Dhaka", 23.810, 90.413),
+    ("Bangkok", 13.756, 100.502), ("Singapore", 1.352, 103.820), ("Kuala Lumpur", 3.139, 101.687),
+    ("Jakarta", -6.209, 106.846), ("Manila", 14.600, 120.984), ("Ho Chi Minh", 10.823, 106.630),
+    ("Hanoi", 21.029, 105.854), ("Hong Kong", 22.319, 114.169), ("Taipei", 25.033, 121.565),
+    ("Shanghai", 31.230, 121.474), ("Beijing", 39.904, 116.407), ("Shenzhen", 22.543, 114.058),
+    ("Chengdu", 30.573, 104.067), ("Seoul", 37.567, 126.978), ("Tokyo", 35.676, 139.650),
+    ("Osaka", 34.694, 135.502), ("Sapporo", 43.062, 141.354), ("Ulaanbaatar", 47.886, 106.906),
+    ("Almaty", 43.222, 76.851), ("Novosibirsk", 55.008, 82.936), ("Vladivostok", 43.116, 131.885),
+    ("Perth", -31.951, 115.861), ("Sydney", -33.869, 151.209), ("Melbourne", -37.814, 144.963),
+    ("Brisbane", -27.470, 153.025), ("Auckland", -36.849, 174.763), ("Christchurch", -43.532, 172.636),
+];
+
+/// Pick up to `max_count` cities near `(center_lat, center_lon)` scaled to camera altitude.
+pub fn select_visible_cities(
+    center_lat: f64,
+    center_lon: f64,
+    alt_km: f64,
+    max_count: usize,
+) -> Vec<(String, f64, f64)> {
+    let half_span_deg = (alt_km / 220.0).clamp(2.0, 42.0);
+    let cos_lat = center_lat.to_radians().cos().abs().max(0.25);
+    let mut scored: Vec<(f64, &str, f64, f64)> = WORLD_WEATHER_CITIES
+        .iter()
+        .filter_map(|&(name, lat, lon)| {
+            let dlat = lat - center_lat;
+            let mut dlon = lon - center_lon;
+            if dlon > 180.0 { dlon -= 360.0; }
+            if dlon < -180.0 { dlon += 360.0; }
+            if dlat.abs() <= half_span_deg && (dlon * cos_lat).abs() <= half_span_deg * 1.45 {
+                let d2 = dlat * dlat + (dlon * cos_lat) * (dlon * cos_lat);
+                Some((d2, name, lat, lon))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored
+        .into_iter()
+        .take(max_count)
+        .map(|(_, n, la, lo)| (n.to_string(), la, lo))
+        .collect()
+}
+
+pub fn open_meteo_batch_url(coords: &[(String, f64, f64)]) -> String {
+    let lats: Vec<String> = coords.iter().map(|c| format!("{:.4}", c.1)).collect();
+    let lons: Vec<String> = coords.iter().map(|c| format!("{:.4}", c.2)).collect();
+    format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,cloud_cover,precipitation,wind_speed_10m,wind_direction_10m,visibility,relative_humidity_2m&wind_speed_unit=ms",
+        lats.join(","),
+        lons.join(",")
+    )
+}
+
+pub fn open_meteo_aq_batch_url(coords: &[(String, f64, f64)]) -> String {
+    let lats: Vec<String> = coords.iter().map(|c| format!("{:.4}", c.1)).collect();
+    let lons: Vec<String> = coords.iter().map(|c| format!("{:.4}", c.2)).collect();
+    format!(
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={}&longitude={}&current=us_aqi",
+        lats.join(","),
+        lons.join(",")
+    )
+}
+
+/// Parse Open-Meteo multi-coordinate (or single-coordinate) batch Forecast + AQI JSON into `RegionalWeatherPoint`s.
+pub fn parse_open_meteo_batch(
+    coords: &[(String, f64, f64)],
+    tier: u8,
+    wx_json: &str,
+    aq_json: Option<&str>,
+) -> Vec<RegionalWeatherPoint> {
+    let wx_root: Value = match serde_json::from_str(wx_json) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let wx_items: Vec<&Value> = if let Some(arr) = wx_root.as_array() {
+        arr.iter().collect()
+    } else if wx_root.is_object() {
+        vec![&wx_root]
+    } else {
+        return Vec::new();
+    };
+
+    let aq_root: Option<Value> = aq_json.and_then(|s| serde_json::from_str(s).ok());
+    let aq_items: Vec<&Value> = match aq_root.as_ref() {
+        Some(Value::Array(arr)) => arr.iter().collect(),
+        Some(v) if v.is_object() => vec![v],
+        _ => Vec::new(),
+    };
+
+    let mut out = Vec::with_capacity(coords.len());
+    for (i, (name, lat, lon)) in coords.iter().enumerate() {
+        let Some(item) = wx_items.get(i) else { break };
+        let Some(cur) = item.get("current") else { continue };
+        let f = |k: &str| cur.get(k).and_then(|v| v.as_f64()).map(|x| x as f32);
+        let vis_m = f("visibility");
+        let hum = f("relative_humidity_2m");
+        let aqi = aq_items
+            .get(i)
+            .and_then(|v| v.get("current"))
+            .and_then(|c| c.get("us_aqi"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u16);
+
+        out.push(RegionalWeatherPoint {
+            name: name.clone(),
+            lat_deg: *lat,
+            lon_deg: *lon,
+            tier,
+            temp_c: f("temperature_2m"),
+            wind_speed_mps: f("wind_speed_10m"),
+            wind_dir_deg: f("wind_direction_10m"),
+            us_aqi: aqi,
+            precip_mm: f("precipitation"),
+            visibility_km: vis_m.map(|m| m / 1000.0),
+            fog_density: fog_density_from_obs(vis_m, hum),
+            humidity_pct: hum,
+            cloud_cover_pct: f("cloud_cover"),
+        });
+    }
+    out
+}
+
+/// Extract distinct local neighborhoods, districts, suburbs, and towns from Photon reverse-geocode GeoJSON
+/// (e.g. `"Parson Cross"`, `"Hillsborough"`, `"Chaucer"`, `"Rotherham"`).
+pub fn parse_photon_local_places(json: &str) -> Vec<(String, f64, f64)> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(feats) = root.get("features").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for feat in feats {
+        let Some(coords) = feat
+            .get("geometry")
+            .and_then(|g| g.get("coordinates"))
+            .and_then(|c| c.as_array())
+        else {
+            continue;
+        };
+        if coords.len() < 2 {
+            continue;
+        }
+        let (Some(lon), Some(lat)) = (coords[0].as_f64(), coords[1].as_f64()) else {
+            continue;
+        };
+        let Some(props) = feat.get("properties") else {
+            continue;
+        };
+        // Prefer district / locality / city / county / name for local weather areas
+        let candidate = props
+            .get("district")
+            .and_then(|v| v.as_str())
+            .or_else(|| props.get("locality").and_then(|v| v.as_str()))
+            .or_else(|| props.get("city").and_then(|v| v.as_str()))
+            .or_else(|| props.get("name").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .unwrap_or("");
+        if candidate.is_empty() || out.iter().any(|(n, _, _): &(String, f64, f64)| n.eq_ignore_ascii_case(candidate)) {
+            continue;
+        }
+        out.push((candidate.to_string(), lat, lon));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +1449,36 @@ mod tests {
         assert!(sample.is_local_obs);
         assert_eq!(sample.temp_c, Some(6.4));
         assert!((sample.wind_speed_mps.unwrap() - 4.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_rainviewer_mercator_batch_weather_and_local_places() {
+        let rv = r#"{"host":"https://tilecache.rainviewer.com","radar":{"past":[{"time":1700,"path":"/v2/radar/abc"}]}}"#;
+        let (host, path, ts) = parse_rainviewer_latest_radar(rv).unwrap();
+        assert_eq!(host, "https://tilecache.rainviewer.com");
+        assert_eq!(path, "/v2/radar/abc");
+        assert_eq!(ts, 1700);
+
+        let (tx, ty) = lat_lon_to_mercator_tile_f(53.381, -1.470, 5);
+        assert!((tx - 15.869).abs() < 0.05);
+        let lat_back = mercator_tile_y_to_lat_deg(ty, 5);
+        assert!((lat_back - 53.381).abs() < 1e-4);
+
+        let cities = select_visible_cities(53.381, -1.470, 900.0, 8);
+        assert!(cities.iter().any(|c| c.0 == "Sheffield"));
+        assert!(cities.iter().any(|c| c.0 == "Leeds"));
+
+        let wx = r#"[{"current":{"temperature_2m":5.2,"cloud_cover":80,"precipitation":0.4,"wind_speed_10m":6.0,"wind_direction_10m":210,"visibility":3000,"relative_humidity_2m":93}}]"#;
+        let aq = r#"[{"current":{"us_aqi":24}}]"#;
+        let pts = parse_open_meteo_batch(&[("Sheffield".into(), 53.381, -1.470)], 1, wx, Some(aq));
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].temp_c, Some(5.2));
+        assert_eq!(pts[0].us_aqi, Some(24));
+        assert!(pts[0].fog_density > 0.5);
+
+        let photon = r#"{"features":[{"geometry":{"coordinates":[-1.482,53.428]},"properties":{"district":"Parson Cross","locality":"Chaucer","name":"Deerlands Close"}}]}"#;
+        let places = parse_photon_local_places(photon);
+        assert_eq!(places.len(), 1);
+        assert_eq!(places[0].0, "Parson Cross");
     }
 }

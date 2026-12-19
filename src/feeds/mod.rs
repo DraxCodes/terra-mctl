@@ -35,7 +35,10 @@ use crate::feeds::ships::{Ship, ShipStaticMeta};
 use crate::feeds::space_weather::{
     AuroraGrid, DsnLink, LightningStrike, OrbitalLaunch, SpaceWeatherAlert, SpaceWeatherSummary,
 };
-use crate::feeds::weather::{AggregatedWeather, WeatherStation};
+use crate::feeds::weather::{
+    AggregatedWeather, GlobalRadarGrid, GlobalWeatherGrid, LocalRadarPatch, RegionalWeatherPoint,
+    WeatherStation,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedStatus {
@@ -179,6 +182,15 @@ pub struct TelemetryState {
     pub weather_stations: Vec<WeatherStation>,
     pub weather_stations_meta: FeedMeta,
     pub active_weather: Option<AggregatedWeather>,
+    pub global_weather: GlobalWeatherGrid,
+    pub global_weather_meta: FeedMeta,
+    pub global_radar: GlobalRadarGrid,
+    pub local_radar: LocalRadarPatch,
+    pub radar_meta: FeedMeta,
+    pub regional_weather: Vec<RegionalWeatherPoint>,
+    pub regional_weather_key: Option<(u8, i32, i32)>,
+    pub local_radar_key: Option<(u32, u32, i64)>,
+    pub pinpoint_weather_key: Option<(i32, i32)>,
     pub global_events: Vec<GlobalEvent>,
     pub events_meta: FeedMeta,
     pub internet_outages: Vec<InternetOutage>,
@@ -240,6 +252,15 @@ impl TelemetryState {
             weather_stations: Vec::new(),
             weather_stations_meta: FeedMeta::default(),
             active_weather: None,
+            global_weather: GlobalWeatherGrid::empty(),
+            global_weather_meta: FeedMeta::default(),
+            global_radar: GlobalRadarGrid::empty(),
+            local_radar: LocalRadarPatch::empty(),
+            radar_meta: FeedMeta::default(),
+            regional_weather: Vec::new(),
+            regional_weather_key: None,
+            local_radar_key: None,
+            pinpoint_weather_key: None,
             global_events: Vec::new(),
             events_meta: FeedMeta::default(),
             internet_outages: Vec::new(),
@@ -1682,6 +1703,117 @@ async fn native_feed_supervisor(
         });
     }
 
+    // 9. Global Atmospheric Grid (24x12 Open-Meteo Forecast + Air Quality, 15m polite cadence)
+    {
+        let client = client.clone();
+        let state = state.clone();
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            while is_active_gen(&gen_arc, my_gen) {
+                let wx_fut = client.get(weather::open_meteo_global_grid_url()).send();
+                let aq_fut = client.get(weather::open_meteo_global_aq_grid_url()).send();
+                let (wx_r, aq_r) = tokio::join!(wx_fut, aq_fut);
+                let wx_body = match wx_r {
+                    Ok(r) if r.status().is_success() => r.text().await.ok(),
+                    Ok(r) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.global_weather_meta
+                                .mark_http_error(r.status().as_u16(), "Open-Meteo Grid");
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.global_weather_meta
+                                .mark_net_error(format!("Open-Meteo Grid: {e}"));
+                        }
+                        None
+                    }
+                };
+                let aq_body = match aq_r {
+                    Ok(r) if r.status().is_success() => r.text().await.ok(),
+                    _ => None,
+                };
+                if let Some(wx_txt) = wx_body {
+                    let prev_v = state.lock().map(|g| g.global_weather.version).unwrap_or(0);
+                    if let Some(grid) =
+                        weather::parse_open_meteo_global_grid(&wx_txt, aq_body.as_deref(), prev_v)
+                    {
+                        if let Ok(mut g) = state.lock() {
+                            g.global_weather = grid;
+                            g.global_weather_meta.mark_live("OPEN-METEO-GLOBAL");
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+            }
+        });
+    }
+
+    // 10. Global Live Doppler Precipitation Radar (RainViewer z=2 4x4 tiles, 10m polite cadence)
+    {
+        let client = client.clone();
+        let state = state.clone();
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            while is_active_gen(&gen_arc, my_gen) {
+                match client.get(weather::rainviewer_maps_url()).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        if let Ok(body) = r.text().await {
+                            if let Some((host, path, ts)) =
+                                weather::parse_rainviewer_latest_radar(&body)
+                            {
+                                let mut futs = Vec::with_capacity(16);
+                                for ty in 0..4u32 {
+                                    for tx in 0..4u32 {
+                                        let c = client.clone();
+                                        let url = weather::rainviewer_tile_url(&host, &path, 2, tx, ty);
+                                        futs.push(async move {
+                                            let bytes = match c.get(&url).send().await {
+                                                Ok(resp) if resp.status().is_success() => {
+                                                    resp.bytes().await.ok().map(|b| b.to_vec())
+                                                }
+                                                _ => None,
+                                            };
+                                            (tx, ty, bytes)
+                                        });
+                                    }
+                                }
+                                let results = futures_util::future::join_all(futs).await;
+                                let tiles: Vec<(u32, u32, Vec<u8>)> = results
+                                    .into_iter()
+                                    .filter_map(|(tx, ty, b)| b.map(|v| (tx, ty, v)))
+                                    .collect();
+                                if !tiles.is_empty() {
+                                    let rgba = weather::reproject_rainviewer_z2_global(&tiles);
+                                    if let Ok(mut g) = state.lock() {
+                                        g.global_radar.rgba = rgba;
+                                        g.global_radar.host = host;
+                                        g.global_radar.path = path;
+                                        g.global_radar.radar_time = ts;
+                                        g.global_radar.version = g.global_radar.version.wrapping_add(1);
+                                        g.radar_meta.mark_live("RAINVIEWER-DOPPLER");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.radar_meta.mark_http_error(r.status().as_u16(), "RainViewer");
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.radar_meta.mark_net_error(format!("RainViewer: {e}"));
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            }
+        });
+    }
+
     // Keep tokio runtime alive until superseded by a newer feed generation
     while is_active_gen(&gen_arc, my_gen) {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2227,6 +2359,87 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
             },
         );
     }
+    // 5. WASM Global Atmospheric Grid (Open-Meteo 24x12, CORS-native, 15m cadence)
+    {
+        let state = state.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            while is_active_gen(&gen_arc, my_gen) {
+                if let Ok(wx_txt) = wasm_fetch_text(&weather::open_meteo_global_grid_url(), &[]).await {
+                    let aq_txt = wasm_fetch_text(&weather::open_meteo_global_aq_grid_url(), &[]).await.ok();
+                    let prev_v = state.lock().map(|g| g.global_weather.version).unwrap_or(0);
+                    if let Some(grid) =
+                        weather::parse_open_meteo_global_grid(&wx_txt, aq_txt.as_deref(), prev_v)
+                    {
+                        if let Ok(mut g) = state.lock() {
+                            g.global_weather = grid;
+                            g.global_weather_meta.mark_live("OPEN-METEO-GLOBAL");
+                        }
+                    }
+                }
+                gloo_timers::future::TimeoutFuture::new(900_000).await;
+            }
+        });
+    }
+
+    // 6. WASM Global RainViewer Doppler Radar (z=2 tiles, CORS-native, 10m cadence)
+    {
+        let state = state.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            while is_active_gen(&gen_arc, my_gen) {
+                if let Ok(body) = wasm_fetch_text(weather::rainviewer_maps_url(), &[]).await {
+                    if let Some((host, path, ts)) = weather::parse_rainviewer_latest_radar(&body) {
+                        let mut tiles = Vec::with_capacity(16);
+                        for ty in 0..4u32 {
+                            for tx in 0..4u32 {
+                                let url = weather::rainviewer_tile_url(&host, &path, 2, tx, ty);
+                                if let Ok(bytes) = wasm_fetch_bytes(&url).await {
+                                    tiles.push((tx, ty, bytes));
+                                }
+                            }
+                        }
+                        if !tiles.is_empty() {
+                            let rgba = weather::reproject_rainviewer_z2_global(&tiles);
+                            if let Ok(mut g) = state.lock() {
+                                g.global_radar.rgba = rgba;
+                                g.global_radar.host = host;
+                                g.global_radar.path = path;
+                                g.global_radar.radar_time = ts;
+                                g.global_radar.version = g.global_radar.version.wrapping_add(1);
+                                g.radar_meta.mark_live("RAINVIEWER-DOPPLER");
+                            }
+                        }
+                    }
+                }
+                gloo_timers::future::TimeoutFuture::new(600_000).await;
+            }
+        });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn wasm_fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    let opts = web_sys::RequestInit::new();
+    opts.set_method("GET");
+    opts.set_mode(web_sys::RequestMode::Cors);
+    let req = web_sys::Request::new_with_str_and_init(url, &opts)
+        .map_err(|e| format!("{e:?}"))?;
+    let window = web_sys::window().ok_or_else(|| "no window".to_string())?;
+    let resp_val = JsFuture::from(window.fetch_with_request(&req))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let resp: web_sys::Response = resp_val.dyn_into().map_err(|e| format!("{e:?}"))?;
+    if !resp.ok() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let ab_promise = resp.array_buffer().map_err(|e| format!("{e:?}"))?;
+    let ab = JsFuture::from(ab_promise).await.map_err(|e| format!("{e:?}"))?;
+    let u8_arr = js_sys::Uint8Array::new(&ab);
+    Ok(u8_arr.to_vec())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2749,6 +2962,332 @@ pub fn request_street_labels(
                 if let Ok(mut g) = state.lock() {
                     g.street_labels = labels;
                 }
+            }
+        });
+    }
+}
+
+/// On-demand high-resolution `z=5` (`3x3` tiles) RainViewer Doppler radar patch around `(lat, lon)`.
+/// Strictly cached by `(tile_x, tile_y, radar_timestamp)` so it only fetches when panning to a new region.
+pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64) {
+    let (fx, fy) = weather::lat_lon_to_mercator_tile_f(lat_deg, lon_deg, 5);
+    let center_tx = (fx.floor() as u32).min(31);
+    let center_ty = (fy.floor() as u32).min(31);
+
+    let (host, path, prev_ver) = {
+        let Ok(mut g) = state.lock() else { return };
+        if g.global_radar.host.is_empty() || g.global_radar.path.is_empty() {
+            return;
+        }
+        let key = (center_tx, center_ty, g.global_radar.radar_time);
+        if g.local_radar_key == Some(key) {
+            return;
+        }
+        g.local_radar_key = Some(key);
+        (
+            g.global_radar.host.clone(),
+            g.global_radar.path.clone(),
+            g.local_radar.version,
+        )
+    };
+
+    let tile_coords: Vec<(u32, u32)> = (-1i32..=1)
+        .flat_map(|dy| {
+            let ty = (center_ty as i32 + dy).clamp(0, 31) as u32;
+            (-1i32..=1).map(move |dx| {
+                let tx = (center_tx as i32 + dx).rem_euclid(32) as u32;
+                (tx, ty)
+            })
+        })
+        .collect();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::Builder::new()
+            .name("terra-local-radar".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    let Ok(client) = reqwest::Client::builder()
+                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
+                        .timeout(std::time::Duration::from_secs(8))
+                        .build()
+                    else {
+                        return;
+                    };
+                    let futs = tile_coords.into_iter().map(|(tx, ty)| {
+                        let c = client.clone();
+                        let url = weather::rainviewer_tile_url(&host, &path, 5, tx, ty);
+                        async move {
+                            let bytes = match c.get(&url).send().await {
+                                Ok(r) if r.status().is_success() => {
+                                    r.bytes().await.ok().map(|b| b.to_vec())
+                                }
+                                _ => None,
+                            };
+                            (tx, ty, bytes)
+                        }
+                    });
+                    let tiles: Vec<(u32, u32, Vec<u8>)> = futures_util::future::join_all(futs)
+                        .await
+                        .into_iter()
+                        .filter_map(|(tx, ty, b)| b.map(|v| (tx, ty, v)))
+                        .collect();
+                    if !tiles.is_empty() {
+                        let patch =
+                            weather::reproject_rainviewer_z5_local(center_tx, center_ty, &tiles, prev_ver);
+                        if let Ok(mut g) = state.lock() {
+                            g.local_radar = patch;
+                        }
+                    }
+                });
+            })
+            .ok();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut tiles = Vec::with_capacity(9);
+            for (tx, ty) in tile_coords {
+                let url = weather::rainviewer_tile_url(&host, &path, 5, tx, ty);
+                if let Ok(bytes) = wasm_fetch_bytes(&url).await {
+                    tiles.push((tx, ty, bytes));
+                }
+            }
+            if !tiles.is_empty() {
+                let patch =
+                    weather::reproject_rainviewer_z5_local(center_tx, center_ty, &tiles, prev_ver);
+                if let Ok(mut g) = state.lock() {
+                    g.local_radar = patch;
+                }
+            }
+        });
+    }
+}
+
+/// Zoom-adaptive Regional / City / Local-Area / Pinpoint Weather engine:
+/// - `alt_km > 7,500`: uses pre-computed global climatic zone averages (zero extra API calls)
+/// - `1,200 .. 7,500 km` (Tier 1): batch-fetches Open-Meteo weather + AQI for visible cities
+/// - `< 1,200 km` (Tier 2): discovers real local suburbs/districts/towns via Photon around the camera
+///   (e.g. Parson Cross, Hillsborough, Sheffield) + nearby cities, and batch-fetches weather + AQI!
+/// - `< 320 km` (Tier 3): automatically runs full Multi-Provider Consensus aggregation for exact center!
+pub fn request_regional_weather(
+    state: SharedTelemetry,
+    lat_deg: f64,
+    lon_deg: f64,
+    alt_km: f64,
+    relay_url: Option<String>,
+) {
+    if alt_km > 7_500.0 {
+        return;
+    }
+
+    let tier: u8 = if alt_km < 1_200.0 { 2 } else { 1 };
+    let grid_scale = if tier == 2 {
+        if alt_km < 220.0 { 16.0 } else { 4.0 }
+    } else {
+        0.5
+    };
+    let key = (
+        tier,
+        (lat_deg * grid_scale).round() as i32,
+        (lon_deg * grid_scale).round() as i32,
+    );
+
+    let need_regional = {
+        let Ok(mut g) = state.lock() else { return };
+        if g.regional_weather_key == Some(key) {
+            false
+        } else {
+            g.regional_weather_key = Some(key);
+            true
+        }
+    };
+
+    // Tier 3: Pinpoint best-aggregation right at camera crosshair when zoomed all the way in (< 320 km)
+    let need_pinpoint = if alt_km < 320.0 {
+        let pkey = ((lat_deg * 35.0).round() as i32, (lon_deg * 35.0).round() as i32);
+        if let Ok(mut g) = state.lock() {
+            if g.pinpoint_weather_key == Some(pkey) {
+                false
+            } else {
+                g.pinpoint_weather_key = Some(pkey);
+                true
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !need_regional && !need_pinpoint {
+        return;
+    }
+
+    let visible_cities = weather::select_visible_cities(lat_deg, lon_deg, alt_km, 22);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let st_clone = state.clone();
+        std::thread::Builder::new()
+            .name("terra-regional-wx".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    let Ok(client) = reqwest::Client::builder()
+                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
+                        .timeout(std::time::Duration::from_secs(9))
+                        .gzip(true)
+                        .build()
+                    else {
+                        return;
+                    };
+
+                    let mut targets: Vec<(String, f64, f64)> = Vec::new();
+                    let mut center_place_name: Option<String> = None;
+
+                    if tier == 2 {
+                        // Discover local districts/suburbs/towns around camera using 5-point Photon cross
+                        let step = (alt_km / 1_400.0).clamp(0.035, 0.45);
+                        let cos_lat = lat_deg.to_radians().cos().abs().max(0.25);
+                        let probes = [
+                            (lat_deg, lon_deg),
+                            (lat_deg + step, lon_deg),
+                            (lat_deg - step, lon_deg),
+                            (lat_deg, lon_deg + step / cos_lat),
+                            (lat_deg, lon_deg - step / cos_lat),
+                        ];
+                        let futs = probes.iter().map(|&(la, lo)| {
+                            let c = client.clone();
+                            let url = events::photon_reverse_url(la, lo, relay_url.as_deref());
+                            async move {
+                                match c.get(&url).send().await {
+                                    Ok(r) if r.status().is_success() => r.text().await.ok(),
+                                    _ => None,
+                                }
+                            }
+                        });
+                        let bodies = futures_util::future::join_all(futs).await;
+                        for (idx, body_opt) in bodies.into_iter().enumerate() {
+                            if let Some(body) = body_opt {
+                                let places = weather::parse_photon_local_places(&body);
+                                if idx == 0 && center_place_name.is_none() {
+                                    if let Some((first_name, _, _)) = places.first() {
+                                        center_place_name = Some(first_name.clone());
+                                    }
+                                }
+                                for (name, la, lo) in places {
+                                    if !targets.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
+                                        targets.push((name, la, lo));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Fill remaining slots with visible cities
+                    for (name, la, lo) in visible_cities {
+                        if targets.len() >= 24 {
+                            break;
+                        }
+                        if !targets.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
+                            targets.push((name, la, lo));
+                        }
+                    }
+
+                    if need_regional && !targets.is_empty() {
+                        let wx_fut = client.get(weather::open_meteo_batch_url(&targets)).send();
+                        let aq_fut = client.get(weather::open_meteo_aq_batch_url(&targets)).send();
+                        let (wx_r, aq_r) = tokio::join!(wx_fut, aq_fut);
+                        if let Ok(r) = wx_r {
+                            if r.status().is_success() {
+                                if let Ok(wx_txt) = r.text().await {
+                                    let aq_txt = match aq_r {
+                                        Ok(ar) if ar.status().is_success() => ar.text().await.ok(),
+                                        _ => None,
+                                    };
+                                    let pts = weather::parse_open_meteo_batch(
+                                        &targets,
+                                        tier,
+                                        &wx_txt,
+                                        aq_txt.as_deref(),
+                                    );
+                                    if !pts.is_empty() {
+                                        if let Ok(mut g) = st_clone.lock() {
+                                            g.regional_weather = pts;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if need_pinpoint {
+                        let lbl = center_place_name.unwrap_or_else(|| {
+                            format!("{:.2}°, {:.2}°", lat_deg, lon_deg)
+                        });
+                        request_aggregated_weather(st_clone, lbl, lat_deg, lon_deg);
+                    }
+                });
+            })
+            .ok();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let st_clone = state.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut targets: Vec<(String, f64, f64)> = Vec::new();
+            let mut center_place_name: Option<String> = None;
+
+            if tier == 2 {
+                let url = events::photon_reverse_url(lat_deg, lon_deg, relay_url.as_deref());
+                if let Ok(body) = wasm_fetch_text(&url, &[]).await {
+                    let places = weather::parse_photon_local_places(&body);
+                    if let Some((first_name, _, _)) = places.first() {
+                        center_place_name = Some(first_name.clone());
+                    }
+                    for p in places {
+                        if !targets.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&p.0)) {
+                            targets.push(p);
+                        }
+                    }
+                }
+            }
+            for c in visible_cities {
+                if targets.len() >= 20 {
+                    break;
+                }
+                if !targets.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&c.0)) {
+                    targets.push(c);
+                }
+            }
+            if need_regional && !targets.is_empty() {
+                if let Ok(wx_txt) = wasm_fetch_text(&weather::open_meteo_batch_url(&targets), &[]).await {
+                    let aq_txt = wasm_fetch_text(&weather::open_meteo_aq_batch_url(&targets), &[]).await.ok();
+                    let pts = weather::parse_open_meteo_batch(&targets, tier, &wx_txt, aq_txt.as_deref());
+                    if !pts.is_empty() {
+                        if let Ok(mut g) = st_clone.lock() {
+                            g.regional_weather = pts;
+                        }
+                    }
+                }
+            }
+            if need_pinpoint {
+                let lbl = center_place_name.unwrap_or_else(|| format!("{:.2}°, {:.2}°", lat_deg, lon_deg));
+                request_aggregated_weather(st_clone, lbl, lat_deg, lon_deg);
             }
         });
     }

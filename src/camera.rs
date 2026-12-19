@@ -191,7 +191,7 @@ pub struct PlanetCamera {
 }
 
 impl PlanetCamera {
-    pub const MIN_ALTITUDE_KM: f64 = 75.0;
+    pub const MIN_ALTITUDE_KM: f64 = 12.0;
     pub const MAX_ALTITUDE_KM: f64 = 72_000.0;
 
     pub fn new(lat_deg: f64, lon_deg: f64, altitude_km: f64, aspect: f64) -> Self {

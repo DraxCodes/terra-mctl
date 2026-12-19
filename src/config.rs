@@ -90,6 +90,64 @@ pub enum ProjectionMode {
     FlatMctl,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WeatherHeatmapMode {
+    Off = 0,
+    Temperature = 1,
+    AirQuality = 2,
+    WindSpeed = 3,
+}
+
+impl WeatherHeatmapMode {
+    pub const ALL: [WeatherHeatmapMode; 4] = [
+        Self::Off,
+        Self::Temperature,
+        Self::AirQuality,
+        Self::WindSpeed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Temperature => "TEMP",
+            Self::AirQuality => "AQI",
+            Self::WindSpeed => "WIND",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WeatherBadgeMetric {
+    Temp = 0,
+    Wind = 1,
+    Aqi = 2,
+    Precip = 3,
+    FogVis = 4,
+    Humidity = 5,
+}
+
+impl WeatherBadgeMetric {
+    pub const ALL: [WeatherBadgeMetric; 6] = [
+        Self::Temp,
+        Self::Wind,
+        Self::Aqi,
+        Self::Precip,
+        Self::FogVis,
+        Self::Humidity,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Temp => "TEMP",
+            Self::Wind => "WIND",
+            Self::Aqi => "AQI",
+            Self::Precip => "RAIN",
+            Self::FogVis => "FOG",
+            Self::Humidity => "HUM",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerPreset {
     AllLive,
@@ -162,6 +220,11 @@ pub struct LayerConfig {
     pub lightning: bool,
     pub severe_weather: bool,
     pub weather_stations: bool,
+    pub weather_radar: bool,
+    pub weather_clouds: bool,
+    pub weather_fog: bool,
+    pub weather_wind: bool,
+    pub weather_badges: bool,
     // Disasters, Thermal, Conflict & OSINT
     pub disasters: bool,
     pub thermal_firms: bool,
@@ -212,6 +275,11 @@ impl Default for LayerConfig {
             lightning: true,
             severe_weather: true,
             weather_stations: true,
+            weather_radar: true,
+            weather_clouds: true,
+            weather_fog: false,
+            weather_wind: true,
+            weather_badges: true,
             disasters: true,
             thermal_firms: true,
             conflicts: true,
@@ -264,6 +332,11 @@ impl LayerConfig {
             lightning: false,
             severe_weather: false,
             weather_stations: false,
+            weather_radar: false,
+            weather_clouds: false,
+            weather_fog: false,
+            weather_wind: false,
+            weather_badges: false,
             disasters: false,
             thermal_firms: false,
             conflicts: false,
@@ -300,6 +373,11 @@ impl LayerConfig {
                 self.lightning = true;
                 self.severe_weather = true;
                 self.weather_stations = true;
+                self.weather_radar = true;
+                self.weather_clouds = true;
+                self.weather_fog = true;
+                self.weather_wind = true;
+                self.weather_badges = true;
                 self.disasters = true;
                 self.aurora = true;
                 self.ocean_buoys = true;
@@ -349,6 +427,11 @@ impl LayerConfig {
             "lightning" => self.lightning = enabled,
             "severe_weather" | "weather" => self.severe_weather = enabled,
             "weather_stations" | "metar" => self.weather_stations = enabled,
+            "weather_radar" | "radar" => self.weather_radar = enabled,
+            "weather_clouds" | "clouds" => self.weather_clouds = enabled,
+            "weather_fog" | "fog" => self.weather_fog = enabled,
+            "weather_wind" | "wind" => self.weather_wind = enabled,
+            "weather_badges" | "regional_weather" => self.weather_badges = enabled,
             "disasters" | "eonet" | "gdacs" => self.disasters = enabled,
             "thermal_firms" | "firms" => self.thermal_firms = enabled,
             "conflicts" | "acled" => self.conflicts = enabled,
@@ -367,6 +450,8 @@ impl LayerConfig {
 pub struct AppConfig {
     pub theme: StyleTheme,
     pub projection: ProjectionMode,
+    pub weather_heatmap: WeatherHeatmapMode,
+    pub weather_metric: WeatherBadgeMetric,
     pub layers: LayerConfig,
     pub show_hud: bool,
     pub auto_rotate: bool,
@@ -405,6 +490,8 @@ impl Default for AppConfig {
         Self {
             theme: StyleTheme::MctlGreen,
             projection: ProjectionMode::Globe3D,
+            weather_heatmap: WeatherHeatmapMode::Off,
+            weather_metric: WeatherBadgeMetric::Temp,
             layers: LayerConfig::default(),
             show_hud: true,
             auto_rotate: true,
