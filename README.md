@@ -65,16 +65,18 @@ Every live data layer displays explicit provenance (`SGP4-LIVE`, `LIVE`, `CACHED
 | Domain | Layer | Live Source | Auth &amp; Polite Cadence |
 | :--- | :--- | :--- | :--- |
 | **Geography** | Continents, Coastlines, Borders | Natural Earth 50m (upgradable to 10m via `scripts/fetch_geo_data.ps1 -HighRes`) | Embedded · Zero key |
-| **Space** | Satellites, ISS, Tiangong, Hubble | [CelesTrak](https://celestrak.org/) GP/OMM (`stations`, `visual`, `weather`, `gps-ops`) + SGP4/SDP4 60 FPS | Zero key · 2h polite refresh |
+| **Space** | Satellites (9 mission classes), ISS, Tiangong, Hubble | [CelesTrak](https://celestrak.org/) GP/OMM (`stations`, `science`, `military`, `weather`, `gps-ops`, `galileo`, `resource`, `iridium-NEXT`, `visual`) + SGP4/SDP4 60 FPS | Zero key · 2h polite refresh · Per-category HUD chips |
 | **Space Weather** | Aurora Oval, Kp, Solar Wind, X-Ray, R/S/G Scales &amp; Alerts | [NOAA SWPC](https://www.swpc.noaa.gov/) OVATION (360×181), Planetary Kp, Solar Wind, IMF Bz, GOES X-Ray, Scales &amp; Alerts | Zero key · 3–5 min |
 | **Deep Space** | Live DSN Dish Beams &amp; Spacecraft Links | [NASA DSN Now](https://eyes.nasa.gov/dsn/dsn.html) (`dsn.xml` live Az/El beams from Goldstone, Madrid &amp; Canberra) | Zero key · 15 s |
 | **Launches** | Upcoming Orbital Rocket Launches | [Launch Library 2](https://thespacedevs.com/llapi) pad coordinates, vehicle, orbit &amp; live `T-` countdown | Zero key · 30 min (2 req/hr) |
-| **Aviation** | Live ADS-B Aircraft | [OpenSky Network](https://opensky-network.org/) (45 s + 429 cooldown) + [ADSB.lol](https://api.adsb.lol/) (20 s multi-hub) | Zero key · Geodesic dead-reckoning |
-| **Maritime** | Live AIS Vessels &amp; Shipping Lanes | [Digitraffic Finland AIS](https://www.digitraffic.fi/en/marine-traffic/) (60 s) + [Open Waters AIS](https://openwaters.io/) WS + optional [AISStream.io](https://aisstream.io/) WS | Zero key · Optional free keys for full global WS |
+| **Aviation** | Live Civil &amp; Military ADS-B + Flight Paths + Airframe Specs | [OpenSky Network](https://opensky-network.org/) + [ADSB.lol](https://api.adsb.lol/) (`/v2/mil`, `/v2/ladd`, hubs) + [HexDB](https://hexdb.io/) aircraft/route enrichment | Zero key · Geodesic dead-reckoning &amp; live trails |
+| **Maritime** | Commercial, Naval/Military &amp; Fishing AIS Vessels | [Digitraffic Finland AIS](https://www.digitraffic.fi/en/marine-traffic/) (locations + vessel static metadata) + [Open Waters AIS](https://openwaters.io/) WS + optional [AISStream.io](https://aisstream.io/) WS | Zero key · Flag state, class, IMO, draught &amp; dest |
 | **Ocean Science** | Weather Buoys, DART Tsunami, Argo Floats &amp; Gliders | NOAA NDBC (800+ buoys + DART stations), [Argovis](https://argovis.colorado.edu/) Argo floats, [IOOS Gliders](https://gliders.ioos.us/) | Zero key · Optional `ARGOVIS_API_KEY` |
-| **Seismic &amp; Weather** | Earthquakes, Severe Polygons, Cyclones, Tsunamis &amp; Lightning | USGS 24h Quakes, NOAA NWS Polygons, NOAA NHC Cyclones, NOAA NTWC/PTWC Tsunami Atom, [Blitzortung](https://www.blitzortung.org/) Live WS | Zero key · 60 s–3 min / Live WS |
-| **Disasters &amp; OSINT** | Volcanoes, Wildfires, Floods, Thermal &amp; Conflict | USGS Elevated Volcanoes, NASA EONET v3, GDACS, optional NASA FIRMS VIIRS &amp; ACLED | Zero key · Optional free keys for FIRMS / ACLED |
-| **Internet &amp; EW** | Submarine Fiber Cables, IXPs, Outages &amp; GPS Jamming | [TeleGeography v3](https://www.submarinecablemap.com/) (~735 cables, ~1,948 landings/IXPs), Georgia Tech IODA Outages, [GPSJam](https://gpsjam.org/) H3 EW | Zero key · 5 min / 60 min |
+| **Unified Weather** | Global METAR Stations + Multi-Provider Aggregated Forecast &amp; AQI | [Aviation Weather Center](https://aviationweather.gov/) (72 airports) + [Open-Meteo](https://open-meteo.com/) (ECMWF + GFS + ICON + AQI + Marine) + [MET Norway](https://api.met.no/) + [Bright Sky DWD](https://brightsky.dev/) + NDBC Buoy blending | Zero key · Weighted consensus, spread &amp; 5-day forecast |
+| **Seismic &amp; Hazards** | Earthquakes, Severe Polygons, Cyclones, Tsunamis &amp; Lightning | USGS 24h Quakes, NOAA NWS Polygons, NOAA NHC Cyclones, NOAA NTWC/PTWC Tsunami Atom, [Blitzortung](https://www.blitzortung.org/) Live WS | Zero key · 60 s–3 min / Live WS |
+| **Disasters, News &amp; OSINT** | Volcanoes, Wildfires, Geolocated World/Military News, Thermal &amp; Conflict | USGS Volcanoes, NASA EONET v3, GDACS, BBC World &amp; Al Jazeera RSS (geolocated), optional NASA FIRMS VIIRS &amp; ACLED | Zero key · Optional free keys for FIRMS / ACLED |
+| **Internet &amp; EW** | Capacity-Weighted Submarine Cables, IXPs, Outages &amp; Clickable GPSJam EW | [TeleGeography v3](https://www.submarinecablemap.com/) (Tbps capacity, fiber pairs, owners &amp; corridor redundancy), Georgia Tech IODA Outages, [GPSJam](https://gpsjam.org/) H3 EW | Zero key · 5 min / 60 min |
+| **Cartographic Labels** | Progressive Countries → Cities → Optional Street Detail (`<250 km`) | Embedded geopolitical gazetteer + tile-cached [Photon / OpenStreetMap](https://photon.komoot.io/) reverse geocoder | Zero key · Opt-in street toggle |
 
 ---
 
@@ -170,18 +172,17 @@ Automated GitHub Releases for Windows, Linux, macOS (Apple Silicon + Intel), and
 
 ---
 
-## Beta Roadmap (`v0.2.0-beta.1`)
+## Beta Feature Checklist (`v0.2.0-beta.1`)
 
-Planned focus areas for the upcoming Beta release:
-
-- [ ] **Deep Aviation &amp; Flight Paths:** Live historical &amp; projected flight paths for selected aircraft, enriched public aircraft metadata (airframe type/model, airline/operator, registration, route &amp; public seating/capacity specs).
-- [ ] **Clickable Red Markers &amp; Full EW/Hazard Inspection:** Make every red/alert marker (GPSJam GNSS interference hexes, thermal hotspots, conflict bursts) selectable with full contextual telemetry in the right inspector.
-- [ ] **Military &amp; Defense Intelligence Layer:** Stronger visual differentiation between civil and military aircraft, naval vessels, deployments, and publicly reported training exercises with dedicated tactical symbology and filters.
-- [ ] **Geolocated News Correlation:** Live public news/OSINT feeds correlated geographically to regions, active hazards, and incidents directly on the globe.
-- [ ] **Progressive Cartographic Labels:** Toggleable multi-scale map labels scaling smoothly from country names and major cities down to optional street-level detail at close zoom.
-- [ ] **Expanded Maritime &amp; Fishing Fleet Telemetry:** Richer vessel metadata (vessel class, flag state, fishing vessel activity/gear &amp; public maritime details).
-- [ ] **Categorized Satellite Catalog &amp; Filters:** Expanded orbital catalog filterable by mission class (`Science`, `Military`, `Weather`, `Communications`, `GNSS`, `Earth Observation`, `Space Stations`).
-- [ ] **Capacity-Accurate Submarine Cable Intelligence:** Real-world submarine cable capacity (Tbps), fiber pair counts, consortium/ownership, RFS year, redundancy/fallback route relationships, and traffic-weighted optical pulse visualization.
+- [x] **Deep Aviation &amp; Flight Paths:** Live historical &amp; projected flight paths for selected aircraft, enriched public aircraft metadata (airframe type/model, airline/operator, registration, route &amp; public seating/capacity specs).
+- [x] **Clickable Red Markers &amp; Full EW/Hazard Inspection:** Every red/alert marker (GPSJam GNSS interference hexes, thermal hotspots, conflict bursts) is selectable with full contextual telemetry in the right inspector.
+- [x] **Military &amp; Defense Intelligence Layer:** Distinct tactical symbology and independent toggles for civil vs. military aircraft, naval vessels, and military/exercise news dispatches.
+- [x] **Multi-Provider Aggregated Global &amp; Local Weather:** Global METAR station layer plus weighted consensus aggregation across Open-Meteo (ECMWF + GFS + ICON + Air Quality + Marine), MET Norway, Bright Sky DWD, live METARs, and NOAA NDBC buoys with spread, confidence score, and 5-day forecast.
+- [x] **Geolocated News Correlation:** Live BBC World &amp; Al Jazeera RSS feeds correlated geographically across 65+ regions with military/defense classification and clickable inspection.
+- [x] **Progressive Cartographic Labels:** Toggleable multi-scale map labels scaling smoothly from country names and major cities down to optional zoom-in street detail (`< 250 km`).
+- [x] **Expanded Maritime &amp; Fishing Fleet Telemetry:** Vessel class differentiation (commercial, naval, fishing), flag state, IMO, callsign, dimensions, draught, destination, and navigation status.
+- [x] **Categorized Satellite Catalog &amp; Filters:** Expanded 9-group CelesTrak orbital catalog color-coded and filterable by mission class (`STN`, `SCI`, `MIL`, `WX`, `COM`, `GNSS`, `OBS`).
+- [x] **Capacity-Accurate Submarine Cable Intelligence:** Real-world submarine cable capacity (Tbps), fiber pair counts, consortium/ownership, RFS year, corridor redundancy/fallback peer count, clickable inspection, and capacity-weighted optical pulse visualization.
 
 ---
 
