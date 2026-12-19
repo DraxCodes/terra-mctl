@@ -26,6 +26,14 @@
 //  24 = Live Surface Weather Station (METAR circle + flight category color)
 //  25 = Geolocated News / Military Dispatch (broadcast diamond: gold #FFD86B or crimson #FF6E54)
 //  26 = Animated Live Wind Streamline Particle (sleek tapered directional wind streak)
+//  27 = Nuclear Power Plant / Reactor (3-blade radioactive trefoil emblem inside containment ring)
+//  28 = Megascale Power Station (high-voltage lightning bolt inside fuel-coded power hexagon)
+//  29 = Ionizing Radiation Monitor (Safecast Geiger reticle + radial ticks, dose-coded)
+//  30 = Global Financial Hub (Stock Exchange OPEN/CLOSED pulse or Central Bank gold crest)
+//  31 = PeeringDB Tier-1 Datacenter (3-blade server-rack silhouette)
+//  32 = Subsea Cable Fault / Maintenance Alert (warning triangle + broken link)
+//  33 = Air Quality Sensor (OpenAQ v3 atmospheric ring, PM2.5 color-coded)
+//  34 = Near-Earth Asteroid (NASA NeoWs faceted asteroid + orbital halo)
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -653,6 +661,157 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
             hex_rgb(255.0, 216.0, 107.0) * 1.02 * pulse,
             hex_rgb(255.0, 110.0, 84.0) * 1.24 * pulse,
             in.param1 > 0.5
+        );
+    }
+    case 27u: {
+        // Nuclear Power Plant / Reactor: authentic 3-blade radioactive trefoil inside containment ring!
+        // param1: 0 = Operating (#BEFF3B), 1 = Construction/Commissioning (#FFB838), 2 = Shutdown/Floating (#64E4FF)
+        let ang = atan2(p.y, p.x);
+        // 3 symmetrical 60-degree blades centered at 30°, 150°, 270°
+        let sector = sin(3.0 * ang);
+        let blade_band = smoothstep(0.23, 0.28, r) * smoothstep(0.70, 0.64, r);
+        let blades = smoothstep(0.18, 0.42, sector) * blade_band;
+        let core = smoothstep(0.18, 0.11, r);
+        let ring = smoothstep(0.06, 0.015, abs(r - 0.84));
+        let d_outline = min(abs(r - 0.84), r - 0.72);
+        fill_mask = clamp(max(max(blades, core), ring * 0.92), 0.0, 1.0);
+        outline_mask = smoothstep(0.16, 0.02, d_outline) * 0.85;
+        let pulse = 0.90 + 0.10 * sin(time * 2.6 + in.param0 * 6.28);
+        let mode = i32(in.param1 + 0.5);
+        if (mode == 1) {
+            fill_col = hex_rgb(255.0, 188.0, 56.0) * 1.15 * pulse;
+        } else if (mode >= 2) {
+            fill_col = hex_rgb(98.0, 224.0, 255.0) * 1.05 * pulse;
+        } else {
+            fill_col = hex_rgb(190.0, 255.0, 59.0) * 1.15 * pulse;
+        }
+    }
+    case 28u: {
+        // Megascale Power Station: crisp high-voltage lightning bolt inside a fuel-coded hexagon!
+        // param1: 1=Hydro (#3AE8FF), 2=Solar (#FFD84A), 3=Wind (#58FF9C), 4=LNG/Gas (#FF9442)
+        let q = abs(p);
+        let hex_d = max(q.x * 0.866025 + q.y * 0.5, q.y) - 0.78;
+        let hex_ring = abs(hex_d) - 0.075;
+        // 3-segment crisp lightning bolt
+        var db = sd_segment(p, vec2<f32>(0.12, 0.48), vec2<f32>(-0.22, 0.02));
+        db = min(db, sd_segment(p, vec2<f32>(-0.22, 0.02), vec2<f32>(0.20, 0.02)));
+        db = min(db, sd_segment(p, vec2<f32>(0.20, 0.02), vec2<f32>(-0.14, -0.48)));
+        let bolt_d = db - 0.085;
+        let d_all = min(hex_ring, bolt_d);
+        fill_mask = smoothstep(0.06, -0.025, d_all);
+        outline_mask = smoothstep(0.18, 0.04, min(hex_d, bolt_d)) * 0.82;
+        let fkind = i32(in.param1 + 0.5);
+        if (fkind == 1) {
+            fill_col = hex_rgb(58.0, 232.0, 255.0) * 1.05;
+        } else if (fkind == 2) {
+            fill_col = hex_rgb(255.0, 216.0, 74.0) * 1.10;
+        } else if (fkind == 3) {
+            fill_col = hex_rgb(88.0, 255.0, 156.0) * 1.05;
+        } else {
+            fill_col = hex_rgb(255.0, 148.0, 66.0) * 1.08;
+        }
+    }
+    case 29u: {
+        // Safecast Ionizing Radiation Sensor: Geiger reticle + 3 radial 120-deg ticks
+        // param1: dose norm (0..1 -> 0..1.0 uSv/h)
+        let ring = abs(r - 0.62) - 0.08;
+        let core = r - 0.20;
+        let ang = atan2(p.y, p.x);
+        let ticks = smoothstep(0.75, 0.94, cos(3.0 * ang))
+            * smoothstep(0.62, 0.70, r)
+            * smoothstep(0.95, 0.86, r);
+        let d = min(ring, core);
+        fill_mask = clamp(max(smoothstep(0.06, -0.025, d) * 0.90, ticks * 0.88), 0.0, 1.0);
+        outline_mask = smoothstep(0.18, 0.05, d) * 0.72;
+        let dose = clamp(in.param1, 0.0, 1.0);
+        if (dose < 0.35) {
+            fill_col = hex_rgb(88.0, 245.0, 156.0) * 0.96;
+        } else if (dose < 0.70) {
+            fill_col = hex_rgb(255.0, 216.0, 74.0) * 1.12;
+        } else {
+            fill_col = hex_rgb(255.0, 78.0, 104.0) * 1.32;
+        }
+    }
+    case 30u: {
+        // Global Financial Hub: Stock Exchange (OPEN emerald pulse / CLOSED slate) or Central Bank (gold crest)
+        // param1: 0 = Exchange CLOSED, 1 = Exchange OPEN, 2 = Central Bank
+        let q = abs(p);
+        let oct = max(max(q.x, q.y), (q.x + q.y) * 0.7071) - 0.74;
+        let oct_ring = abs(oct) - 0.085;
+        let inner = (q.x + q.y) - 0.34;
+        let mode = i32(in.param1 + 0.5);
+        if (mode >= 2) {
+            // Central Bank: gold octagonal vault + twin horizontal currency bars
+            let bar1 = sd_box(p - vec2<f32>(0.0, 0.14), vec2<f32>(0.34, 0.06));
+            let bar2 = sd_box(p - vec2<f32>(0.0, -0.14), vec2<f32>(0.34, 0.06));
+            let d = min(oct_ring, min(bar1, bar2));
+            fill_mask = smoothstep(0.06, -0.025, d);
+            outline_mask = smoothstep(0.18, 0.04, oct) * 0.85;
+            fill_col = hex_rgb(255.0, 214.0, 88.0) * 1.14;
+        } else {
+            let d = min(oct_ring, inner);
+            let pulse = select(1.0, 0.86 + 0.14 * sin(time * 3.4), mode == 1);
+            fill_mask = smoothstep(0.06, -0.025, d);
+            outline_mask = smoothstep(0.18, 0.04, oct) * 0.82;
+            fill_col = select(
+                hex_rgb(112.0, 168.0, 198.0) * 0.86,
+                hex_rgb(72.0, 255.0, 148.0) * 1.18 * pulse,
+                mode == 1
+            );
+        }
+    }
+    case 31u: {
+        // PeeringDB Tier-1 Datacenter / IXP Facility: 3-blade server-rack silhouette!
+        let b1 = sd_box(p - vec2<f32>(0.0, 0.44), vec2<f32>(0.56, 0.13));
+        let b2 = sd_box(p, vec2<f32>(0.56, 0.13));
+        let b3 = sd_box(p - vec2<f32>(0.0, -0.44), vec2<f32>(0.56, 0.13));
+        let d_rack = min(b1, min(b2, b3));
+        fill_mask = smoothstep(0.06, -0.025, d_rack) * 0.90;
+        outline_mask = smoothstep(0.18, 0.04, d_rack) * 0.72;
+        // Mega peering hubs (param1 > 0.5) glow vibrant cyber-violet, regional hubs cool cyan
+        fill_col = mix(
+            hex_rgb(68.0, 224.0, 255.0) * 0.90,
+            hex_rgb(172.0, 134.0, 255.0) * 1.12,
+            clamp(in.param1, 0.0, 1.0)
+        );
+    }
+    case 32u: {
+        // Subsea Cable Fault / Maintenance Alert: crisp warning triangle + horizontal fault bar
+        let tri = max(max(p.y + 0.48 - (0.98 - abs(p.x) * 1.48), -0.64 - p.y), abs(p.x) - 0.74);
+        let tri_ring = abs(tri) - 0.09;
+        let bar = sd_box(p - vec2<f32>(0.0, -0.14), vec2<f32>(0.26, 0.08));
+        let d = min(tri_ring, bar);
+        fill_mask = smoothstep(0.06, -0.025, d);
+        outline_mask = smoothstep(0.18, 0.04, tri) * 0.80;
+        fill_col = hex_rgb(255.0, 108.0, 158.0) * 1.18;
+    }
+    case 33u: {
+        // OpenAQ Air Quality Station: clean atmospheric ring + inner molecule dot
+        let ring = abs(r - 0.64) - 0.10;
+        let dot_c = r - 0.22;
+        let d = min(ring, dot_c);
+        fill_mask = smoothstep(0.07, -0.03, d) * 0.88;
+        outline_mask = smoothstep(0.20, 0.06, d) * 0.65;
+        let pm = clamp(in.param1, 0.0, 1.0);
+        if (pm < 0.30)      { fill_col = hex_rgb(74.0, 232.0, 142.0) * 0.92; }
+        else if (pm < 0.65) { fill_col = hex_rgb(245.0, 218.0, 72.0) * 1.02; }
+        else                { fill_col = hex_rgb(255.0, 104.0, 72.0) * 1.14; }
+    }
+    case 34u: {
+        // Near-Earth Asteroid (NASA NeoWs): tumbling faceted asteroid + orbital warning halo
+        let rp = rot2d(p, time * 0.8 + in.param0 * 6.28);
+        let ang = atan2(rp.y, rp.x);
+        let rock_r = 0.42 + 0.11 * sin(5.0 * ang) + 0.07 * cos(3.0 * ang);
+        let d_rock = r - rock_r;
+        let halo = abs(r - 0.82) - 0.05;
+        let is_haz = in.param1 > 0.5;
+        let pulse = select(1.0, 0.84 + 0.16 * sin(time * 4.0), is_haz);
+        fill_mask = max(smoothstep(0.06, -0.03, d_rock), smoothstep(0.06, -0.02, halo) * 0.72);
+        outline_mask = smoothstep(0.18, 0.05, d_rock) * 0.80;
+        fill_col = select(
+            hex_rgb(255.0, 178.0, 92.0) * 1.08,
+            hex_rgb(255.0, 86.0, 138.0) * 1.32 * pulse,
+            is_haz
         );
     }
     default: {
