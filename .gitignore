@@ -1,5 +1,6 @@
 ﻿/target/
 /web/pkg/
+/previews/
 *.log
 .DS_Store
 Thumbs.db
