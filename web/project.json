@@ -178,6 +178,36 @@
         "type": "bool",
         "value": true
       },
+      "weather_radar": {
+        "order": 22,
+        "text": "Layer: Live Doppler Rain Radar",
+        "type": "bool",
+        "value": true
+      },
+      "weather_clouds": {
+        "order": 22,
+        "text": "Layer: Global Cloud Coverage",
+        "type": "bool",
+        "value": true
+      },
+      "weather_fog": {
+        "order": 22,
+        "text": "Layer: Fog & Low-Visibility Density",
+        "type": "bool",
+        "value": false
+      },
+      "weather_wind": {
+        "order": 22,
+        "text": "Layer: Animated Live Wind Streamlines",
+        "type": "bool",
+        "value": true
+      },
+      "weather_badges": {
+        "order": 22,
+        "text": "Layer: Zoom-Adaptive Regional Weather Badges",
+        "type": "bool",
+        "value": true
+      },
       "disasters": {
         "order": 23,
         "text": "Layer: Global Disasters (EONET / GDACS)",
