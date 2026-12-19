@@ -637,7 +637,11 @@ impl PlanetRenderer {
                 depth_write_enabled: false,
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: Default::default(),
-                bias: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: -1,
+                    slope_scale: -0.5,
+                    clamp: 0.0,
+                },
             }),
             multisample: Default::default(),
             multiview: None,
@@ -1010,6 +1014,14 @@ impl PlanetRenderer {
             self.uploaded_local_radar_version = telemetry.local_radar.version;
         }
 
+        let alt_km_wx = camera.altitude_km();
+        let local_blend = if telemetry.local_radar.valid {
+            ((2_600.0 - alt_km_wx) / 900.0).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let zoom_wx = ((15_000.0_f32 / (alt_km_wx.max(200.0) as f32)).ln() / 75.0_f32.ln())
+            .clamp(0.0, 1.0);
         let wx_uniforms = WeatherUniforms {
             flags: [
                 if config.layers.weather_radar { 1.0 } else { 0.0 },
@@ -1019,14 +1031,10 @@ impl PlanetRenderer {
             ],
             local_bounds: telemetry.local_radar.bounds,
             meta: [
-                if telemetry.local_radar.valid && camera.altitude_km() < 2_400.0 {
-                    1.0
-                } else {
-                    0.0
-                },
+                local_blend,
                 if telemetry.global_weather.valid { 1.0 } else { 0.0 },
                 if telemetry.global_radar.version > 0 { 1.0 } else { 0.0 },
-                0.0,
+                zoom_wx,
             ],
         };
         queue.write_buffer(&self.weather_uniform_buf, 0, bytemuck::bytes_of(&wx_uniforms));

@@ -350,6 +350,24 @@ pub fn draw_hud(
         }
     }
 
+    // 9. Compact Doppler Radar Playback Bar (bottom-center floating pill when radar is enabled)
+    if config.layers.weather_radar && !config.wallpaper_mode {
+        draw_radar_playback_bar(ctx, camera, telemetry, &pal, now);
+    }
+
+    // 10. Compact Dynamic Meteorological Legend (Doppler dBZ + active Temp/AQI/Wind heatmap scale)
+    if (config.layers.weather_radar || config.weather_heatmap != WeatherHeatmapMode::Off)
+        && !config.wallpaper_mode
+    {
+        draw_weather_legend(
+            ctx,
+            config,
+            telemetry.selected.is_some(),
+            &pal,
+            hud_w,
+        );
+    }
+
     action
 }
 
@@ -2100,8 +2118,12 @@ fn draw_left_layer_browser(
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
-                            let radar_cnt = if telemetry.local_radar.valid && camera.altitude_km() < 2_400.0 {
-                                "Z5 HI-RES"
+                            let radar_cnt = if telemetry.local_radar.valid && camera.altitude_km() < 2_500.0 {
+                                match telemetry.local_radar.zoom {
+                                    7 => "Z7 ULTRA",
+                                    6 => "Z6 HI-RES",
+                                    _ => "Z5 HI-RES",
+                                }
                             } else {
                                 "GLOBAL"
                             };
@@ -4713,6 +4735,345 @@ fn draw_pinpoint_weather_banner(
                 });
         });
     clicked_details
+}
+
+/// Compact bottom-center Doppler radar playback controller with Play/Pause, step buttons,
+/// clickable frame timeline scrubber, UTC timestamp readout, and active zoom tier badge.
+fn draw_radar_playback_bar(
+    ctx: &Context,
+    camera: &PlanetCamera,
+    telemetry: &mut TelemetryState,
+    pal: &HudPalette,
+    now: DateTime<Utc>,
+) {
+    let frame_count = telemetry.radar_frames.len();
+    let cur_idx = if frame_count > 0 {
+        telemetry.radar_frame_idx.min(frame_count - 1)
+    } else {
+        0
+    };
+    let active_time = telemetry
+        .active_radar_frame()
+        .map(|f| (f.time, f.is_nowcast))
+        .unwrap_or((telemetry.global_radar.radar_time, false));
+
+    Area::new(Id::new("terra_radar_playback_bar"))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0_f32, -62.0_f32))
+        .order(Order::Middle)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(pal.bg)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+
+                        draw_provenance_badge(ui, "DOPPLER", pal.info);
+
+                        // Play / Pause toggle
+                        let play_lbl = if telemetry.radar_playback_playing {
+                            "❚❚"
+                        } else {
+                            "▶"
+                        };
+                        let play_btn = Button::new(
+                            RichText::new(play_lbl)
+                                .font(FontId::monospace(9.5_f32))
+                                .color(if telemetry.radar_playback_playing {
+                                    pal.ok
+                                } else {
+                                    pal.accent_bright
+                                }),
+                        )
+                        .fill(if telemetry.radar_playback_playing {
+                            pal.bg_active
+                        } else {
+                            pal.bg_deep
+                        })
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(1))
+                        .min_size(Vec2::new(22.0_f32, 18.0_f32));
+                        if ui
+                            .add_enabled(frame_count >= 2, play_btn)
+                            .on_hover_text("Play / Pause animated Doppler radar timeline")
+                            .clicked()
+                        {
+                            telemetry.radar_playback_playing = !telemetry.radar_playback_playing;
+                        }
+
+                        // Step back / forward
+                        let step_btn = |ui: &mut Ui, lbl: &str| {
+                            ui.add_enabled(
+                                frame_count >= 2,
+                                Button::new(
+                                    RichText::new(lbl)
+                                        .font(FontId::monospace(9.5_f32))
+                                        .color(pal.text),
+                                )
+                                .fill(pal.bg_deep)
+                                .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                                .corner_radius(CornerRadius::same(1))
+                                .min_size(Vec2::new(18.0_f32, 18.0_f32)),
+                            )
+                            .clicked()
+                        };
+                        if step_btn(ui, "‹") {
+                            telemetry.radar_playback_playing = false;
+                            let prev = (cur_idx + frame_count - 1) % frame_count;
+                            telemetry.select_radar_frame(prev);
+                        }
+
+                        // Interactive clickable frame scrubber pills
+                        if frame_count > 0 {
+                            let mut jump_to: Option<usize> = None;
+                            for i in 0..frame_count {
+                                let is_cur = i == cur_idx;
+                                let meta = &telemetry.radar_frames[i];
+                                let cached = telemetry.radar_global_frames.contains_key(&meta.time);
+                                let fill = if is_cur {
+                                    if meta.is_nowcast {
+                                        pal.warn
+                                    } else {
+                                        pal.accent
+                                    }
+                                } else if cached {
+                                    Color32::from_rgba_unmultiplied(
+                                        pal.info.r(),
+                                        pal.info.g(),
+                                        pal.info.b(),
+                                        120,
+                                    )
+                                } else {
+                                    pal.bg_deep
+                                };
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(if is_cur { 14.0_f32 } else { 10.0_f32 }, 10.0_f32),
+                                    Sense::click(),
+                                );
+                                ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(2),
+                                    Stroke::new(1.0_f32, pal.border_dim),
+                                    StrokeKind::Inside,
+                                );
+                                if resp.clicked() {
+                                    jump_to = Some(i);
+                                }
+                            }
+                            if let Some(target_idx) = jump_to {
+                                telemetry.radar_playback_playing = false;
+                                telemetry.select_radar_frame(target_idx);
+                            }
+                        }
+
+                        if step_btn(ui, "›") {
+                            telemetry.radar_playback_playing = false;
+                            let next = (cur_idx + 1) % frame_count;
+                            telemetry.select_radar_frame(next);
+                        }
+
+                        // UTC timestamp + relative offset / NOWCAST tag
+                        let ts_str = if active_time.0 > 0 {
+                            if let Some(dt) = DateTime::from_timestamp(active_time.0, 0) {
+                                let mins = (now - dt).num_minutes();
+                                let rel = if active_time.1 {
+                                    "NOWCAST".to_string()
+                                } else if mins <= 12 {
+                                    "LIVE".to_string()
+                                } else {
+                                    format!("-{}m", mins)
+                                };
+                                format!("{} UTC · {}", dt.format("%H:%M"), rel)
+                            } else {
+                                "SYNC...".to_string()
+                            }
+                        } else {
+                            "SYNC...".to_string()
+                        };
+                        ui.label(
+                            RichText::new(ts_str)
+                                .font(FontId::monospace(9.5_f32))
+                                .color(if active_time.1 {
+                                    pal.warn
+                                } else {
+                                    pal.accent_bright
+                                })
+                                .strong(),
+                        );
+
+                        // Active zoom resolution indicator
+                        let zoom_lbl =
+                            if telemetry.local_radar.valid && camera.altitude_km() < 2_500.0 {
+                                format!("Z{}", telemetry.local_radar.zoom)
+                            } else {
+                                "Z2".to_string()
+                            };
+                        draw_provenance_badge(ui, &zoom_lbl, pal.ok);
+                    });
+                });
+        });
+}
+
+/// Compact floating meteorological color-scale legend for Doppler Radar and active Heatmaps.
+fn draw_weather_legend(
+    ctx: &Context,
+    config: &AppConfig,
+    right_inspector_open: bool,
+    pal: &HudPalette,
+    hud_w: f32,
+) {
+    // Keep clear of the 300pt right target inspector when open on standard/wide screens
+    let right_offset = if right_inspector_open && hud_w >= 1100.0_f32 {
+        -316.0_f32
+    } else {
+        -10.0_f32
+    };
+
+    Area::new(Id::new("terra_weather_legend"))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(right_offset, -62.0_f32))
+        .order(Order::Middle)
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(pal.bg)
+                .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+                    if config.layers.weather_radar {
+                        draw_legend_ramp(
+                            ui,
+                            "DOPPLER dBZ",
+                            &[
+                                Color32::from_rgb(76, 168, 236),
+                                Color32::from_rgb(54, 174, 255),
+                                Color32::from_rgb(48, 102, 255),
+                                Color32::from_rgb(255, 186, 44),
+                                Color32::from_rgb(244, 46, 76),
+                                Color32::from_rgb(255, 134, 236),
+                            ],
+                            &["LT", "MOD", "HVY", "EXTR"],
+                            pal,
+                        );
+                    }
+
+                    match config.weather_heatmap {
+                        WeatherHeatmapMode::Off => {}
+                        WeatherHeatmapMode::Temperature => {
+                            draw_legend_ramp(
+                                ui,
+                                "TEMP (°C)",
+                                &[
+                                    Color32::from_rgb(98, 62, 210),
+                                    Color32::from_rgb(48, 134, 255),
+                                    Color32::from_rgb(56, 224, 232),
+                                    Color32::from_rgb(64, 232, 138),
+                                    Color32::from_rgb(255, 198, 64),
+                                    Color32::from_rgb(255, 74, 74),
+                                ],
+                                &["-40°", "0°", "+20°", "+45°"],
+                                pal,
+                            );
+                        }
+                        WeatherHeatmapMode::AirQuality => {
+                            draw_legend_ramp(
+                                ui,
+                                "US AQI",
+                                &[
+                                    Color32::from_rgb(48, 224, 132),
+                                    Color32::from_rgb(245, 218, 72),
+                                    Color32::from_rgb(255, 138, 48),
+                                    Color32::from_rgb(248, 62, 82),
+                                    Color32::from_rgb(184, 78, 255),
+                                ],
+                                &["0", "100", "200", "300+"],
+                                pal,
+                            );
+                        }
+                        WeatherHeatmapMode::WindSpeed => {
+                            draw_legend_ramp(
+                                ui,
+                                "WIND (kt)",
+                                &[
+                                    Color32::from_rgb(26, 128, 162),
+                                    Color32::from_rgb(56, 222, 240),
+                                    Color32::from_rgb(104, 138, 255),
+                                    Color32::from_rgb(236, 84, 212),
+                                    Color32::from_rgb(255, 198, 72),
+                                ],
+                                &["5", "20", "35", "55+"],
+                                pal,
+                            );
+                        }
+                    }
+                });
+        });
+}
+
+fn draw_legend_ramp(
+    ui: &mut Ui,
+    title: &str,
+    stops: &[Color32],
+    labels: &[&str],
+    pal: &HudPalette,
+) {
+    let bar_w = 148.0_f32;
+    let bar_h = 6.0_f32;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0_f32;
+        ui.label(
+            RichText::new(title)
+                .font(FontId::monospace(8.2_f32))
+                .color(pal.text_dim)
+                .strong(),
+        );
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, bar_h), Sense::hover());
+        let segs = stops.len().saturating_sub(1).max(1);
+        let seg_w = bar_w / segs as f32;
+        for i in 0..segs {
+            let c0 = stops[i];
+            let c1 = stops[(i + 1).min(stops.len() - 1)];
+            // Subdivide each stop into 4 micro-steps for a smooth gradient bar
+            for s in 0..4 {
+                let t = (s as f32 + 0.5) / 4.0;
+                let col = Color32::from_rgb(
+                    (c0.r() as f32 * (1.0 - t) + c1.r() as f32 * t).round() as u8,
+                    (c0.g() as f32 * (1.0 - t) + c1.g() as f32 * t).round() as u8,
+                    (c0.b() as f32 * (1.0 - t) + c1.b() as f32 * t).round() as u8,
+                );
+                let x0 = rect.left() + (i as f32 + s as f32 / 4.0) * seg_w;
+                let x1 = rect.left() + (i as f32 + (s + 1) as f32 / 4.0) * seg_w + 0.4;
+                let sr = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
+                ui.painter().rect_filled(sr, CornerRadius::ZERO, col);
+            }
+        }
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, pal.border_dim),
+            StrokeKind::Inside,
+        );
+        ui.horizontal(|ui| {
+            ui.set_width(bar_w);
+            let n = labels.len().max(1);
+            for (idx, lbl) in labels.iter().enumerate() {
+                ui.label(
+                    RichText::new(*lbl)
+                        .font(FontId::monospace(7.8_f32))
+                        .color(pal.text_dim),
+                );
+                if idx + 1 < n {
+                    ui.add_space(((bar_w - 86.0_f32) / (n - 1) as f32).max(4.0_f32));
+                }
+            }
+        });
+    });
 }
 
 #[cfg(test)]

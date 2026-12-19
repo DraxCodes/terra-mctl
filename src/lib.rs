@@ -724,6 +724,9 @@ impl TerraApp {
         let propagate_sats = self.config.layers.satellites;
         let iss_track_pos = if let Ok(mut tele) = self.telemetry.lock() {
             tele.elapsed_sec = self.elapsed_sec;
+            if self.config.layers.weather_radar {
+                tele.step_radar_playback(dt);
+            }
             if !tele.lightning.is_empty() {
                 tele.prune_expired_lightning();
             }
@@ -761,12 +764,13 @@ impl TerraApp {
             );
         }
 
-        // High-res z=5 local Doppler radar patch when zoomed in (< 2,200 km)
-        if self.config.layers.weather_radar && cam_alt_km < 2_200.0 {
+        // High-res adaptive z=5..7 local Doppler radar patch when zoomed in (< 2,500 km)
+        if self.config.layers.weather_radar && cam_alt_km < 2_500.0 {
             request_local_radar(
                 self.telemetry.clone(),
                 self.camera.lat_deg,
                 self.camera.lon_deg,
+                cam_alt_km,
             );
         }
 
@@ -1256,11 +1260,12 @@ pub fn render_headless_screenshot(
             if let Ok(mut g) = telemetry.lock() {
                 g.elapsed_sec = step as f32 * 0.2;
             }
-            if config.layers.weather_radar && config.initial_altitude_km < 2_400.0 {
+            if config.layers.weather_radar && config.initial_altitude_km < 2_500.0 {
                 request_local_radar(
                     telemetry.clone(),
                     config.initial_lat_deg,
                     config.initial_lon_deg,
+                    config.initial_altitude_km,
                 );
             }
         }

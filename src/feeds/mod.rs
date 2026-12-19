@@ -36,8 +36,8 @@ use crate::feeds::space_weather::{
     AuroraGrid, DsnLink, LightningStrike, OrbitalLaunch, SpaceWeatherAlert, SpaceWeatherSummary,
 };
 use crate::feeds::weather::{
-    AggregatedWeather, GlobalRadarGrid, GlobalWeatherGrid, LocalRadarPatch, RegionalWeatherPoint,
-    WeatherStation,
+    AggregatedWeather, GlobalRadarGrid, GlobalWeatherGrid, LocalRadarPatch, RadarFrameMeta,
+    RegionalWeatherPoint, WeatherStation,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,9 +198,16 @@ pub struct TelemetryState {
     pub global_radar: GlobalRadarGrid,
     pub local_radar: LocalRadarPatch,
     pub radar_meta: FeedMeta,
+    /// Cached RainViewer past + nowcast timeline frames for smooth animated radar playback
+    pub radar_frames: Vec<RadarFrameMeta>,
+    pub radar_global_frames: HashMap<i64, Vec<u8>>,
+    pub radar_local_frames: HashMap<(u32, u32, u32, i64), LocalRadarPatch>,
+    pub radar_frame_idx: usize,
+    pub radar_playback_playing: bool,
+    pub radar_anim_accum: f32,
     pub regional_weather: Vec<RegionalWeatherPoint>,
     pub regional_weather_key: Option<(u8, i32, i32)>,
-    pub local_radar_key: Option<(u32, u32, i64)>,
+    pub local_radar_key: Option<(u32, u32, u32, i64)>,
     pub pinpoint_weather_key: Option<(i32, i32)>,
     pub global_events: Vec<GlobalEvent>,
     pub events_meta: FeedMeta,
@@ -269,6 +276,12 @@ impl TelemetryState {
             global_radar: GlobalRadarGrid::empty(),
             local_radar: LocalRadarPatch::empty(),
             radar_meta: FeedMeta::default(),
+            radar_frames: Vec::new(),
+            radar_global_frames: HashMap::new(),
+            radar_local_frames: HashMap::new(),
+            radar_frame_idx: 0,
+            radar_playback_playing: false,
+            radar_anim_accum: 0.0,
             regional_weather: Vec::new(),
             regional_weather_key: None,
             local_radar_key: None,
@@ -319,6 +332,55 @@ impl TelemetryState {
 
     pub fn dart_count(&self) -> usize {
         self.buoys.iter().filter(|b| b.is_dart).count()
+    }
+
+    /// Active timeline frame metadata for Doppler radar playback (if available).
+    pub fn active_radar_frame(&self) -> Option<&RadarFrameMeta> {
+        if self.radar_frames.is_empty() {
+            return None;
+        }
+        let idx = self.radar_frame_idx.min(self.radar_frames.len() - 1);
+        self.radar_frames.get(idx)
+    }
+
+    /// Select a radar timeline frame by index, immediately swapping cached global/local textures.
+    pub fn select_radar_frame(&mut self, idx: usize) {
+        if self.radar_frames.is_empty() {
+            return;
+        }
+        let clamped = idx.min(self.radar_frames.len() - 1);
+        self.radar_frame_idx = clamped;
+        self.radar_anim_accum = 0.0;
+        let frame = self.radar_frames[clamped].clone();
+        if let Some(rgba) = self.radar_global_frames.get(&frame.time) {
+            self.global_radar.rgba = rgba.clone();
+            self.global_radar.path = frame.path.clone();
+            self.global_radar.radar_time = frame.time;
+            self.global_radar.version = self.global_radar.version.wrapping_add(1);
+        }
+        // Also swap local patch immediately if this frame is already cached for current tile key
+        if let Some((z, cx, cy, _)) = self.local_radar_key {
+            if let Some(patch) = self.radar_local_frames.get(&(z, cx, cy, frame.time)) {
+                let mut swapped = patch.clone();
+                swapped.version = self.local_radar.version.wrapping_add(1);
+                self.local_radar = swapped;
+                self.local_radar_key = Some((z, cx, cy, frame.time));
+            }
+        }
+    }
+
+    /// Advance animated Doppler radar playback smoothly when `radar_playback_playing` is active.
+    pub fn step_radar_playback(&mut self, dt_sec: f32) {
+        if !self.radar_playback_playing || self.radar_frames.len() < 2 {
+            return;
+        }
+        let is_last = self.radar_frame_idx + 1 >= self.radar_frames.len();
+        let hold_sec = if is_last { 1.35 } else { 0.65 };
+        self.radar_anim_accum += dt_sec.max(0.0);
+        if self.radar_anim_accum >= hold_sec {
+            let next_idx = (self.radar_frame_idx + 1) % self.radar_frames.len();
+            self.select_radar_frame(next_idx);
+        }
     }
 
     /// Return cached prioritized alert ticker items, rebuilding only when marked dirty.
@@ -1762,49 +1824,126 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 10. Global Live Doppler Precipitation Radar (RainViewer z=2 4x4 tiles, 10m polite cadence)
+    // 10. Global Live Doppler Precipitation Radar (RainViewer z=2 4x4 512px tiles + timeline cache, 10m cadence)
     {
         let client = client.clone();
         let state = state.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
+            async fn fetch_tile_512_or_256(
+                client: &reqwest::Client,
+                host: &str,
+                path: &str,
+                z: u32,
+                tx: u32,
+                ty: u32,
+            ) -> Option<Vec<u8>> {
+                let url512 = weather::rainviewer_tile_url_sized(host, path, 512, z, tx, ty);
+                if let Ok(resp) = client.get(&url512).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if !bytes.is_empty() {
+                                return Some(bytes.to_vec());
+                            }
+                        }
+                    }
+                }
+                let url256 = weather::rainviewer_tile_url_sized(host, path, 256, z, tx, ty);
+                match client.get(&url256).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.bytes().await.ok().map(|b| b.to_vec())
+                    }
+                    _ => None,
+                }
+            }
+
             while is_active_gen(&gen_arc, my_gen) {
                 match client.get(weather::rainviewer_maps_url()).send().await {
                     Ok(r) if r.status().is_success() => {
                         if let Ok(body) = r.text().await {
-                            if let Some((host, path, ts)) =
-                                weather::parse_rainviewer_latest_radar(&body)
+                            if let Some((host, frames)) =
+                                weather::parse_rainviewer_radar_timeline(&body)
                             {
-                                let mut futs = Vec::with_capacity(16);
-                                for ty in 0..4u32 {
-                                    for tx in 0..4u32 {
-                                        let c = client.clone();
-                                        let url = weather::rainviewer_tile_url(&host, &path, 2, tx, ty);
-                                        futs.push(async move {
-                                            let bytes = match c.get(&url).send().await {
-                                                Ok(resp) if resp.status().is_success() => {
-                                                    resp.bytes().await.ok().map(|b| b.to_vec())
-                                                }
-                                                _ => None,
-                                            };
-                                            (tx, ty, bytes)
-                                        });
+                                let latest_idx = frames
+                                    .iter()
+                                    .rposition(|f| !f.is_nowcast)
+                                    .unwrap_or(frames.len().saturating_sub(1));
+
+                                // Order: latest frame FIRST for instant startup, then remaining frames
+                                let mut fetch_order: Vec<usize> = Vec::with_capacity(frames.len());
+                                fetch_order.push(latest_idx);
+                                for i in (0..frames.len()).rev() {
+                                    if i != latest_idx {
+                                        fetch_order.push(i);
                                     }
                                 }
-                                let results = futures_util::future::join_all(futs).await;
-                                let tiles: Vec<(u32, u32, Vec<u8>)> = results
-                                    .into_iter()
-                                    .filter_map(|(tx, ty, b)| b.map(|v| (tx, ty, v)))
-                                    .collect();
-                                if !tiles.is_empty() {
-                                    let rgba = weather::reproject_rainviewer_z2_global(&tiles);
-                                    if let Ok(mut g) = state.lock() {
-                                        g.global_radar.rgba = rgba;
-                                        g.global_radar.host = host;
-                                        g.global_radar.path = path;
-                                        g.global_radar.radar_time = ts;
-                                        g.global_radar.version = g.global_radar.version.wrapping_add(1);
-                                        g.radar_meta.mark_live("RAINVIEWER-DOPPLER");
+
+                                if let Ok(mut g) = state.lock() {
+                                    g.global_radar.host = host.clone();
+                                    let was_empty = g.radar_frames.is_empty();
+                                    g.radar_frames = frames.clone();
+                                    if was_empty || g.radar_frame_idx >= g.radar_frames.len() {
+                                        g.radar_frame_idx = latest_idx;
+                                    }
+                                }
+
+                                for (step_i, frame_idx) in fetch_order.into_iter().enumerate() {
+                                    if !is_active_gen(&gen_arc, my_gen) {
+                                        return;
+                                    }
+                                    let frame = &frames[frame_idx];
+                                    let already_cached = state
+                                        .lock()
+                                        .map(|g| g.radar_global_frames.contains_key(&frame.time))
+                                        .unwrap_or(false);
+                                    if already_cached && step_i > 0 {
+                                        continue;
+                                    }
+                                    let mut futs = Vec::with_capacity(16);
+                                    for ty in 0..4u32 {
+                                        for tx in 0..4u32 {
+                                            let c = client.clone();
+                                            let h = host.clone();
+                                            let p = frame.path.clone();
+                                            futs.push(async move {
+                                                let bytes =
+                                                    fetch_tile_512_or_256(&c, &h, &p, 2, tx, ty)
+                                                        .await;
+                                                (tx, ty, bytes)
+                                            });
+                                        }
+                                    }
+                                    let results = futures_util::future::join_all(futs).await;
+                                    let tiles: Vec<(u32, u32, Vec<u8>)> = results
+                                        .into_iter()
+                                        .filter_map(|(tx, ty, b)| b.map(|v| (tx, ty, v)))
+                                        .collect();
+                                    if !tiles.is_empty() {
+                                        let rgba = weather::reproject_rainviewer_z2_global(&tiles);
+                                        if let Ok(mut g) = state.lock() {
+                                            g.radar_global_frames.insert(frame.time, rgba.clone());
+                                            // Keep cache bounded to active timeline frames
+                                            let valid_times: Vec<i64> =
+                                                g.radar_frames.iter().map(|f| f.time).collect();
+                                            g.radar_global_frames
+                                                .retain(|t, _| valid_times.contains(t));
+                                            if step_i == 0
+                                                || g.radar_frame_idx == frame_idx
+                                                || g.global_radar.version == 0
+                                            {
+                                                g.global_radar.rgba = rgba;
+                                                g.global_radar.host = host.clone();
+                                                g.global_radar.path = frame.path.clone();
+                                                g.global_radar.radar_time = frame.time;
+                                                g.global_radar.version =
+                                                    g.global_radar.version.wrapping_add(1);
+                                            }
+                                            g.radar_meta.mark_live("RAINVIEWER-DOPPLER");
+                                        }
+                                    }
+                                    if step_i > 0 {
+                                        tokio::time::sleep(std::time::Duration::from_millis(260))
+                                            .await;
                                     }
                                 }
                             }
@@ -2394,32 +2533,88 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
         });
     }
 
-    // 6. WASM Global RainViewer Doppler Radar (z=2 tiles, CORS-native, 10m cadence)
+    // 6. WASM Global RainViewer Doppler Radar (z=2 512px tiles + timeline cache, CORS-native, 10m cadence)
     {
         let state = state.clone();
         let gen_arc = gen_arc.clone();
         spawn_local(async move {
             while is_active_gen(&gen_arc, my_gen) {
                 if let Ok(body) = wasm_fetch_text(weather::rainviewer_maps_url(), &[]).await {
-                    if let Some((host, path, ts)) = weather::parse_rainviewer_latest_radar(&body) {
-                        let mut tiles = Vec::with_capacity(16);
-                        for ty in 0..4u32 {
-                            for tx in 0..4u32 {
-                                let url = weather::rainviewer_tile_url(&host, &path, 2, tx, ty);
-                                if let Ok(bytes) = wasm_fetch_bytes(&url).await {
-                                    tiles.push((tx, ty, bytes));
-                                }
+                    if let Some((host, frames)) = weather::parse_rainviewer_radar_timeline(&body) {
+                        let latest_idx = frames
+                            .iter()
+                            .rposition(|f| !f.is_nowcast)
+                            .unwrap_or(frames.len().saturating_sub(1));
+                        let mut fetch_order: Vec<usize> = Vec::with_capacity(frames.len());
+                        fetch_order.push(latest_idx);
+                        for i in (0..frames.len()).rev() {
+                            if i != latest_idx {
+                                fetch_order.push(i);
                             }
                         }
-                        if !tiles.is_empty() {
-                            let rgba = weather::reproject_rainviewer_z2_global(&tiles);
-                            if let Ok(mut g) = state.lock() {
-                                g.global_radar.rgba = rgba;
-                                g.global_radar.host = host;
-                                g.global_radar.path = path;
-                                g.global_radar.radar_time = ts;
-                                g.global_radar.version = g.global_radar.version.wrapping_add(1);
-                                g.radar_meta.mark_live("RAINVIEWER-DOPPLER");
+                        if let Ok(mut g) = state.lock() {
+                            g.global_radar.host = host.clone();
+                            let was_empty = g.radar_frames.is_empty();
+                            g.radar_frames = frames.clone();
+                            if was_empty || g.radar_frame_idx >= g.radar_frames.len() {
+                                g.radar_frame_idx = latest_idx;
+                            }
+                        }
+                        for (step_i, frame_idx) in fetch_order.into_iter().enumerate() {
+                            if !is_active_gen(&gen_arc, my_gen) {
+                                return;
+                            }
+                            let frame = &frames[frame_idx];
+                            let mut tiles = Vec::with_capacity(16);
+                            for ty in 0..4u32 {
+                                for tx in 0..4u32 {
+                                    let url512 = weather::rainviewer_tile_url_sized(
+                                        &host,
+                                        &frame.path,
+                                        512,
+                                        2,
+                                        tx,
+                                        ty,
+                                    );
+                                    let bytes = match wasm_fetch_bytes(&url512).await {
+                                        Ok(b) if !b.is_empty() => Ok(b),
+                                        _ => {
+                                            let url256 = weather::rainviewer_tile_url_sized(
+                                                &host,
+                                                &frame.path,
+                                                256,
+                                                2,
+                                                tx,
+                                                ty,
+                                            );
+                                            wasm_fetch_bytes(&url256).await
+                                        }
+                                    };
+                                    if let Ok(b) = bytes {
+                                        tiles.push((tx, ty, b));
+                                    }
+                                }
+                            }
+                            if !tiles.is_empty() {
+                                let rgba = weather::reproject_rainviewer_z2_global(&tiles);
+                                if let Ok(mut g) = state.lock() {
+                                    g.radar_global_frames.insert(frame.time, rgba.clone());
+                                    if step_i == 0
+                                        || g.radar_frame_idx == frame_idx
+                                        || g.global_radar.version == 0
+                                    {
+                                        g.global_radar.rgba = rgba;
+                                        g.global_radar.host = host.clone();
+                                        g.global_radar.path = frame.path.clone();
+                                        g.global_radar.radar_time = frame.time;
+                                        g.global_radar.version =
+                                            g.global_radar.version.wrapping_add(1);
+                                    }
+                                    g.radar_meta.mark_live("RAINVIEWER-DOPPLER");
+                                }
+                            }
+                            if step_i > 0 {
+                                gloo_timers::future::TimeoutFuture::new(300).await;
                             }
                         }
                     }
@@ -2991,35 +3186,50 @@ pub fn request_street_labels(
     }
 }
 
-/// On-demand high-resolution `z=5` (`3x3` tiles) RainViewer Doppler radar patch around `(lat, lon)`.
-/// Strictly cached by `(tile_x, tile_y, radar_timestamp)` so it only fetches when panning to a new region.
-pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64) {
-    let (fx, fy) = weather::lat_lon_to_mercator_tile_f(lat_deg, lon_deg, 5);
-    let center_tx = (fx.floor() as u32).min(31);
-    let center_ty = (fy.floor() as u32).min(31);
+/// On-demand adaptive high-resolution `z=5..7` (`3x3` 512px tiles) RainViewer Doppler radar patch
+/// around `(lat, lon)`. Strictly cached by `(zoom, tile_x, tile_y, radar_timestamp)` so timeline
+/// playback and panning reuse cached patches with zero redundant network requests.
+pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, alt_km: f64) {
+    let z = weather::local_radar_zoom_for_altitude(alt_km);
+    let n = 1u32 << z;
+    let (fx, fy) = weather::lat_lon_to_mercator_tile_f(lat_deg, lon_deg, z);
+    let center_tx = (fx.floor() as u32).min(n - 1);
+    let center_ty = (fy.floor() as u32).min(n - 1);
 
-    let (host, path, prev_ver) = {
+    let (host, path, radar_time, prev_ver) = {
         let Ok(mut g) = state.lock() else { return };
-        if g.global_radar.host.is_empty() || g.global_radar.path.is_empty() {
+        if g.global_radar.host.is_empty() {
             return;
         }
-        let key = (center_tx, center_ty, g.global_radar.radar_time);
+        let (path, rtime) = if let Some(frame) = g.active_radar_frame() {
+            (frame.path.clone(), frame.time)
+        } else if !g.global_radar.path.is_empty() {
+            (g.global_radar.path.clone(), g.global_radar.radar_time)
+        } else {
+            return;
+        };
+
+        let key = (z, center_tx, center_ty, rtime);
         if g.local_radar_key == Some(key) {
             return;
         }
+        // Instant zero-latency swap if this (z, tile, frame) patch is already cached!
+        if let Some(cached) = g.radar_local_frames.get(&key).cloned() {
+            let mut swapped = cached;
+            swapped.version = g.local_radar.version.wrapping_add(1);
+            g.local_radar = swapped;
+            g.local_radar_key = Some(key);
+            return;
+        }
         g.local_radar_key = Some(key);
-        (
-            g.global_radar.host.clone(),
-            g.global_radar.path.clone(),
-            g.local_radar.version,
-        )
+        (g.global_radar.host.clone(), path, rtime, g.local_radar.version)
     };
 
     let tile_coords: Vec<(u32, u32)> = (-1i32..=1)
         .flat_map(|dy| {
-            let ty = (center_ty as i32 + dy).clamp(0, 31) as u32;
+            let ty = (center_ty as i32 + dy).clamp(0, (n - 1) as i32) as u32;
             (-1i32..=1).map(move |dx| {
-                let tx = (center_tx as i32 + dx).rem_euclid(32) as u32;
+                let tx = (center_tx as i32 + dx).rem_euclid(n as i32) as u32;
                 (tx, ty)
             })
         })
@@ -3039,21 +3249,34 @@ pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64) {
                 rt.block_on(async move {
                     let Ok(client) = reqwest::Client::builder()
                         .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
-                        .timeout(std::time::Duration::from_secs(8))
+                        .timeout(std::time::Duration::from_secs(9))
                         .build()
                     else {
                         return;
                     };
                     let futs = tile_coords.into_iter().map(|(tx, ty)| {
                         let c = client.clone();
-                        let url = weather::rainviewer_tile_url(&host, &path, 5, tx, ty);
+                        let h = host.clone();
+                        let p = path.clone();
                         async move {
-                            let bytes = match c.get(&url).send().await {
+                            let url512 =
+                                weather::rainviewer_tile_url_sized(&h, &p, 512, z, tx, ty);
+                            let mut bytes = match c.get(&url512).send().await {
                                 Ok(r) if r.status().is_success() => {
                                     r.bytes().await.ok().map(|b| b.to_vec())
                                 }
                                 _ => None,
                             };
+                            if bytes.as_ref().is_none_or(|v| v.is_empty()) {
+                                let url256 =
+                                    weather::rainviewer_tile_url_sized(&h, &p, 256, z, tx, ty);
+                                bytes = match c.get(&url256).send().await {
+                                    Ok(r) if r.status().is_success() => {
+                                        r.bytes().await.ok().map(|b| b.to_vec())
+                                    }
+                                    _ => None,
+                                };
+                            }
                             (tx, ty, bytes)
                         }
                     });
@@ -3063,10 +3286,28 @@ pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64) {
                         .filter_map(|(tx, ty, b)| b.map(|v| (tx, ty, v)))
                         .collect();
                     if !tiles.is_empty() {
-                        let patch =
-                            weather::reproject_rainviewer_z5_local(center_tx, center_ty, &tiles, prev_ver);
+                        let patch = weather::reproject_rainviewer_local(
+                            z,
+                            center_tx,
+                            center_ty,
+                            &tiles,
+                            radar_time,
+                            prev_ver,
+                        );
                         if let Ok(mut g) = state.lock() {
-                            g.local_radar = patch;
+                            if g.radar_local_frames.len() >= 32 {
+                                g.radar_local_frames.clear();
+                            }
+                            g.radar_local_frames
+                                .insert((z, center_tx, center_ty, radar_time), patch.clone());
+                            // Apply immediately if still viewing the same radar frame
+                            let cur_time = g
+                                .active_radar_frame()
+                                .map(|f| f.time)
+                                .unwrap_or(g.global_radar.radar_time);
+                            if cur_time == radar_time || !g.local_radar.valid {
+                                g.local_radar = patch;
+                            }
                         }
                     }
                 });
@@ -3079,15 +3320,34 @@ pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64) {
         wasm_bindgen_futures::spawn_local(async move {
             let mut tiles = Vec::with_capacity(9);
             for (tx, ty) in tile_coords {
-                let url = weather::rainviewer_tile_url(&host, &path, 5, tx, ty);
-                if let Ok(bytes) = wasm_fetch_bytes(&url).await {
-                    tiles.push((tx, ty, bytes));
+                let url512 = weather::rainviewer_tile_url_sized(&host, &path, 512, z, tx, ty);
+                let bytes = match wasm_fetch_bytes(&url512).await {
+                    Ok(b) if !b.is_empty() => Ok(b),
+                    _ => {
+                        let url256 =
+                            weather::rainviewer_tile_url_sized(&host, &path, 256, z, tx, ty);
+                        wasm_fetch_bytes(&url256).await
+                    }
+                };
+                if let Ok(b) = bytes {
+                    tiles.push((tx, ty, b));
                 }
             }
             if !tiles.is_empty() {
-                let patch =
-                    weather::reproject_rainviewer_z5_local(center_tx, center_ty, &tiles, prev_ver);
+                let patch = weather::reproject_rainviewer_local(
+                    z,
+                    center_tx,
+                    center_ty,
+                    &tiles,
+                    radar_time,
+                    prev_ver,
+                );
                 if let Ok(mut g) = state.lock() {
+                    if g.radar_local_frames.len() >= 24 {
+                        g.radar_local_frames.clear();
+                    }
+                    g.radar_local_frames
+                        .insert((z, center_tx, center_ty, radar_time), patch.clone());
                     g.local_radar = patch;
                 }
             }

@@ -639,10 +639,10 @@ pub const GLOBAL_GRID_LON: usize = 24;
 pub const GLOBAL_GRID_LAT: usize = 12;
 pub const ATMOS_TEX_W: usize = 180;
 pub const ATMOS_TEX_H: usize = 90;
-pub const GLOBAL_RADAR_W: usize = 512;
-pub const GLOBAL_RADAR_H: usize = 256;
-pub const LOCAL_RADAR_W: usize = 512;
-pub const LOCAL_RADAR_H: usize = 512;
+pub const GLOBAL_RADAR_W: usize = 1024;
+pub const GLOBAL_RADAR_H: usize = 512;
+pub const LOCAL_RADAR_W: usize = 768;
+pub const LOCAL_RADAR_H: usize = 768;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GridCell {
@@ -991,8 +991,16 @@ pub fn parse_open_meteo_global_grid(
 // RAINVIEWER GLOBAL + LOCAL ZOOM-IN DOPPLER PRECIPITATION RADAR
 // ============================================================================
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadarFrameMeta {
+    pub path: String,
+    pub time: i64,
+    pub is_nowcast: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct GlobalRadarGrid {
+    /// Equirectangular `1024×512` RGBA8 packed scalar field: R=dbz_01, G=snow_01, B=0, A=coverage_01
     pub rgba: Vec<u8>,
     pub host: String,
     pub path: String,
@@ -1014,9 +1022,12 @@ impl GlobalRadarGrid {
 
 #[derive(Debug, Clone)]
 pub struct LocalRadarPatch {
+    /// Equirectangular `768×768` RGBA8 packed scalar field: R=dbz_01, G=snow_01, B=0, A=coverage_01
     pub rgba: Vec<u8>,
     /// `[min_lat, max_lat, min_lon, max_lon]` in degrees
     pub bounds: [f32; 4],
+    pub zoom: u32,
+    pub radar_time: i64,
     pub version: u64,
     pub valid: bool,
 }
@@ -1026,6 +1037,8 @@ impl LocalRadarPatch {
         Self {
             rgba: vec![0u8; LOCAL_RADAR_W * LOCAL_RADAR_H * 4],
             bounds: [0.0, 0.0, 0.0, 0.0],
+            zoom: 5,
+            radar_time: 0,
             version: 0,
             valid: false,
         }
@@ -1036,19 +1049,240 @@ pub fn rainviewer_maps_url() -> &'static str {
     "https://api.rainviewer.com/public/weather-maps.json"
 }
 
-/// Returns `(host, latest_radar_path, unix_timestamp)` from RainViewer `weather-maps.json`.
-pub fn parse_rainviewer_latest_radar(json: &str) -> Option<(String, String, i64)> {
+/// Adaptive local radar zoom level based on camera altitude above WGS-84 surface.
+pub fn local_radar_zoom_for_altitude(alt_km: f64) -> u32 {
+    if alt_km < 300.0 {
+        7
+    } else if alt_km < 750.0 {
+        6
+    } else {
+        5
+    }
+}
+
+/// Parse RainViewer `weather-maps.json` into `(host, frames)` with up to the last 7 `past` frames
+/// plus up to 2 `nowcast` frames (chronologically ordered).
+pub fn parse_rainviewer_radar_timeline(json: &str) -> Option<(String, Vec<RadarFrameMeta>)> {
     let root: Value = serde_json::from_str(json).ok()?;
     let host = root.get("host")?.as_str()?.trim_end_matches('/').to_string();
-    let past = root.get("radar")?.get("past")?.as_array()?;
-    let last = past.last()?;
-    let path = last.get("path")?.as_str()?.to_string();
-    let ts = last.get("time")?.as_i64().unwrap_or(0);
-    Some((host, path, ts))
+    let radar = root.get("radar")?;
+    let mut frames = Vec::new();
+    if let Some(past) = radar.get("past").and_then(|v| v.as_array()) {
+        let start = past.len().saturating_sub(7);
+        for item in &past[start..] {
+            if let Some(path) = item.get("path").and_then(|v| v.as_str()) {
+                let time = item.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+                frames.push(RadarFrameMeta {
+                    path: path.to_string(),
+                    time,
+                    is_nowcast: false,
+                });
+            }
+        }
+    }
+    if let Some(nowcast) = radar.get("nowcast").and_then(|v| v.as_array()) {
+        for item in nowcast.iter().take(2) {
+            if let Some(path) = item.get("path").and_then(|v| v.as_str()) {
+                let time = item.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+                frames.push(RadarFrameMeta {
+                    path: path.to_string(),
+                    time,
+                    is_nowcast: true,
+                });
+            }
+        }
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    Some((host, frames))
+}
+
+/// Returns `(host, latest_past_radar_path, unix_timestamp)` from RainViewer `weather-maps.json`.
+pub fn parse_rainviewer_latest_radar(json: &str) -> Option<(String, String, i64)> {
+    let (host, frames) = parse_rainviewer_radar_timeline(json)?;
+    let latest = frames
+        .iter()
+        .rev()
+        .find(|f| !f.is_nowcast)
+        .or_else(|| frames.last())?;
+    Some((host, latest.path.clone(), latest.time))
+}
+
+pub fn rainviewer_tile_url_sized(
+    host: &str,
+    path: &str,
+    tile_size_px: u32,
+    z: u32,
+    x: u32,
+    y: u32,
+) -> String {
+    format!("{host}{path}/{tile_size_px}/{z}/{x}/{y}/2/1_1.png")
 }
 
 pub fn rainviewer_tile_url(host: &str, path: &str, z: u32, x: u32, y: u32) -> String {
-    format!("{host}{path}/256/{z}/{x}/{y}/2/1_1.png")
+    rainviewer_tile_url_sized(host, path, 512, z, x, y)
+}
+
+/// Decode a RainViewer Universal Blue (scheme 2) RGBA pixel into monotonic normalized scalar
+/// meteorological fields `(dbz_01, snow_01, cov_01)` so downstream bilinear resampling and GPU
+/// filtering NEVER generate pink/pastel edge halo fringes or false cross-ramp hues.
+pub fn decode_rainviewer_universal_blue(r: u8, g: u8, b: u8, a: u8) -> (f32, f32, f32) {
+    if a <= 6 {
+        return (0.0, 0.0, 0.0);
+    }
+    let rf = r as f32;
+    let gf = g as f32;
+    let bf = b as f32;
+    let af = a as f32 / 255.0;
+
+    // 1. Trace / outer drizzle halo in Universal Blue: semi-transparent warm beige/gray
+    //    (e.g., (218,204,147,180), (146,136,113,100)) — strictly low intensity, NEVER red!
+    let is_beige_drizzle = (a < 245 && b >= 85)
+        || (r >= 105 && g >= 95 && b >= 85 && r >= b && (r as i32 - b as i32) <= 95 && g >= b);
+    if is_beige_drizzle {
+        let t = (a as f32 / 245.0).clamp(0.0, 1.0);
+        return (0.04 + 0.11 * t, 0.0, 0.10 + 0.42 * t);
+    }
+
+    // 2. Snow / icy mixed precipitation (pale icy blue/lavender with high R, G, B)
+    if a >= 235 && b >= 190 && r >= 145 && g >= 165 {
+        let t = ((255.0 - gf) / 90.0).clamp(0.0, 1.0);
+        return (0.20 + 0.18 * t, 1.0, af * 0.82);
+    }
+
+    // 3. Light rain: pale cyan-sky (136,221,238) -> bright sky blue (27,174,226)
+    if b > r && r >= 12 {
+        let t = (1.0 - (rf - 12.0) / 130.0).clamp(0.0, 1.0);
+        return (0.16 + 0.18 * t, 0.0, af * (0.66 + 0.26 * t));
+    }
+
+    // 4. Moderate rain: pure cerulean (0,163,224) -> deep royal blue (0,71,104)
+    if b >= g && r < 12 {
+        let t = ((224.0 - bf) / 128.0).clamp(0.0, 1.0);
+        return (0.34 + 0.24 * t, 0.0, af * (0.90 + 0.10 * t));
+    }
+
+    // 5. Heavy convective rain: bright yellow (255,238,0) -> orange (255,125,0)
+    if r >= 210 && b <= 75 && g >= 115 {
+        let t = ((240.0 - gf) / 125.0).clamp(0.0, 1.0);
+        return (0.58 + 0.18 * t, 0.0, af);
+    }
+
+    // 6. Intense storm core: red-orange (255,68,0) -> deep crimson (143,0,0)
+    if r >= 110 && g < 115 && b <= 75 {
+        let t = (((115.0 - gf) / 115.0) * 0.60 + ((255.0 - rf) / 130.0).clamp(0.0, 1.0) * 0.40)
+            .clamp(0.0, 1.0);
+        return (0.76 + 0.18 * t, 0.0, af);
+    }
+
+    // 7. Extreme hail / purple-magenta core
+    if r >= 100 && b > 75 && g < 110 {
+        let t = ((bf - 75.0) / 180.0).clamp(0.0, 1.0);
+        return (0.94 + 0.06 * t, 0.0, af);
+    }
+
+    // Fallback for any rare anti-aliased edge pixel: keep cleanly in light-rain range
+    (0.08 + 0.14 * af, 0.0, af * 0.55)
+}
+
+/// Decoded scalar radar tile (`dbz`, `snow`, `cov` packed per pixel in `[u8; 3]`).
+struct DecodedRadarTile {
+    w: usize,
+    h: usize,
+    data: Vec<[u8; 3]>,
+}
+
+impl DecodedRadarTile {
+    fn from_png_bytes(bytes: &[u8]) -> Option<Self> {
+        let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+        let rgba = img.to_rgba8();
+        let w = rgba.width() as usize;
+        let h = rgba.height() as usize;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let raw = rgba.as_raw();
+        let mut data = Vec::with_capacity(w * h);
+        for chunk in raw.chunks_exact(4) {
+            let (dbz, snow, cov) =
+                decode_rainviewer_universal_blue(chunk[0], chunk[1], chunk[2], chunk[3]);
+            data.push([
+                (dbz.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (snow.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (cov.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]);
+        }
+        Some(Self { w, h, data })
+    }
+
+    #[inline]
+    fn get(&self, x: usize, y: usize) -> [f32; 3] {
+        let px = x.min(self.w - 1);
+        let py = y.min(self.h - 1);
+        let p = self.data[py * self.w + px];
+        [p[0] as f32, p[1] as f32, p[2] as f32]
+    }
+}
+
+/// Bilinear sampler across a tile grid in continuous Mercator tile space `(fx, fy)` at zoom `z`.
+fn sample_decoded_grid_bilinear<'a, F>(
+    fx: f64,
+    fy: f64,
+    n_tiles: u32,
+    tile_size: usize,
+    get_tile: &F,
+) -> [u8; 4]
+where
+    F: Fn(u32, u32) -> Option<&'a DecodedRadarTile>,
+{
+    let ts = tile_size as f64;
+    let total_px = (n_tiles as usize * tile_size) as f64;
+    let gx = (fx * ts - 0.5).rem_euclid(total_px);
+    let gy = (fy * ts - 0.5).clamp(0.0, total_px - 1.0);
+
+    let x0 = gx.floor() as usize;
+    let y0 = gy.floor() as usize;
+    let x1 = (x0 + 1) % (n_tiles as usize * tile_size);
+    let y1 = (y0 + 1).min(n_tiles as usize * tile_size - 1);
+    let wx = (gx - x0 as f64) as f32;
+    let wy = (gy - y0 as f64) as f32;
+
+    let sample_at = |px: usize, py: usize| -> [f32; 3] {
+        let tx = (px / tile_size) as u32;
+        let ty = (py / tile_size) as u32;
+        if let Some(tile) = get_tile(tx, ty) {
+            let lx = ((px % tile_size) * tile.w) / tile_size;
+            let ly = ((py % tile_size) * tile.h) / tile_size;
+            tile.get(lx, ly)
+        } else {
+            [0.0, 0.0, 0.0]
+        }
+    };
+
+    let c00 = sample_at(x0, y0);
+    let c10 = sample_at(x1, y0);
+    let c01 = sample_at(x0, y1);
+    let c11 = sample_at(x1, y1);
+
+    let w00 = (1.0 - wx) * (1.0 - wy);
+    let w10 = wx * (1.0 - wy);
+    let w01 = (1.0 - wx) * wy;
+    let w11 = wx * wy;
+
+    let dbz = c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11;
+    let snow = c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11;
+    let cov = c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11;
+
+    if cov < 2.0 {
+        return [0, 0, 0, 0];
+    }
+    [
+        dbz.clamp(0.0, 255.0).round() as u8,
+        snow.clamp(0.0, 255.0).round() as u8,
+        0,
+        cov.clamp(0.0, 255.0).round() as u8,
+    ]
 }
 
 /// Convert WGS-84 `(lat_deg, lon_deg)` to Web Mercator fractional tile coordinates at zoom `z`.
@@ -1066,19 +1300,29 @@ pub fn mercator_tile_y_to_lat_deg(ty: f64, z: u32) -> f64 {
     rad.to_degrees()
 }
 
-/// Reproject a `z=2` (`4x4`) array of RainViewer 256×256 PNG byte buffers into a `512×256`
-/// equirectangular RGBA8 buffer (row 0 = +90°N, row H-1 = -90°S).
+/// Bilinearly reproject a `z=2` (`4x4`) array of RainViewer PNG tiles (512px or 256px) into a
+/// `1024×512` equirectangular packed scalar radar buffer (row 0 = +90°N, row H-1 = -90°S).
 pub fn reproject_rainviewer_z2_global(tiles: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
-    let mut decoded: Vec<Option<image::RgbaImage>> = vec![None; 16];
+    let mut decoded: Vec<Option<DecodedRadarTile>> = (0..16).map(|_| None).collect();
+    let mut tile_size = 512usize;
     for (tx, ty, bytes) in tiles {
         if *tx < 4 && *ty < 4 {
-            if let Ok(img) = image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
-                decoded[(*ty * 4 + *tx) as usize] = Some(img.to_rgba8());
+            if let Some(t) = DecodedRadarTile::from_png_bytes(bytes) {
+                tile_size = t.w.max(64);
+                decoded[(*ty * 4 + *tx) as usize] = Some(t);
             }
         }
     }
 
     let mut out = vec![0u8; GLOBAL_RADAR_W * GLOBAL_RADAR_H * 4];
+    let lookup = |tx: u32, ty: u32| -> Option<&DecodedRadarTile> {
+        if tx < 4 && ty < 4 {
+            decoded[(ty * 4 + tx) as usize].as_ref()
+        } else {
+            None
+        }
+    };
+
     for py in 0..GLOBAL_RADAR_H {
         let lat = 90.0 - ((py as f64 + 0.5) / GLOBAL_RADAR_H as f64) * 180.0;
         if lat.abs() > 85.0 {
@@ -1087,65 +1331,63 @@ pub fn reproject_rainviewer_z2_global(tiles: &[(u32, u32, Vec<u8>)]) -> Vec<u8> 
         for px in 0..GLOBAL_RADAR_W {
             let lon = -180.0 + ((px as f64 + 0.5) / GLOBAL_RADAR_W as f64) * 360.0;
             let (fx, fy) = lat_lon_to_mercator_tile_f(lat, lon, 2);
-            let tx = (fx.floor() as u32).min(3);
-            let ty = (fy.floor() as u32).min(3);
-            if let Some(ref img) = decoded[(ty * 4 + tx) as usize] {
-                let u = ((fx - tx as f64) * img.width() as f64).clamp(0.0, (img.width() - 1) as f64) as u32;
-                let v = ((fy - ty as f64) * img.height() as f64).clamp(0.0, (img.height() - 1) as f64) as u32;
-                let p = img.get_pixel(u, v).0;
-                if p[3] > 8 {
-                    let idx = (py * GLOBAL_RADAR_W + px) * 4;
-                    out[idx..idx + 4].copy_from_slice(&p);
-                }
+            let p = sample_decoded_grid_bilinear(fx, fy, 4, tile_size, &lookup);
+            if p[3] > 2 {
+                let idx = (py * GLOBAL_RADAR_W + px) * 4;
+                out[idx..idx + 4].copy_from_slice(&p);
             }
         }
     }
     out
 }
 
-/// Reproject a `3x3` local grid of `z=5` RainViewer tiles centered on `(center_tx, center_ty)`
-/// into a sharp `512×512` equirectangular RGBA8 patch + `[min_lat, max_lat, min_lon, max_lon]`.
-pub fn reproject_rainviewer_z5_local(
+/// Bilinearly reproject a `3x3` local grid of RainViewer tiles at zoom `z` (`z=5..7`) centered on
+/// `(center_tx, center_ty)` into a sharp `768×768` equirectangular packed scalar radar patch.
+pub fn reproject_rainviewer_local(
+    z: u32,
     center_tx: u32,
     center_ty: u32,
     tiles: &[(u32, u32, Vec<u8>)],
+    radar_time: i64,
     prev_version: u64,
 ) -> LocalRadarPatch {
-    let n = 32u32; // 2^5
+    let n = 1u32 << z;
     let min_tx = center_tx as i32 - 1;
-    let min_ty = (center_ty as i32 - 1).clamp(0, (n - 3) as i32);
+    let min_ty = (center_ty as i32 - 1).clamp(0, (n.saturating_sub(3)) as i32);
     let max_ty = min_ty + 3;
 
     let min_lon = (min_tx as f64 / n as f64) * 360.0 - 180.0;
     let max_lon = ((min_tx + 3) as f64 / n as f64) * 360.0 - 180.0;
-    let max_lat = mercator_tile_y_to_lat_deg(min_ty as f64, 5);
-    let min_lat = mercator_tile_y_to_lat_deg(max_ty as f64, 5);
+    let max_lat = mercator_tile_y_to_lat_deg(min_ty as f64, z);
+    let min_lat = mercator_tile_y_to_lat_deg(max_ty as f64, z);
 
-    let mut decoded: Vec<(u32, u32, image::RgbaImage)> = Vec::with_capacity(9);
+    let mut decoded: Vec<(u32, u32, DecodedRadarTile)> = Vec::with_capacity(9);
+    let mut tile_size = 512usize;
     for (tx, ty, bytes) in tiles {
-        if let Ok(img) = image::load_from_memory_with_format(bytes, image::ImageFormat::Png) {
-            decoded.push((*tx, *ty, img.to_rgba8()));
+        if let Some(t) = DecodedRadarTile::from_png_bytes(bytes) {
+            tile_size = t.w.max(64);
+            decoded.push((*tx, *ty, t));
         }
     }
 
+    let lookup = |tx: u32, ty: u32| -> Option<&DecodedRadarTile> {
+        decoded
+            .iter()
+            .find(|(x, y, _)| *x == tx && *y == ty)
+            .map(|(_, _, t)| t)
+    };
+
     let mut out = vec![0u8; LOCAL_RADAR_W * LOCAL_RADAR_H * 4];
     for py in 0..LOCAL_RADAR_H {
-        // Row 0 = max_lat (north), row H-1 = min_lat (south)
         let lat = max_lat - ((py as f64 + 0.5) / LOCAL_RADAR_H as f64) * (max_lat - min_lat);
         for px in 0..LOCAL_RADAR_W {
             let lon = min_lon + ((px as f64 + 0.5) / LOCAL_RADAR_W as f64) * (max_lon - min_lon);
             let lon_wrapped = ((lon + 180.0).rem_euclid(360.0)) - 180.0;
-            let (fx, fy) = lat_lon_to_mercator_tile_f(lat, lon_wrapped, 5);
-            let tx = (fx.floor() as i32).rem_euclid(n as i32) as u32;
-            let ty = (fy.floor() as u32).min(n - 1);
-            if let Some((_, _, img)) = decoded.iter().find(|(x, y, _)| *x == tx && *y == ty) {
-                let u = ((fx - fx.floor()) * img.width() as f64).clamp(0.0, (img.width() - 1) as f64) as u32;
-                let v = ((fy - fy.floor()) * img.height() as f64).clamp(0.0, (img.height() - 1) as f64) as u32;
-                let p = img.get_pixel(u, v).0;
-                if p[3] > 8 {
-                    let idx = (py * LOCAL_RADAR_W + px) * 4;
-                    out[idx..idx + 4].copy_from_slice(&p);
-                }
+            let (fx, fy) = lat_lon_to_mercator_tile_f(lat, lon_wrapped, z);
+            let p = sample_decoded_grid_bilinear(fx, fy, n, tile_size, &lookup);
+            if p[3] > 2 {
+                let idx = (py * LOCAL_RADAR_W + px) * 4;
+                out[idx..idx + 4].copy_from_slice(&p);
             }
         }
     }
@@ -1153,9 +1395,21 @@ pub fn reproject_rainviewer_z5_local(
     LocalRadarPatch {
         rgba: out,
         bounds: [min_lat as f32, max_lat as f32, min_lon as f32, max_lon as f32],
+        zoom: z,
+        radar_time,
         version: prev_version.wrapping_add(1),
         valid: !decoded.is_empty(),
     }
+}
+
+/// Backward-compatible wrapper for `z=5` local radar reprojection.
+pub fn reproject_rainviewer_z5_local(
+    center_tx: u32,
+    center_ty: u32,
+    tiles: &[(u32, u32, Vec<u8>)],
+    prev_version: u64,
+) -> LocalRadarPatch {
+    reproject_rainviewer_local(5, center_tx, center_ty, tiles, 0, prev_version)
 }
 
 // ============================================================================
@@ -1480,5 +1734,41 @@ mod tests {
         let places = parse_photon_local_places(photon);
         assert_eq!(places.len(), 1);
         assert_eq!(places[0].0, "Parson Cross");
+    }
+
+    #[test]
+    fn decodes_rainviewer_universal_blue_monotonically_without_beige_edge_fringe() {
+        // Trace beige drizzle edge pixel MUST decode to low dBZ (never heavy red!)
+        let (dbz_trace, snow_trace, cov_trace) = decode_rainviewer_universal_blue(218, 204, 147, 180);
+        assert!(dbz_trace < 0.16, "beige drizzle must be low dBZ, got {dbz_trace}");
+        assert_eq!(snow_trace, 0.0);
+        assert!(cov_trace > 0.1 && cov_trace < 0.6);
+
+        // Light sky-blue rain
+        let (dbz_light, _, _) = decode_rainviewer_universal_blue(136, 221, 238, 255);
+        // Moderate cerulean/deep blue rain
+        let (dbz_mod, _, _) = decode_rainviewer_universal_blue(0, 119, 170, 255);
+        // Heavy yellow rain
+        let (dbz_heavy, _, _) = decode_rainviewer_universal_blue(255, 224, 0, 255);
+        // Severe red core
+        let (dbz_sev, _, _) = decode_rainviewer_universal_blue(217, 27, 0, 255);
+
+        assert!(dbz_trace < dbz_light);
+        assert!(dbz_light < dbz_mod);
+        assert!(dbz_mod < dbz_heavy);
+        assert!(dbz_heavy < dbz_sev);
+        assert!(dbz_sev > 0.75);
+
+        // Adaptive zoom tiers
+        assert_eq!(local_radar_zoom_for_altitude(1800.0), 5);
+        assert_eq!(local_radar_zoom_for_altitude(550.0), 6);
+        assert_eq!(local_radar_zoom_for_altitude(200.0), 7);
+
+        // Timeline parsing (past + nowcast)
+        let tl_json = r#"{"host":"https://tilecache.rainviewer.com","radar":{"past":[{"time":100,"path":"/p1"},{"time":200,"path":"/p2"}],"nowcast":[{"time":300,"path":"/n1"}]}}"#;
+        let (host, frames) = parse_rainviewer_radar_timeline(tl_json).unwrap();
+        assert_eq!(host, "https://tilecache.rainviewer.com");
+        assert_eq!(frames.len(), 3);
+        assert!(!frames[0].is_nowcast && !frames[1].is_nowcast && frames[2].is_nowcast);
     }
 }

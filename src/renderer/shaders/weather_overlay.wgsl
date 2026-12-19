@@ -15,9 +15,9 @@ struct FrameUniforms {
 struct WeatherUniforms {
     /// x = radar_on, y = clouds_on, z = fog_on, w = heatmap_mode (0=off,1=temp,2=aqi,3=wind)
     flags: vec4<f32>,
-    /// Local z=5 radar patch bounds: [min_lat, max_lat, min_lon, max_lon] in degrees
+    /// Local z=5..7 radar patch bounds: [min_lat, max_lat, min_lon, max_lon] in degrees
     local_bounds: vec4<f32>,
-    /// x = local_radar_valid, y = grid_valid, z = global_radar_valid, w = unused
+    /// x = local_radar_blend (0..1 smooth altitude fade), y = grid_valid, z = global_radar_valid, w = zoom_01
     status: vec4<f32>,
 };
 
@@ -131,44 +131,66 @@ fn wind_ramp(w01: f32) -> vec3<f32> {
     return mix(c3, c4, clamp((w01 - 0.78) / 0.22, 0.0, 1.0));
 }
 
-/// Stylize a RainViewer Universal Blue RGBA sample into TERRA-MCTL tactical Doppler colors
-/// (translucent cerulean light rain -> rich royal blue moderate -> vivid crimson heavy -> gold storm core).
-fn stylize_radar(sample: vec4<f32>) -> vec4<f32> {
-    let a = sample.a;
-    if (a < 0.04) {
+/// Stylize a packed scalar Doppler radar sample (R = monotonic dBZ_01, G = snow_01, A = coverage_01)
+/// into crisp meteorological TERRA-MCTL tactical colors with ZERO edge-fringe artifacts.
+fn stylize_radar_dbz(sample: vec4<f32>) -> vec4<f32> {
+    let cov = sample.a;
+    let dbz = sample.r;
+    if (cov < 0.025 || dbz < 0.02) {
         return vec4<f32>(0.0);
     }
-    let r = sample.r;
-    let g = sample.g;
-    let b = sample.b;
+    let snow = sample.g;
 
-    // In RainViewer Universal Blue (scheme 2):
-    // - Light rain has high b & high g (pale sky blue) -> r <= b
-    // - Moderate rain has high b & lower g/r (rich deep blue) -> r < b
-    // - Heavy rain shifts to magenta/red/orange -> r > b!
-    // - Extreme storm core is bright yellow/orange -> high r, high g, very low b!
-    let mod_depth = smoothstep(0.75, 0.25, g) * smoothstep(0.25, 0.70, b);
-    let heavy = smoothstep(0.06, 0.55, r - b);
-    let core = smoothstep(0.42, 0.85, r - b) * smoothstep(0.38, 0.82, g);
+    // Smooth monotonic meteorological Doppler palette:
+    //   0.00..0.16 trace mist    (#52A6E8, low alpha)
+    //   0.16..0.36 light rain    (#36A8FF cerulean)
+    //   0.36..0.58 moderate rain (#2E6BFF -> #5852FF rich cobalt)
+    //   0.58..0.76 heavy rain    (#FFB82E vivid amber-gold)
+    //   0.76..0.92 storm core    (#F43454 intense crimson)
+    //   0.92..1.00 extreme hail  (#FF7EE8 hot magenta-white)
+    let c_trace = hex_rgb(76.0, 168.0, 236.0) * 0.62;
+    let c_light = hex_rgb(54.0, 174.0, 255.0) * 0.76;
+    let c_mod   = hex_rgb(48.0, 102.0, 255.0) * 0.86;
+    let c_heavy = hex_rgb(255.0, 186.0, 44.0) * 0.98;
+    let c_core  = hex_rgb(244.0, 46.0, 76.0) * 1.06;
+    let c_hail  = hex_rgb(255.0, 134.0, 236.0) * 1.12;
 
-    let col_light = hex_rgb(48.0, 146.0, 255.0) * 0.65;
-    let col_mod   = hex_rgb(56.0, 88.0, 248.0) * 0.78;
-    let col_heavy = hex_rgb(240.0, 44.0, 74.0) * 0.92;
-    let col_core  = hex_rgb(255.0, 184.0, 42.0) * 1.05;
+    var col = c_trace;
+    if (dbz < 0.16) {
+        col = mix(c_trace, c_light, smoothstep(0.03, 0.16, dbz));
+    } else if (dbz < 0.36) {
+        col = mix(c_light, c_mod, (dbz - 0.16) / 0.20);
+    } else if (dbz < 0.58) {
+        let t = (dbz - 0.36) / 0.22;
+        let c_deep = hex_rgb(86.0, 78.0, 255.0) * 0.90;
+        col = mix(c_mod, c_deep, smoothstep(0.0, 0.72, t));
+        col = mix(col, c_heavy, smoothstep(0.72, 1.0, t));
+    } else if (dbz < 0.76) {
+        col = mix(c_heavy, c_core, smoothstep(0.0, 1.0, (dbz - 0.58) / 0.18));
+    } else if (dbz < 0.92) {
+        col = mix(c_core, c_hail, smoothstep(0.45, 1.0, (dbz - 0.76) / 0.16));
+    } else {
+        col = c_hail;
+    }
 
-    var col = mix(col_light, col_mod, mod_depth);
-    col = mix(col, col_heavy, heavy);
-    col = mix(col, col_core, core);
+    // Crisp glacial icy-cyan tint for snow / wintry mix
+    if (snow > 0.15) {
+        let c_snow = hex_rgb(164.0, 234.0, 255.0) * 0.86;
+        col = mix(col, c_snow, smoothstep(0.15, 0.75, snow) * 0.85);
+    }
 
-    let alpha = clamp(a * (0.58 + 0.26 * max(mod_depth, heavy)), 0.0, 0.84);
+    // Softly ramp alpha from delicate mist at trace drizzle up to crisp high-contrast cores
+    let intensity_a = smoothstep(0.02, 0.22, dbz) * 0.42 + smoothstep(0.20, 0.80, dbz) * 0.36;
+    let alpha = clamp(cov * (0.34 + intensity_a), 0.0, 0.84);
     return vec4<f32>(col, alpha);
 }
 
 @vertex
 fn vs_weather(in: SurfaceIn) -> WeatherOut {
     let morph = u.camera_right.w;
-    let globe_pos = in.pos_globe + in.normal_globe * 0.0022;
-    let flat_pos = vec3<f32>(in.pos_flat.x, in.pos_flat.y, 0.0014);
+    // Tight 2.8 km atmospheric shell (0.00045 Earth radii) eliminates oblique coastline parallax!
+    let globe_pos = in.pos_globe + in.normal_globe * 0.00045;
+    let flat_pos = vec3<f32>(in.pos_flat.x, in.pos_flat.y, 0.0011);
     let world = mix(globe_pos, flat_pos, morph);
 
     var out: WeatherOut;
@@ -225,26 +247,31 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
         out_a = ha;
     }
 
-    // 2. Live Global Cloud Coverage (Open-Meteo multi-layer clouds — dark-mode translucent satellite mist)
+    // 2. Live Global Cloud Coverage (Open-Meteo multi-layer clouds — crisp dark-mode satellite wisps)
+    // Attenuates subtly at deep zoom so land/ocean contrast & coastlines stay razor-clear under radar!
+    let zoom_01 = clamp(wx.status.w, 0.0, 1.0);
     if (grid_ok && clouds_on) {
         let cov = atmos.a;
         let clow = aux.a;
         let chigh = aux.g;
-        let drift = vec2<f32>(time * 0.006, time * 0.002);
-        let n1 = fbm3(vec2<f32>(lon * 0.22, lat * 0.22) + drift);
-        let n2 = fbm3(vec2<f32>(lon * 0.65, lat * 0.65) - drift * 1.4);
-        let wispy = mix(n1, n2, 0.48);
-        let cloud_mask = smoothstep(0.24, 0.92, cov * (0.48 + 0.82 * wispy));
-        let dense_boost = smoothstep(0.55, 0.96, max(clow, chigh * 0.85)) * 0.09;
-        let c_alpha = clamp(cloud_mask * 0.26 + dense_boost * cloud_mask, 0.0, 0.34);
+        let drift = vec2<f32>(time * 0.005, time * 0.0018);
+        let n1 = fbm3(vec2<f32>(lon * 0.24, lat * 0.24) + drift);
+        let n2 = fbm3(vec2<f32>(lon * 0.72, lat * 0.72) - drift * 1.35);
+        let wispy = mix(n1, n2, 0.52);
+        let cloud_mask = smoothstep(0.30, 0.94, cov * (0.44 + 0.86 * wispy));
+        let dense_boost = smoothstep(0.58, 0.96, max(clow, chigh * 0.85)) * 0.06;
+        let zoom_atten = mix(1.0, 0.52, smoothstep(0.35, 0.85, zoom_01));
+        let radar_atten = select(1.0, 0.82, radar_on);
+        let c_alpha = clamp((cloud_mask * 0.21 + dense_boost * cloud_mask) * zoom_atten * radar_atten, 0.0, 0.25);
 
-        var c_tint = hex_rgb(96.0, 154.0, 134.0) * 0.55; // MCTL Green subtle phosphor mist
-        if (theme == 1) { c_tint = hex_rgb(172.0, 128.0, 78.0) * 0.52; } // MCTL Amber
-        else if (theme == 2) { c_tint = hex_rgb(64.0, 168.0, 108.0) * 0.48; } // Matrix
-        else if (theme == 3 || theme == 4) { c_tint = hex_rgb(142.0, 158.0, 178.0) * 0.54; } // Modern / Orbital
-        else if (theme == 5) { c_tint = hex_rgb(94.0, 158.0, 176.0) * 0.52; } // Nostromo
+        var c_tint = hex_rgb(92.0, 158.0, 136.0) * 0.52; // MCTL Green subtle phosphor mist
+        if (theme == 1) { c_tint = hex_rgb(176.0, 130.0, 78.0) * 0.48; } // MCTL Amber
+        else if (theme == 2) { c_tint = hex_rgb(58.0, 168.0, 106.0) * 0.46; } // Matrix
+        else if (theme == 3) { c_tint = hex_rgb(138.0, 164.0, 196.0) * 0.44; } // Crisp Modern (preserves dark land/sea!)
+        else if (theme == 4) { c_tint = hex_rgb(164.0, 184.0, 210.0) * 0.54; } // Ultra Orbital
+        else if (theme == 5) { c_tint = hex_rgb(88.0, 158.0, 180.0) * 0.48; } // Nostromo
 
-        let shade = 0.70 + 0.45 * n2;
+        let shade = 0.68 + 0.46 * n2;
         let c_col = c_tint * shade;
         let a_new = out_a + c_alpha * (1.0 - out_a);
         if (a_new > 0.001) {
@@ -253,62 +280,70 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 3. Live Fog & Low-Visibility Density (subtle misty ground veil — never washes out map)
+    // 3. Live Fog & Low-Visibility Density (delicate ground mist veil — never washes out coastlines)
     if (grid_ok && fog_on) {
         let fog = atmos.g;
-        let mist = fbm3(vec2<f32>(lon * 0.38, lat * 0.38) + vec2<f32>(time * 0.004, -time * 0.003));
-        let fog_a = smoothstep(0.18, 0.88, fog * (0.65 + 0.50 * mist)) * 0.26;
+        let mist = fbm3(vec2<f32>(lon * 0.42, lat * 0.42) + vec2<f32>(time * 0.004, -time * 0.003));
+        let fog_a = smoothstep(0.24, 0.90, fog * (0.62 + 0.52 * mist)) * 0.19;
         if (fog_a > 0.01) {
-            let fog_col = hex_rgb(168.0, 152.0, 124.0) * (0.48 + 0.22 * mist);
+            let fog_col = hex_rgb(176.0, 158.0, 128.0) * (0.44 + 0.22 * mist);
             let a_new = out_a + fog_a * (1.0 - out_a);
             out_col = (out_col * out_a + fog_col * fog_a * (1.0 - out_a)) / max(a_new, 0.001);
             out_a = a_new;
         }
     }
 
-    // 4. Live Doppler Precipitation Radar (Sharp local z=5 patch -> global z=2 -> ocean model precip)
+    // 4. Live Doppler Precipitation Radar (Smooth feathered local z=5..7 <-> global z=2 <-> ocean precip)
     if (radar_on) {
-        var rad = vec4<f32>(0.0);
+        let local_blend_alt = clamp(wx.status.x, 0.0, 1.0);
+        let glob_ok = wx.status.z > 0.5;
         let min_lat = wx.local_bounds.x;
         let max_lat = wx.local_bounds.y;
         let min_lon = wx.local_bounds.z;
         let max_lon = wx.local_bounds.w;
 
-        let in_local = wx.status.x > 0.5
-            && lat >= min_lat && lat <= max_lat
-            && lon >= min_lon && lon <= max_lon
-            && (max_lat - min_lat) > 0.1
-            && (max_lon - min_lon) > 0.1;
-
-        if (in_local) {
-            let lu = clamp((lon - min_lon) / (max_lon - min_lon), 0.002, 0.998);
-            let lv = clamp((max_lat - lat) / (max_lat - min_lat), 0.002, 0.998);
-            let local_raw = textureSampleLevel(local_radar_tex, wx_sampler, vec2<f32>(lu, lv), 0.0);
-            rad = stylize_radar(local_raw);
-        } else if (wx.status.z > 0.5) {
-            let glob_raw = textureSampleLevel(global_radar_tex, wx_sampler, uv, 0.0);
-            rad = stylize_radar(glob_raw);
+        var glob_raw = vec4<f32>(0.0);
+        if (glob_ok) {
+            glob_raw = textureSampleLevel(global_radar_tex, wx_sampler, uv, 0.0);
         }
 
-        // Supplement ocean/polar areas outside Doppler ground radar with live Open-Meteo precipitation
-        if (rad.a < 0.05 && grid_ok) {
+        var radar_scalar = glob_raw;
+        let valid_bounds = (max_lat - min_lat) > 0.05 && (max_lon - min_lon) > 0.05;
+        if (local_blend_alt > 0.005 && valid_bounds
+            && lat >= min_lat && lat <= max_lat
+            && lon >= min_lon && lon <= max_lon)
+        {
+            let lu = clamp((lon - min_lon) / (max_lon - min_lon), 0.001, 0.999);
+            let lv = clamp((max_lat - lat) / (max_lat - min_lat), 0.001, 0.999);
+            let local_raw = textureSampleLevel(local_radar_tex, wx_sampler, vec2<f32>(lu, lv), 0.0);
+            // Smooth 8% feathered perimeter around local patch eliminates hard patch seams!
+            let edge_d = min(min(lu, 1.0 - lu), min(lv, 1.0 - lv));
+            let edge_feather = smoothstep(0.0, 0.08, edge_d);
+            let w_loc = local_blend_alt * edge_feather;
+            radar_scalar = mix(glob_raw, local_raw, w_loc);
+        }
+
+        var rad = stylize_radar_dbz(radar_scalar);
+
+        // Supplement open-ocean / polar regions outside ground Doppler radar with live Open-Meteo precip
+        if (rad.a < 0.04 && grid_ok) {
             let mp = aux.r;
-            if (mp > 0.03) {
-                let p_n = fbm3(vec2<f32>(lon * 0.55, lat * 0.55) + vec2<f32>(time * 0.008, 0.0));
-                let p_int = clamp(mp * (0.75 + 0.55 * p_n), 0.0, 1.0);
+            if (mp > 0.035) {
+                let p_n = fbm3(vec2<f32>(lon * 0.55, lat * 0.55) + vec2<f32>(time * 0.006, 0.0));
+                let p_int = clamp(mp * (0.72 + 0.55 * p_n), 0.0, 1.0);
                 let p_col = mix(
-                    hex_rgb(56.0, 154.0, 248.0),
-                    hex_rgb(232.0, 74.0, 118.0),
-                    smoothstep(0.20, 0.85, p_int)
+                    hex_rgb(54.0, 162.0, 248.0) * 0.72,
+                    hex_rgb(242.0, 168.0, 62.0) * 0.90,
+                    smoothstep(0.28, 0.85, p_int)
                 );
-                let p_a = smoothstep(0.03, 0.55, p_int) * 0.52;
+                let p_a = smoothstep(0.035, 0.55, p_int) * 0.44;
                 rad = vec4<f32>(p_col, p_a);
             }
         }
 
         if (rad.a > 0.01) {
             let a_new = out_a + rad.a * (1.0 - out_a);
-            out_col = (out_col * out_a + rad.rgb * rad.a) / max(a_new, 0.001);
+            out_col = (out_col * out_a + rad.rgb * rad.a * (1.0 - out_a * 0.35)) / max(a_new, 0.001);
             out_a = a_new;
         }
     }
