@@ -266,12 +266,16 @@ pub fn parse_opensky_states(json: &str) -> Vec<Aircraft> {
     out
 }
 
-/// Parse ADSB.lol / airplanes.live `readsb` v2 JSON (`{"ac": [...]}`).
+/// Parse ADSB.lol / airplanes.live / adsb.fi `readsb` v2 JSON (`{"ac": [...]}` or `{"aircraft": [...]}`).
 pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
     let Ok(root) = serde_json::from_str::<Value>(json) else {
         return Vec::new();
     };
-    let Some(ac_list) = root.get("ac").and_then(|v| v.as_array()) else {
+    let Some(ac_list) = root
+        .get("ac")
+        .or_else(|| root.get("aircraft"))
+        .and_then(|v| v.as_array())
+    else {
         return Vec::new();
     };
 
@@ -523,5 +527,12 @@ mod tests {
 
         let (o, d, _) = parse_hexdb_route(r#"{"flight":"BAW117","route":"EGLL-KJFK"}"#).unwrap();
         assert_eq!((o.as_str(), d.as_str()), ("EGLL", "KJFK"));
+
+        // Also support opendata.adsb.fi's `{"aircraft": [...]}` root key
+        let fi_json = r#"{"aircraft":[{"hex":"4cac86","flight":"RYR22ZN ","r":"EI-HMZ","t":"B38M","category":"A3","lat":51.5,"lon":1.2,"alt_geom":31000,"gs":435.0,"track":112.0}]}"#;
+        let fi_acs = parse_adsblol_v2(fi_json, "ADSB.FI");
+        assert_eq!(fi_acs.len(), 1);
+        assert!(!fi_acs[0].is_military);
+        assert_eq!(fi_acs[0].aircraft_type, "B38M");
     }
 }
