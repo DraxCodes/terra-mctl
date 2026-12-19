@@ -1,0 +1,264 @@
+{
+  "title": "TERRA-MCTL Planetary Telemetry",
+  "description": "1:1 WGS-84 real-time planetary telemetry & multi-style globe visualization engine (MCTL / Matrix / Crisp Modern / Ultra Orbital / Nostromo Blueprint).",
+  "file": "index.html",
+  "type": "web",
+  "version": 1,
+  "visibility": "public",
+  "tags": [
+    "Sci-Fi",
+    "Abstract",
+    "Technology"
+  ],
+  "general": {
+    "supportsaudioprocessing": false,
+    "properties": {
+      "schemecolor": {
+        "order": 0,
+        "text": "ui_browse_properties_scheme_color",
+        "type": "color",
+        "value": "0.22 1.0 0.54"
+      },
+      "style_theme": {
+        "order": 1,
+        "text": "Visual Style",
+        "type": "combo",
+        "value": "mctl-green",
+        "options": [
+          { "label": "MCTL Phosphor (Green)", "value": "mctl-green" },
+          { "label": "MCTL Amber", "value": "mctl-amber" },
+          { "label": "Matrix Construct", "value": "matrix" },
+          { "label": "Crisp Modern", "value": "crisp-modern" },
+          { "label": "Ultra Orbital", "value": "ultra-orbital" },
+          { "label": "Nostromo Blueprint", "value": "nostromo-blueprint" }
+        ]
+      },
+      "projection": {
+        "order": 2,
+        "text": "Projection",
+        "type": "combo",
+        "value": "globe",
+        "options": [
+          { "label": "3D WGS-84 Globe", "value": "globe" },
+          { "label": "2D MCTL Flat", "value": "flat" }
+        ]
+      },
+      "layer_preset": {
+        "order": 3,
+        "text": "Layer Preset",
+        "type": "combo",
+        "value": "all",
+        "options": [
+          { "label": "All Live", "value": "all" },
+          { "label": "Orbital & Space", "value": "orbital" },
+          { "label": "Ocean Science", "value": "ocean" },
+          { "label": "Storm Watch", "value": "storms" },
+          { "label": "Global Infrastructure", "value": "infra" },
+          { "label": "Clean Geography", "value": "clean" }
+        ]
+      },
+      "auto_rotate": {
+        "order": 4,
+        "text": "Auto-Rotate",
+        "type": "bool",
+        "value": true
+      },
+      "show_hud": {
+        "order": 5,
+        "text": "Show Mission Control HUD",
+        "type": "bool",
+        "value": true
+      },
+      "satellites": {
+        "order": 10,
+        "text": "Layer: Satellites",
+        "type": "bool",
+        "value": true
+      },
+      "orbits": {
+        "order": 11,
+        "text": "Layer: Orbits",
+        "type": "bool",
+        "value": true
+      },
+      "aurora": {
+        "order": 12,
+        "text": "Layer: Aurora Oval (SWPC)",
+        "type": "bool",
+        "value": true
+      },
+      "dsn_beams": {
+        "order": 13,
+        "text": "Layer: Deep Space Network Beams",
+        "type": "bool",
+        "value": true
+      },
+      "aircraft": {
+        "order": 14,
+        "text": "Layer: Aircraft",
+        "type": "bool",
+        "value": true
+      },
+      "ships": {
+        "order": 15,
+        "text": "Layer: Ships",
+        "type": "bool",
+        "value": true
+      },
+      "shipping_lanes": {
+        "order": 16,
+        "text": "Layer: Shipping Lanes",
+        "type": "bool",
+        "value": true
+      },
+      "ocean_buoys": {
+        "order": 17,
+        "text": "Layer: Ocean Buoys (NOAA NDBC)",
+        "type": "bool",
+        "value": true
+      },
+      "dart_tsunami": {
+        "order": 18,
+        "text": "Layer: DART Tsunami Stations",
+        "type": "bool",
+        "value": true
+      },
+      "argo_floats": {
+        "order": 19,
+        "text": "Layer: Argo Robotic Ocean Floats",
+        "type": "bool",
+        "value": true
+      },
+      "earthquakes": {
+        "order": 20,
+        "text": "Layer: Earthquakes (USGS)",
+        "type": "bool",
+        "value": true
+      },
+      "lightning": {
+        "order": 21,
+        "text": "Layer: Live Lightning (Blitzortung)",
+        "type": "bool",
+        "value": true
+      },
+      "severe_weather": {
+        "order": 22,
+        "text": "Layer: Severe Weather & Cyclones",
+        "type": "bool",
+        "value": true
+      },
+      "disasters": {
+        "order": 23,
+        "text": "Layer: Global Disasters (EONET / GDACS)",
+        "type": "bool",
+        "value": true
+      },
+      "submarine_cables": {
+        "order": 24,
+        "text": "Layer: Submarine Cables",
+        "type": "bool",
+        "value": true
+      },
+      "internet_outages": {
+        "order": 25,
+        "text": "Layer: Internet Outages (IODA)",
+        "type": "bool",
+        "value": true
+      },
+      "gps_jamming": {
+        "order": 26,
+        "text": "Layer: GPS Jamming (GPSJam)",
+        "type": "bool",
+        "value": true
+      },
+      "borders": {
+        "order": 27,
+        "text": "Layer: Borders",
+        "type": "bool",
+        "value": true
+      },
+      "graticule": {
+        "order": 28,
+        "text": "Layer: Graticule",
+        "type": "bool",
+        "value": true
+      },
+      "day_night": {
+        "order": 29,
+        "text": "Layer: Day/Night Terminator",
+        "type": "bool",
+        "value": true
+      },
+      "crt_fx": {
+        "order": 30,
+        "text": "Optional Retro CRT Scanlines",
+        "type": "bool",
+        "value": false
+      },
+      "crt_intensity": {
+        "order": 40,
+        "text": "CRT Intensity",
+        "type": "slider",
+        "value": 0.72,
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.02,
+        "precision": 2,
+        "fraction": true
+      },
+      "bloom_strength": {
+        "order": 41,
+        "text": "Bloom Strength",
+        "type": "slider",
+        "value": 0.65,
+        "min": 0.0,
+        "max": 2.0,
+        "step": 0.05,
+        "precision": 2,
+        "fraction": true
+      },
+      "openwaters_api_key": {
+        "order": 50,
+        "text": "Open Waters AIS API Key (Optional, Free)",
+        "type": "textinput",
+        "value": ""
+      },
+      "aisstream_api_key": {
+        "order": 51,
+        "text": "AISStream.io API Key (Optional, Free)",
+        "type": "textinput",
+        "value": ""
+      },
+      "nasa_firms_key": {
+        "order": 52,
+        "text": "NASA FIRMS MAP_KEY (Optional, Free)",
+        "type": "textinput",
+        "value": ""
+      },
+      "acled_api_key": {
+        "order": 53,
+        "text": "ACLED API Key (Optional, Free)",
+        "type": "textinput",
+        "value": ""
+      },
+      "acled_email": {
+        "order": 54,
+        "text": "ACLED Account Email (Optional, Free)",
+        "type": "textinput",
+        "value": ""
+      },
+      "argovis_api_key": {
+        "order": 55,
+        "text": "Argovis API Key (Optional, Free)",
+        "type": "textinput",
+        "value": ""
+      },
+      "relay_url": {
+        "order": 56,
+        "text": "Local Telemetry Relay URL (Optional)",
+        "type": "textinput",
+        "value": "http://127.0.0.1:8787"
+      }
+    }
+  }
+}

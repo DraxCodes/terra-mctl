@@ -1,0 +1,1285 @@
+//! Global live events, hazards, weather warnings, internet outages & GPS jamming parsers:
+//! 1. USGS Earthquakes (`all_day.geojson`)
+//! 2. USGS Elevated Volcanoes (`volcanoApi/elevated`)
+//! 3. NASA EONET v3 Natural Events
+//! 4. GDACS Global Disaster Alerts GeoJSON
+//! 5. NOAA NWS Active Weather Warnings (inline Polygon/MultiPolygon)
+//! 6. IODA Internet Outages (with embedded ~180-country ISO-2 centroid table)
+//! 7. GPSJam H3 GNSS interference zones (`h3o::CellIndex` centroid decoding)
+//! 8. Optional NASA FIRMS VIIRS thermal hotspots & ACLED conflict/explosion events
+
+use std::cmp::Ordering;
+use std::str::FromStr;
+
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use h3o::{CellIndex, LatLng};
+use serde_json::Value;
+
+#[derive(Debug, Clone)]
+pub struct Earthquake {
+    pub id: String,
+    pub title: String,
+    pub place: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub depth_km: f64,
+    pub magnitude: f32,
+    pub time_utc: DateTime<Utc>,
+    pub tsunami: bool,
+    pub url: String,
+    pub alert_level: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisasterKind {
+    Wildfire,
+    Volcano,
+    Cyclone,
+    Flood,
+    Iceberg,
+    ThermalHotspot,
+    Conflict,
+    Explosion,
+    SevereStorm,
+    Other,
+}
+
+impl DisasterKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wildfire => "WILDFIRE",
+            Self::Volcano => "VOLCANO",
+            Self::Cyclone => "CYCLONE",
+            Self::Flood => "FLOOD",
+            Self::Iceberg => "ICEBERG",
+            Self::ThermalHotspot => "HOTSPOT",
+            Self::Conflict => "CONFLICT",
+            Self::Explosion => "EXPLOSION",
+            Self::SevereStorm => "STORM",
+            Self::Other => "EVENT",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalEvent {
+    pub id: String,
+    pub title: String,
+    pub category: DisasterKind,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub severity: String,
+    pub time_utc: DateTime<Utc>,
+    pub source: String,
+    pub summary: String,
+    pub url: String,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WeatherWarning {
+    pub id: String,
+    pub event: String,
+    pub severity: String,
+    pub area_desc: String,
+    pub headline: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub polygons: Vec<Vec<(f64, f64)>>,
+    pub sent_utc: Option<DateTime<Utc>>,
+    pub expires_utc: Option<DateTime<Utc>>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InternetOutage {
+    pub id: String,
+    pub entity_name: String,
+    pub entity_code: String,
+    pub entity_type: String,
+    pub datasource: String,
+    pub level: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub time_utc: DateTime<Utc>,
+    pub drop_pct: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GpsJamZone {
+    pub hex_id: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub bad_ratio: f32,
+    pub bad_count: u32,
+    pub good_count: u32,
+}
+
+fn valid_lat_lon(lat: f64, lon: f64) -> bool {
+    lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0
+}
+
+fn parse_iso_utc(s: &str) -> Option<DateTime<Utc>> {
+    let trimmed = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Some(d.and_hms_opt(0, 0, 0)?.and_utc());
+    }
+    None
+}
+
+fn ring_centroid(ring: &[(f64, f64)]) -> Option<(f64, f64)> {
+    if ring.is_empty() {
+        return None;
+    }
+    let mut lat_sum = 0.0;
+    let mut lon_sum = 0.0;
+    let mut count = 0usize;
+    for &(lat, lon) in ring {
+        if valid_lat_lon(lat, lon) {
+            lat_sum += lat;
+            lon_sum += lon;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((lat_sum / count as f64, lon_sum / count as f64))
+}
+
+fn extract_geojson_point_or_centroid(geom: &Value) -> Option<(f64, f64)> {
+    let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let coords = geom.get("coordinates")?;
+    match gtype {
+        "Point" => {
+            let arr = coords.as_array()?;
+            if arr.len() < 2 {
+                return None;
+            }
+            let lon = arr[0].as_f64()?;
+            let lat = arr[1].as_f64()?;
+            valid_lat_lon(lat, lon).then_some((lat, lon))
+        }
+        "Polygon" => {
+            let outer = coords.as_array()?.first()?.as_array()?;
+            let pts: Vec<(f64, f64)> = outer
+                .iter()
+                .filter_map(|p| {
+                    let a = p.as_array()?;
+                    Some((a.get(1)?.as_f64()?, a.first()?.as_f64()?))
+                })
+                .collect();
+            ring_centroid(&pts)
+        }
+        "MultiPolygon" => {
+            let outer = coords
+                .as_array()?
+                .first()?
+                .as_array()?
+                .first()?
+                .as_array()?;
+            let pts: Vec<(f64, f64)> = outer
+                .iter()
+                .filter_map(|p| {
+                    let a = p.as_array()?;
+                    Some((a.get(1)?.as_f64()?, a.first()?.as_f64()?))
+                })
+                .collect();
+            ring_centroid(&pts)
+        }
+        "MultiPoint" | "LineString" => {
+            let pts: Vec<(f64, f64)> = coords
+                .as_array()?
+                .iter()
+                .filter_map(|p| {
+                    let a = p.as_array()?;
+                    Some((a.get(1)?.as_f64()?, a.first()?.as_f64()?))
+                })
+                .collect();
+            ring_centroid(&pts)
+        }
+        _ => None,
+    }
+}
+
+/// Parse USGS `all_day.geojson`, retaining earthquakes with `mag >= 1.8`, sorted descending
+/// by magnitude then time.
+pub fn parse_usgs_earthquakes(json: &str) -> Vec<Earthquake> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(features) = root.get("features").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for feat in features {
+        let Some(props) = feat.get("properties") else {
+            continue;
+        };
+        let Some(mag) = props.get("mag").and_then(|v| v.as_f64()).map(|m| m as f32) else {
+            continue;
+        };
+        if !mag.is_finite() || mag < 1.8 {
+            continue;
+        }
+        let Some(coords) = feat
+            .get("geometry")
+            .and_then(|g| g.get("coordinates"))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        if coords.len() < 2 {
+            continue;
+        }
+        let Some(lon_deg) = coords[0].as_f64() else {
+            continue;
+        };
+        let Some(lat_deg) = coords[1].as_f64() else {
+            continue;
+        };
+        if !valid_lat_lon(lat_deg, lon_deg) {
+            continue;
+        }
+        let depth_km = coords.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let time_ms = props.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+        let time_utc = DateTime::from_timestamp_millis(time_ms).unwrap_or_else(Utc::now);
+        let id = feat
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("eq_{time_ms}"));
+        let place = props
+            .get("place")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown location")
+            .to_string();
+        let title = props
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("M{mag:.1} - {place}"));
+        let tsunami = props
+            .get("tsunami")
+            .map(|v| v.as_i64().unwrap_or(0) != 0 || v.as_bool().unwrap_or(false))
+            .unwrap_or(false);
+        let url = props
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let alert_level = props
+            .get("alert")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        out.push(Earthquake {
+            id,
+            title,
+            place,
+            lat_deg,
+            lon_deg,
+            depth_km,
+            magnitude: mag,
+            time_utc,
+            tsunami,
+            url,
+            alert_level,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.magnitude
+            .partial_cmp(&a.magnitude)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.time_utc.cmp(&a.time_utc))
+    });
+    out
+}
+
+/// Parse USGS Volcano Science Center elevated volcanoes API (`volcanoApi/elevated`).
+pub fn parse_usgs_volcanoes(json: &str) -> Vec<GlobalEvent> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(items) = root
+        .as_array()
+        .or_else(|| root.get("data").and_then(|v| v.as_array()))
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in items {
+        let lat_deg = item
+            .get("latitude")
+            .or_else(|| item.get("lat"))
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        let lon_deg = item
+            .get("longitude")
+            .or_else(|| item.get("lon"))
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        let (Some(lat_deg), Some(lon_deg)) = (lat_deg, lon_deg) else {
+            continue;
+        };
+        if !valid_lat_lon(lat_deg, lon_deg) {
+            continue;
+        }
+        let id = item
+            .get("vnum")
+            .or_else(|| item.get("volcano_id"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| format!("volc_{lat_deg:.2}_{lon_deg:.2}"));
+        let name = item
+            .get("volcano_name")
+            .or_else(|| item.get("volcanoName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Volcano");
+        let alert = item
+            .get("alert_level")
+            .or_else(|| item.get("alertLevel"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("ADVISORY");
+        let color = item
+            .get("color_code")
+            .or_else(|| item.get("colorCode"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let obs = item
+            .get("obs_fullname")
+            .or_else(|| item.get("observatory"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let severity = if color.is_empty() {
+            alert.to_string()
+        } else {
+            format!("{alert} / {color}")
+        };
+        let url = item
+            .get("volcano_url")
+            .or_else(|| item.get("v_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let time_utc = item
+            .get("sent_utc")
+            .or_else(|| item.get("notice_data"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_utc)
+            .unwrap_or_else(Utc::now);
+
+        out.push(GlobalEvent {
+            id,
+            title: name.to_string(),
+            category: DisasterKind::Volcano,
+            lat_deg,
+            lon_deg,
+            severity,
+            time_utc,
+            source: "USGS-VSC".to_string(),
+            summary: obs.to_string(),
+            url,
+            verified: true,
+        });
+    }
+    out
+}
+
+/// Parse NASA EONET v3 natural events JSON.
+pub fn parse_nasa_eonet(json: &str) -> Vec<GlobalEvent> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(events) = root.get("events").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for ev in events {
+        let Some(id) = ev.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let title = ev
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Natural Event")
+            .to_string();
+        let cat_id = ev
+            .get("categories")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let category = match cat_id {
+            "wildfires" => DisasterKind::Wildfire,
+            "volcanoes" => DisasterKind::Volcano,
+            "severeStorms" => DisasterKind::Cyclone,
+            "seaLakeIce" => DisasterKind::Iceberg,
+            "floods" => DisasterKind::Flood,
+            _ => DisasterKind::Other,
+        };
+        let Some(geoms) = ev.get("geometry").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let Some(latest) = geoms.last() else {
+            continue;
+        };
+        let Some((lat_deg, lon_deg)) = extract_geojson_point_or_centroid(latest) else {
+            continue;
+        };
+        let time_utc = latest
+            .get("date")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_utc)
+            .unwrap_or_else(Utc::now);
+        let mag_val = latest.get("magnitudeValue").and_then(|v| v.as_f64());
+        let mag_unit = latest
+            .get("magnitudeUnit")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let severity = match mag_val {
+            Some(v) if !mag_unit.is_empty() => format!("{v:.1} {mag_unit}"),
+            Some(v) => format!("{v:.1}"),
+            None => category.label().to_string(),
+        };
+        let summary = ev
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let url = ev
+            .get("link")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        out.push(GlobalEvent {
+            id: id.to_string(),
+            title,
+            category,
+            lat_deg,
+            lon_deg,
+            severity,
+            time_utc,
+            source: "NASA-EONET".to_string(),
+            summary,
+            url,
+            verified: true,
+        });
+    }
+    out
+}
+
+/// Parse GDACS `/SEARCH` GeoJSON features, skipping `EQ` entries (covered by USGS with higher precision).
+pub fn parse_gdacs_geojson(json: &str) -> Vec<GlobalEvent> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(features) = root.get("features").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for feat in features {
+        let Some(props) = feat.get("properties") else {
+            continue;
+        };
+        let etype = props
+            .get("eventtype")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if etype == "EQ" {
+            continue;
+        }
+        let category = match etype.as_str() {
+            "TC" => DisasterKind::Cyclone,
+            "FL" => DisasterKind::Flood,
+            "VO" => DisasterKind::Volcano,
+            "WF" => DisasterKind::Wildfire,
+            "DR" => DisasterKind::Other,
+            _ => DisasterKind::Other,
+        };
+        let Some(geom) = feat.get("geometry") else {
+            continue;
+        };
+        let Some((lat_deg, lon_deg)) = extract_geojson_point_or_centroid(geom) else {
+            continue;
+        };
+        let event_id = props
+            .get("eventid")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let id = if event_id.is_empty() {
+            format!("gdacs_{etype}_{lat_deg:.2}_{lon_deg:.2}")
+        } else {
+            format!("gdacs_{etype}_{event_id}")
+        };
+        let title = props
+            .get("name")
+            .or_else(|| props.get("eventname"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("GDACS {etype}"));
+        let severity = props
+            .get("alertlevel")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Green")
+            .to_string();
+        let summary = props
+            .get("htmldescription")
+            .or_else(|| props.get("description"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let url = props
+            .get("url")
+            .and_then(|u| {
+                u.as_str()
+                    .or_else(|| u.get("report").and_then(|r| r.as_str()))
+            })
+            .unwrap_or("")
+            .to_string();
+        let time_utc = props
+            .get("datemodified")
+            .or_else(|| props.get("fromdate"))
+            .or_else(|| props.get("todate"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_utc)
+            .unwrap_or_else(Utc::now);
+
+        out.push(GlobalEvent {
+            id,
+            title,
+            category,
+            lat_deg,
+            lon_deg,
+            severity,
+            time_utc,
+            source: "GDACS".to_string(),
+            summary,
+            url,
+            verified: true,
+        });
+    }
+    out
+}
+
+/// Parse NOAA NWS active GeoJSON weather alerts that contain inline Polygon/MultiPolygon geometry.
+/// Ring vertices are stored as `(lat, lon)` pairs.
+pub fn parse_nws_alerts(json: &str) -> Vec<WeatherWarning> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(features) = root.get("features").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for feat in features {
+        let Some(geom) = feat.get("geometry").filter(|g| !g.is_null()) else {
+            continue;
+        };
+        let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(coords) = geom.get("coordinates").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        let mut polygons: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut push_ring = |ring_val: &Value| {
+            if let Some(arr) = ring_val.as_array() {
+                let ring: Vec<(f64, f64)> = arr
+                    .iter()
+                    .filter_map(|p| {
+                        let pair = p.as_array()?;
+                        let lon = pair.first()?.as_f64()?;
+                        let lat = pair.get(1)?.as_f64()?;
+                        valid_lat_lon(lat, lon).then_some((lat, lon))
+                    })
+                    .collect();
+                if ring.len() >= 3 {
+                    polygons.push(ring);
+                }
+            }
+        };
+
+        match gtype {
+            "Polygon" => {
+                if let Some(outer) = coords.first() {
+                    push_ring(outer);
+                }
+            }
+            "MultiPolygon" => {
+                for poly in coords {
+                    if let Some(outer) = poly.as_array().and_then(|p| p.first()) {
+                        push_ring(outer);
+                    }
+                }
+            }
+            _ => continue,
+        }
+
+        if polygons.is_empty() {
+            continue;
+        }
+        let mut lat_sum = 0.0;
+        let mut lon_sum = 0.0;
+        let mut total = 0usize;
+        for ring in &polygons {
+            for &(lat, lon) in ring {
+                lat_sum += lat;
+                lon_sum += lon;
+                total += 1;
+            }
+        }
+        if total == 0 {
+            continue;
+        }
+        let lat_deg = lat_sum / total as f64;
+        let lon_deg = lon_sum / total as f64;
+
+        let Some(props) = feat.get("properties") else {
+            continue;
+        };
+        let id = props
+            .get("id")
+            .or_else(|| feat.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let event = props
+            .get("event")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Weather Alert")
+            .to_string();
+        let severity = props
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown")
+            .to_string();
+        let area_desc = props
+            .get("areaDesc")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let headline = props
+            .get("headline")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&event)
+            .to_string();
+        let sent_utc = props
+            .get("sent")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_utc);
+        let expires_utc = props
+            .get("expires")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_utc);
+        let url = props
+            .get("web")
+            .or_else(|| props.get("@id"))
+            .or_else(|| feat.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        out.push(WeatherWarning {
+            id,
+            event,
+            severity,
+            area_desc,
+            headline,
+            lat_deg,
+            lon_deg,
+            polygons,
+            sent_utc,
+            expires_utc,
+            url,
+        });
+    }
+    out
+}
+
+/// Parse IODA `/v2/outages/alerts` JSON, filtering out `"normal"` level alerts and resolving
+/// ISO-2 country codes to real geographic centroids.
+pub fn parse_ioda_outages(json: &str) -> Vec<InternetOutage> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(items) = root
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| root.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in items {
+        let level = item
+            .get("level")
+            .and_then(|v| v.as_str())
+            .unwrap_or("normal")
+            .to_string();
+        if level.eq_ignore_ascii_case("normal") {
+            continue;
+        }
+        let entity = item.get("entity");
+        let entity_code = entity
+            .and_then(|e| e.get("code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let entity_name = entity
+            .and_then(|e| e.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&entity_code)
+            .to_string();
+        let entity_type = entity
+            .and_then(|e| e.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("country")
+            .to_string();
+
+        let cc_lookup = if entity_code.len() == 2 {
+            entity_code.as_str()
+        } else if let Some((prefix, _)) = entity_code.split_once('-') {
+            prefix
+        } else {
+            entity_code.as_str()
+        };
+        let Some((lat_deg, lon_deg)) = country_centroid(cc_lookup) else {
+            continue;
+        };
+
+        let datasource = item
+            .get("datasource")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ioda")
+            .to_string();
+        let time_s = item.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+        let time_utc = DateTime::from_timestamp(time_s, 0).unwrap_or_else(Utc::now);
+        let value = item.get("value").and_then(|v| v.as_f64());
+        let history = item.get("historyValue").and_then(|v| v.as_f64());
+        let drop_pct = match (value, history) {
+            (Some(v), Some(h)) if h > 0.0 => {
+                Some((((h - v) / h) * 100.0).clamp(0.0, 100.0) as f32)
+            }
+            _ => None,
+        };
+        let id = format!("ioda_{datasource}_{entity_code}_{time_s}");
+
+        out.push(InternetOutage {
+            id,
+            entity_name,
+            entity_code,
+            entity_type,
+            datasource,
+            level,
+            lat_deg,
+            lon_deg,
+            time_utc,
+            drop_pct,
+        });
+    }
+    out
+}
+
+/// Return the latest `YYYY-MM-DD` date string found in a GPSJam `manifest.csv`.
+pub fn parse_gpsjam_manifest_latest(csv: &str) -> Option<String> {
+    let mut latest: Option<String> = None;
+    for line in csv.lines() {
+        for token in line.split(|c: char| c == ',' || c.is_whitespace()) {
+            let t = token.trim();
+            if t.len() == 10
+                && t.as_bytes()[4] == b'-'
+                && t.as_bytes()[7] == b'-'
+                && NaiveDate::parse_from_str(t, "%Y-%m-%d").is_ok()
+            {
+                if latest.as_deref().map_or(true, |cur| t > cur) {
+                    latest = Some(t.to_string());
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// Parse GPSJam daily H3 CSV (`hex,count_good_aircraft,count_bad_aircraft`), decoding cell
+/// centroids with `h3o`, filtering `bad_count >= 2 && bad_ratio >= 0.08`, and capping to the
+/// top 1,500 highest-interference zones.
+pub fn parse_gpsjam_h3_csv(csv: &str) -> Vec<GpsJamZone> {
+    let mut out = Vec::new();
+    for line in csv.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(',');
+        let Some(hex) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if hex.eq_ignore_ascii_case("hex") || hex.is_empty() {
+            continue;
+        }
+        let Some(good_count) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(bad_count) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+            continue;
+        };
+        if bad_count < 2 {
+            continue;
+        }
+        let total = good_count.saturating_add(bad_count);
+        if total == 0 {
+            continue;
+        }
+        let bad_ratio = bad_count as f32 / total as f32;
+        if bad_ratio < 0.08 {
+            continue;
+        }
+        let Ok(cell) = CellIndex::from_str(hex) else {
+            continue;
+        };
+        let ll = LatLng::from(cell);
+        out.push(GpsJamZone {
+            hex_id: hex.to_string(),
+            lat_deg: ll.lat(),
+            lon_deg: ll.lng(),
+            bad_ratio,
+            bad_count,
+            good_count,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        b.bad_ratio
+            .partial_cmp(&a.bad_ratio)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.bad_count.cmp(&a.bad_count))
+    });
+    out.truncate(1500);
+    out
+}
+
+/// Parse NASA FIRMS VIIRS CSV (`latitude,longitude,bright_ti4,...,acq_date,acq_time,confidence`).
+pub fn parse_nasa_firms_csv(csv: &str) -> Vec<GlobalEvent> {
+    let mut lines = csv.lines();
+    let Some(header_line) = lines.next() else {
+        return Vec::new();
+    };
+    let headers: Vec<String> = header_line
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let col = |name: &str| headers.iter().position(|h| h == name);
+
+    let (Some(i_lat), Some(i_lon)) = (col("latitude"), col("longitude")) else {
+        return Vec::new();
+    };
+    let i_bright = col("bright_ti4").or_else(|| col("brightness"));
+    let i_date = col("acq_date");
+    let i_time = col("acq_time");
+    let i_conf = col("confidence");
+
+    let mut out = Vec::new();
+    for (idx, line) in lines.enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        let Some(lat_deg) = cols.get(i_lat).and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(lon_deg) = cols.get(i_lon).and_then(|s| s.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        if !valid_lat_lon(lat_deg, lon_deg) {
+            continue;
+        }
+        let bright = i_bright
+            .and_then(|i| cols.get(i))
+            .and_then(|s| s.trim().parse::<f32>().ok());
+        let conf = i_conf
+            .and_then(|i| cols.get(i))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let verified = !matches!(conf.as_str(), "l" | "low");
+        let date_str = i_date.and_then(|i| cols.get(i)).map(|s| s.trim());
+        let time_str = i_time.and_then(|i| cols.get(i)).map(|s| s.trim());
+        let time_utc = date_str
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .map(|d| {
+                let t = time_str
+                    .and_then(|ts| {
+                        let padded = format!("{ts:0>4}");
+                        NaiveTime::parse_from_str(&padded, "%H%M").ok()
+                    })
+                    .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+                d.and_time(t).and_utc()
+            })
+            .unwrap_or_else(Utc::now);
+
+        let severity = bright
+            .map(|b| format!("{b:.0} K"))
+            .unwrap_or_else(|| conf.to_ascii_uppercase());
+
+        out.push(GlobalEvent {
+            id: format!("firms_{idx}_{lat_deg:.3}_{lon_deg:.3}"),
+            title: "VIIRS Thermal Hotspot".to_string(),
+            category: DisasterKind::ThermalHotspot,
+            lat_deg,
+            lon_deg,
+            severity,
+            time_utc,
+            source: "NASA-FIRMS".to_string(),
+            summary: format!("Confidence: {}", if conf.is_empty() { "N/A" } else { &conf }),
+            url: "https://firms.modaps.eosdis.nasa.gov/map/".to_string(),
+            verified,
+        });
+    }
+    out
+}
+
+/// Parse ACLED API JSON (`{ "data": [...] }`), mapping Battles/Explosions/Violence to
+/// `DisasterKind::Conflict` or `DisasterKind::Explosion`.
+pub fn parse_acled_json(json: &str) -> Vec<GlobalEvent> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(items) = root.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in items {
+        let lat_deg = item
+            .get("latitude")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        let lon_deg = item
+            .get("longitude")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        let (Some(lat_deg), Some(lon_deg)) = (lat_deg, lon_deg) else {
+            continue;
+        };
+        if !valid_lat_lon(lat_deg, lon_deg) {
+            continue;
+        }
+        let id = item
+            .get("event_id_cnty")
+            .or_else(|| item.get("data_id"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| format!("acled_{lat_deg:.3}_{lon_deg:.3}"));
+        let etype = item
+            .get("event_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let sub_type = item
+            .get("sub_event_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let et_low = etype.to_ascii_lowercase();
+        let sub_low = sub_type.to_ascii_lowercase();
+        let category = if et_low.contains("explosion")
+            || et_low.contains("remote violence")
+            || sub_low.contains("shelling")
+            || sub_low.contains("air/drone strike")
+        {
+            DisasterKind::Explosion
+        } else if et_low.contains("battle")
+            || et_low.contains("violence")
+            || et_low.contains("riot")
+            || et_low.contains("protest")
+        {
+            DisasterKind::Conflict
+        } else {
+            DisasterKind::Other
+        };
+        let location = item
+            .get("location")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let country = item
+            .get("country")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let title = if !location.is_empty() && !country.is_empty() {
+            format!("{etype}: {location}, {country}")
+        } else if !country.is_empty() {
+            format!("{etype}: {country}")
+        } else {
+            etype.to_string()
+        };
+        let summary = item
+            .get("notes")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let fatalities = item
+            .get("fatalities")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0);
+        let severity = if fatalities > 0 {
+            format!("{fatalities} fat.")
+        } else {
+            sub_type.to_string()
+        };
+        let time_utc = item
+            .get("event_date")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_utc)
+            .unwrap_or_else(Utc::now);
+
+        out.push(GlobalEvent {
+            id,
+            title,
+            category,
+            lat_deg,
+            lon_deg,
+            severity,
+            time_utc,
+            source: "ACLED".to_string(),
+            summary,
+            url: "https://acleddata.com/".to_string(),
+            verified: true,
+        });
+    }
+    out
+}
+
+/// Embedded ISO-3166-1 alpha-2 country centroid lookup table (~180 countries/territories).
+fn country_centroid(code: &str) -> Option<(f64, f64)> {
+    let c = code.trim().to_ascii_uppercase();
+    let coords = match c.as_str() {
+        "AD" => (42.55, 1.60), "AE" => (23.42, 53.85), "AF" => (33.94, 67.71),
+        "AG" => (17.06, -61.80), "AL" => (41.15, 20.17), "AM" => (40.07, 45.04),
+        "AO" => (-11.20, 17.87), "AR" => (-38.42, -63.62), "AT" => (47.52, 14.55),
+        "AU" => (-25.27, 133.78), "AZ" => (40.14, 47.58), "BA" => (43.92, 17.68),
+        "BB" => (13.19, -59.54), "BD" => (23.68, 90.36), "BE" => (50.50, 4.47),
+        "BF" => (12.24, -1.56), "BG" => (42.73, 25.49), "BH" => (25.93, 50.64),
+        "BI" => (-3.37, 29.92), "BJ" => (9.31, 2.32), "BN" => (4.54, 114.73),
+        "BO" => (-16.29, -63.59), "BR" => (-14.24, -51.93), "BS" => (25.03, -77.40),
+        "BT" => (27.51, 90.43), "BW" => (-22.33, 24.68), "BY" => (53.71, 27.95),
+        "BZ" => (17.19, -88.50), "CA" => (56.13, -106.35), "CD" => (-4.04, 21.76),
+        "CF" => (6.61, 20.94), "CG" => (-0.23, 15.83), "CH" => (46.82, 8.23),
+        "CI" => (7.54, -5.55), "CL" => (-35.68, -71.54), "CM" => (7.37, 12.35),
+        "CN" => (35.86, 104.20), "CO" => (4.57, -74.30), "CR" => (9.75, -83.75),
+        "CU" => (21.52, -77.78), "CV" => (16.00, -24.01), "CY" => (35.13, 33.43),
+        "CZ" => (49.82, 15.47), "DE" => (51.17, 10.45), "DJ" => (11.83, 42.59),
+        "DK" => (56.26, 9.50), "DM" => (15.41, -61.37), "DO" => (18.74, -70.16),
+        "DZ" => (28.03, 1.66), "EC" => (-1.83, -78.18), "EE" => (58.60, 25.01),
+        "EG" => (26.82, 30.80), "ER" => (15.18, 39.78), "ES" => (40.46, -3.75),
+        "ET" => (9.15, 40.49), "FI" => (61.92, 25.75), "FJ" => (-16.58, 179.41),
+        "FR" => (46.23, 2.21), "GA" => (-0.80, 11.61), "GB" => (55.38, -3.44),
+        "GD" => (12.26, -61.60), "GE" => (42.32, 43.36), "GH" => (7.95, -1.02),
+        "GL" => (71.71, -42.60), "GM" => (13.44, -15.31), "GN" => (9.95, -9.70),
+        "GQ" => (1.65, 10.27), "GR" => (39.07, 21.82), "GT" => (15.78, -90.23),
+        "GW" => (11.80, -15.18), "GY" => (4.86, -58.93), "HK" => (22.40, 114.11),
+        "HN" => (15.20, -86.24), "HR" => (45.10, 15.20), "HT" => (18.97, -72.29),
+        "HU" => (47.16, 19.50), "ID" => (-0.79, 113.92), "IE" => (53.41, -8.24),
+        "IL" => (31.05, 34.85), "IN" => (20.59, 78.96), "IQ" => (33.22, 43.68),
+        "IR" => (32.43, 53.69), "IS" => (64.96, -19.02), "IT" => (41.87, 12.57),
+        "JM" => (18.11, -77.30), "JO" => (30.59, 36.24), "JP" => (36.20, 138.25),
+        "KE" => (-0.02, 37.91), "KG" => (41.20, 74.77), "KH" => (12.57, 104.99),
+        "KP" => (40.34, 127.51), "KR" => (35.91, 127.77), "KW" => (29.31, 47.48),
+        "KZ" => (48.02, 66.92), "LA" => (19.86, 102.50), "LB" => (33.85, 35.86),
+        "LK" => (7.87, 80.77), "LR" => (6.43, -9.43), "LS" => (-29.61, 28.23),
+        "LT" => (55.17, 23.88), "LU" => (49.82, 6.13), "LV" => (56.88, 24.60),
+        "LY" => (26.34, 17.23), "MA" => (31.79, -7.09), "MD" => (47.41, 28.37),
+        "ME" => (42.71, 19.37), "MG" => (-18.77, 46.87), "MK" => (41.61, 21.75),
+        "ML" => (17.57, -4.00), "MM" => (21.91, 95.96), "MN" => (46.86, 103.85),
+        "MO" => (22.20, 113.54), "MR" => (21.01, -10.94), "MT" => (35.94, 14.38),
+        "MU" => (-20.35, 57.55), "MV" => (3.20, 73.22), "MW" => (-13.25, 34.30),
+        "MX" => (23.63, -102.55), "MY" => (4.21, 101.98), "MZ" => (-18.67, 35.53),
+        "NA" => (-22.96, 18.49), "NC" => (-20.90, 165.62), "NE" => (17.61, 8.08),
+        "NG" => (9.08, 8.68), "NI" => (12.87, -85.21), "NL" => (52.13, 5.29),
+        "NO" => (60.47, 8.47), "NP" => (28.39, 84.12), "NZ" => (-40.90, 174.89),
+        "OM" => (21.51, 55.92), "PA" => (8.54, -80.78), "PE" => (-9.19, -75.02),
+        "PG" => (-6.31, 143.96), "PH" => (12.88, 121.77), "PK" => (30.38, 69.35),
+        "PL" => (51.92, 19.15), "PR" => (18.22, -66.59), "PS" => (31.95, 35.23),
+        "PT" => (39.40, -8.22), "PY" => (-23.44, -58.44), "QA" => (25.35, 51.18),
+        "RO" => (45.94, 24.97), "RS" => (44.02, 21.01), "RU" => (61.52, 105.32),
+        "RW" => (-1.94, 29.87), "SA" => (23.89, 45.08), "SB" => (-9.65, 160.16),
+        "SD" => (12.86, 30.22), "SE" => (60.13, 18.64), "SG" => (1.35, 103.82),
+        "SI" => (46.15, 14.99), "SK" => (48.67, 19.70), "SL" => (8.46, -11.78),
+        "SN" => (14.50, -14.45), "SO" => (5.15, 46.20), "SR" => (3.92, -56.03),
+        "SS" => (6.88, 31.31), "SV" => (13.79, -88.90), "SY" => (34.80, 39.00),
+        "SZ" => (-26.52, 31.47), "TD" => (15.45, 18.73), "TG" => (8.62, 0.82),
+        "TH" => (15.87, 100.99), "TJ" => (38.86, 71.28), "TL" => (-8.87, 125.73),
+        "TM" => (38.97, 59.56), "TN" => (33.89, 9.54), "TR" => (38.96, 35.24),
+        "TT" => (10.69, -61.22), "TW" => (23.70, 120.96), "TZ" => (-6.37, 34.89),
+        "UA" => (48.38, 31.17), "UG" => (1.37, 32.29), "US" => (37.09, -95.71),
+        "UY" => (-32.52, -55.77), "UZ" => (41.38, 64.59), "VE" => (6.42, -66.59),
+        "VN" => (14.06, 108.28), "VU" => (-15.38, 166.96), "YE" => (15.55, 48.52),
+        "ZA" => (-30.56, 22.94), "ZM" => (-13.13, 27.85), "ZW" => (-19.02, 29.15),
+        "XK" => (42.60, 20.90), "UK" => (55.38, -3.44),
+        _ => return None,
+    };
+    Some(coords)
+}
+
+pub fn usgs_quakes_url() -> String {
+    "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson".to_string()
+}
+
+pub fn usgs_volcanoes_url() -> String {
+    "https://volcanoes.usgs.gov/vsc/api/volcanoApi/elevated".to_string()
+}
+
+pub fn nasa_eonet_url() -> String {
+    "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=100".to_string()
+}
+
+pub fn gdacs_url() -> String {
+    "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?alertlevel=Green;Orange;Red&eventlist=TC;FL;VO;WF;DR".to_string()
+}
+
+pub fn nws_alerts_url() -> String {
+    "https://api.weather.gov/alerts/active?status=actual&severity=Extreme,Severe,Moderate".to_string()
+}
+
+pub fn ioda_outages_url(now: DateTime<Utc>) -> String {
+    let from = (now - chrono::Duration::hours(6)).timestamp();
+    let until = now.timestamp();
+    format!("https://api.ioda.inetintel.cc.gatech.edu/v2/outages/alerts?from={from}&until={until}&entityType=country")
+}
+
+pub fn gpsjam_manifest_url(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/events/gpsjam-manifest", r.trim_end_matches('/'))
+    } else {
+        "https://gpsjam.org/data/manifest.csv".to_string()
+    }
+}
+
+pub fn gpsjam_day_url(date: &str, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/events/gpsjam-day?date={date}", r.trim_end_matches('/'))
+    } else {
+        format!("https://gpsjam.org/data/{date}-h3_4.csv")
+    }
+}
+
+pub fn nasa_firms_url(key: &str) -> String {
+    format!("https://firms.modaps.eosdis.nasa.gov/api/area/csv/{key}/VIIRS_SNPP_NRT/world/1")
+}
+
+pub fn acled_url(key: &str, email: &str) -> String {
+    format!("https://api.acleddata.com/acled/read?key={key}&email={email}&limit=250")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_usgs_earthquakes_filters_and_sorts() {
+        let json = r#"{
+            "features": [
+                {"id":"a","properties":{"mag":1.2,"place":"Tiny","time":1700000000000,"tsunami":0,"url":""},"geometry":{"coordinates":[10.0,20.0,5.0]}},
+                {"id":"b","properties":{"mag":4.5,"place":"Mid","time":1700000001000,"tsunami":0,"url":"https://e/b","alert":"green"},"geometry":{"coordinates":[120.0,15.0,30.0]}},
+                {"id":"c","properties":{"mag":6.8,"place":"Big","time":1700000002000,"tsunami":1,"url":"https://e/c","alert":"orange"},"geometry":{"coordinates":[140.0,35.0,25.0]}}
+            ]
+        }"#;
+        let quakes = parse_usgs_earthquakes(json);
+        assert_eq!(quakes.len(), 2);
+        assert_eq!(quakes[0].id, "c");
+        assert!(quakes[0].tsunami);
+        assert_eq!(quakes[1].id, "b");
+    }
+
+    #[test]
+    fn parses_nws_polygon_centroid_and_lat_lon_swap() {
+        let json = r#"{
+            "features": [
+                {"id":"null-geom","geometry":null,"properties":{"event":"Flood Watch"}},
+                {"id":"poly-1","geometry":{"type":"Polygon","coordinates":[[[-100.0,30.0],[-98.0,30.0],[-98.0,32.0],[-100.0,32.0],[-100.0,30.0]]]},"properties":{"event":"Tornado Warning","severity":"Extreme","areaDesc":"Central TX","headline":"Tornado Warning"}}
+            ]
+        }"#;
+        let alerts = parse_nws_alerts(json);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].event, "Tornado Warning");
+        assert_eq!(alerts[0].polygons.len(), 1);
+        assert!((alerts[0].polygons[0][0].0 - 30.0).abs() < 1e-6);
+        assert!((alerts[0].polygons[0][0].1 - (-100.0)).abs() < 1e-6);
+        assert!((alerts[0].lat_deg - 30.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_ioda_and_gpsjam() {
+        let ioda = r#"{"data":[
+            {"entity":{"code":"US","name":"United States","type":"country"},"datasource":"bgp","level":"normal","time":1700000000},
+            {"entity":{"code":"IR","name":"Iran","type":"country"},"datasource":"bgp","level":"critical","time":1700000100,"value":40.0,"historyValue":100.0}
+        ]}"#;
+        let outages = parse_ioda_outages(ioda);
+        assert_eq!(outages.len(), 1);
+        assert_eq!(outages[0].entity_code, "IR");
+        assert_eq!(outages[0].drop_pct, Some(60.0));
+
+        let manifest = "date,count\n2026-12-17,1000\n2026-12-19,1200\n2026-12-18,1100\n";
+        assert_eq!(parse_gpsjam_manifest_latest(manifest).as_deref(), Some("2026-12-19"));
+
+        let cell_a = LatLng::new(48.1, 11.5).unwrap().to_cell(h3o::Resolution::Four);
+        let cell_b = LatLng::new(50.0, 20.0).unwrap().to_cell(h3o::Resolution::Four);
+        let csv = format!("hex,count_good_aircraft,count_bad_aircraft\n{cell_a},10,5\n{cell_b},50,1\n");
+        let zones = parse_gpsjam_h3_csv(&csv);
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].bad_count, 5);
+        assert!((zones[0].lat_deg - 48.1).abs() < 1.0);
+        assert!((zones[0].lon_deg - 11.5).abs() < 1.0);
+    }
+
+    #[test]
+    fn parses_eonet_gdacs_volcanoes_firms_acled() {
+        let eonet = r#"{"events":[{"id":"E1","title":"Big Fire","categories":[{"id":"wildfires"}],"geometry":[{"date":"2026-12-19T12:00:00Z","type":"Point","coordinates":[-120.5,38.2]}]}]}"#;
+        let evs = parse_nasa_eonet(eonet);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].category, DisasterKind::Wildfire);
+
+        let gdacs = r#"{"features":[
+            {"geometry":{"type":"Point","coordinates":[120.0,15.0]},"properties":{"eventtype":"EQ","eventid":1,"name":"Skip EQ"}},
+            {"geometry":{"type":"Point","coordinates":[125.0,14.0]},"properties":{"eventtype":"TC","eventid":2,"name":"Typhoon Test","alertlevel":"Red"}}
+        ]}"#;
+        let g = parse_gdacs_geojson(gdacs);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].category, DisasterKind::Cyclone);
+
+        let volc = r#"[{"vnum":"332010","volcano_name":"Kilauea","latitude":19.42,"longitude":-155.28,"alert_level":"WATCH","color_code":"ORANGE"}]"#;
+        let v = parse_usgs_volcanoes(volc);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].category, DisasterKind::Volcano);
+
+        let firms = "latitude,longitude,bright_ti4,acq_date,acq_time,confidence\n35.1,-118.2,340.5,2026-12-19,0830,h\n";
+        let f = parse_nasa_firms_csv(firms);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].category, DisasterKind::ThermalHotspot);
+
+        let acled = r#"{"data":[{"event_id_cnty":"ABC1","event_type":"Explosions/Remote violence","sub_event_type":"Shelling","event_date":"2026-12-19","latitude":"48.5","longitude":"37.8","location":"Test","country":"Ukraine","fatalities":"2"}]}"#;
+        let a = parse_acled_json(acled);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].category, DisasterKind::Explosion);
+    }
+}

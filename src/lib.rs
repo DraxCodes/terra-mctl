@@ -1,0 +1,1176 @@
+//! TERRA-MCTL — 1:1 WGS-84 Real-Time Planetary & Oceanic Observatory
+//! Runs natively on Desktop (Windows DX12 / macOS Metal / Linux Vulkan + Windows WorkerW wallpaper),
+//! in Web Browsers (WASM + WebGPU/WebGL2), and natively in Wallpaper Engine.
+
+pub mod camera;
+pub mod config;
+pub mod feeds;
+pub mod geo_data;
+pub mod geodesy;
+pub mod hud;
+pub mod renderer;
+pub mod wallpaper;
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use glam::Vec2;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
+
+use crate::camera::PlanetCamera;
+use crate::config::{AppConfig, ProjectionMode, StyleTheme};
+use crate::feeds::satellites::ISS_NORAD_ID;
+use crate::feeds::{spawn_feeds, SelectedTarget, SharedTelemetry, TelemetryState};
+use crate::geo_data::GeoDataset;
+use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
+use crate::renderer::PlanetRenderer;
+use crate::wallpaper::take_wallpaper_updates;
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+
+struct GpuState {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface_config: wgpu::SurfaceConfiguration,
+    renderer: PlanetRenderer,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+struct TerraApp {
+    config: AppConfig,
+    geo: Arc<GeoDataset>,
+    telemetry: SharedTelemetry,
+    camera: PlanetCamera,
+    gpu: Option<GpuState>,
+    dragging: bool,
+    drag_moved: f32,
+    last_cursor: Option<(f64, f64)>,
+    elapsed_sec: f32,
+    fps_smooth: f32,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_frame: Instant,
+    #[cfg(target_arch = "wasm32")]
+    last_frame_ms: f64,
+}
+
+impl TerraApp {
+    fn new(config: AppConfig) -> Self {
+        let geo = Arc::new(GeoDataset::build_embedded());
+        let telemetry = Arc::new(std::sync::Mutex::new(TelemetryState::new()));
+        spawn_feeds(telemetry.clone(), &config);
+
+        let mut camera = PlanetCamera::new(
+            config.initial_lat_deg,
+            config.initial_lon_deg,
+            config.initial_altitude_km,
+            16.0 / 9.0,
+        );
+        camera.set_projection(config.projection);
+        if config.projection == ProjectionMode::FlatMctl {
+            camera.morph = 1.0;
+        }
+
+        Self {
+            config,
+            geo,
+            telemetry,
+            camera,
+            gpu: None,
+            dragging: false,
+            drag_moved: 0.0,
+            last_cursor: None,
+            elapsed_sec: 0.0,
+            fps_smooth: 60.0,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_frame: Instant::now(),
+            #[cfg(target_arch = "wasm32")]
+            last_frame_ms: web_now_ms(),
+        }
+    }
+
+    fn apply_wallpaper_bridge_updates(&mut self) {
+        let upd = take_wallpaper_updates();
+        if upd.is_empty() {
+            return;
+        }
+        if let Some(theme) = upd.pending_theme {
+            self.set_theme(theme);
+        }
+        if let Some(proj) = upd.pending_projection {
+            self.config.projection = proj;
+            self.camera.set_projection(proj);
+        }
+        if let Some(preset) = upd.pending_preset {
+            self.config.layers.apply_preset(preset);
+        }
+        if let Some(ar) = upd.pending_auto_rotate {
+            self.config.auto_rotate = ar;
+        }
+        if let Some(crt) = upd.pending_crt_intensity {
+            self.config.crt_intensity = crt;
+        }
+        if let Some(bloom) = upd.pending_bloom {
+            self.config.bloom_strength = bloom;
+        }
+        if let Some(hud) = upd.pending_show_hud {
+            self.config.show_hud = hud;
+        }
+        if let Some(layers) = upd.pending_layers {
+            for (name, enabled) in layers {
+                self.config.layers.set_by_name(&name, enabled);
+            }
+        }
+        let mut restart_feeds = false;
+        if let Some(k) = upd.pending_ais_key {
+            self.config.aisstream_api_key = if k.is_empty() { None } else { Some(k) };
+            restart_feeds = true;
+        }
+        if let Some(k) = upd.pending_openwaters_key {
+            self.config.openwaters_api_key = if k.is_empty() { None } else { Some(k) };
+            restart_feeds = true;
+        }
+        if let Some(k) = upd.pending_nasa_firms_key {
+            self.config.nasa_firms_key = if k.is_empty() { None } else { Some(k) };
+            restart_feeds = true;
+        }
+        if let Some(k) = upd.pending_acled_key {
+            self.config.acled_api_key = if k.is_empty() { None } else { Some(k) };
+            restart_feeds = true;
+        }
+        if let Some(e) = upd.pending_acled_email {
+            self.config.acled_email = if e.is_empty() { None } else { Some(e) };
+            restart_feeds = true;
+        }
+        if let Some(k) = upd.pending_argovis_key {
+            self.config.argovis_api_key = if k.is_empty() { None } else { Some(k) };
+            restart_feeds = true;
+        }
+        if let Some(r) = upd.pending_relay_url {
+            self.config.relay_url = if r.is_empty() { None } else { Some(r) };
+            restart_feeds = true;
+        }
+        if restart_feeds {
+            spawn_feeds(self.telemetry.clone(), &self.config);
+        }
+    }
+
+    fn set_theme(&mut self, theme: StyleTheme) {
+        self.config.theme = theme;
+    }
+
+    fn fly_to_target(&mut self, target: &SelectedTarget) {
+        let now = Utc::now();
+        let Ok(tele) = self.telemetry.lock() else {
+            return;
+        };
+        match target {
+            SelectedTarget::Satellite(id) => {
+                if let Some(sat) = tele.find_satellite(*id).filter(|s| s.valid) {
+                    self.camera.fly_to(sat.lat_deg, sat.lon_deg, sat.alt_km, 8_500.0);
+                }
+            }
+            SelectedTarget::Aircraft(icao) => {
+                if let Some(ac) = tele.aircraft.iter().find(|a| a.icao24 == *icao) {
+                    let (lat, lon, alt_m) = ac.current_position(now);
+                    self.camera.fly_to(lat, lon, alt_m / 1000.0, 2_800.0);
+                }
+            }
+            SelectedTarget::Ship(mmsi) => {
+                if let Some(s) = tele.ships.get(mmsi) {
+                    let (lat, lon) = s.current_position(now);
+                    self.camera.fly_to(lat, lon, 0.0, 2_200.0);
+                }
+            }
+            SelectedTarget::Station(idx) => {
+                if let Some(st) = self.geo.landing_stations.get(*idx) {
+                    self.camera.fly_to(st.lat, st.lon, 0.0, 3_600.0);
+                }
+            }
+            SelectedTarget::Buoy(id) => {
+                if let Some(b) = tele.buoys.iter().find(|b| b.id == *id) {
+                    self.camera.fly_to(b.lat_deg, b.lon_deg, 0.0, 3_200.0);
+                }
+            }
+            SelectedTarget::ArgoFloat(id) => {
+                if let Some(a) = tele.argo_floats.iter().find(|a| a.id == *id) {
+                    self.camera.fly_to(a.lat_deg, a.lon_deg, 0.0, 3_800.0);
+                }
+            }
+            SelectedTarget::Glider(id) => {
+                if let Some(g) = tele.gliders.iter().find(|g| g.id == *id) {
+                    self.camera.fly_to(g.lat_deg, g.lon_deg, 0.0, 3_200.0);
+                }
+            }
+            SelectedTarget::Earthquake(id) => {
+                if let Some(q) = tele.earthquakes.iter().find(|q| q.id == *id) {
+                    self.camera.fly_to(q.lat_deg, q.lon_deg, 0.0, 3_500.0);
+                }
+            }
+            SelectedTarget::GlobalEvent(id) => {
+                if let Some(e) = tele.global_events.iter().find(|e| e.id == *id) {
+                    self.camera.fly_to(e.lat_deg, e.lon_deg, 0.0, 3_800.0);
+                }
+            }
+            SelectedTarget::WeatherWarning(id) => {
+                if let Some(w) = tele.weather_warnings.iter().find(|w| w.id == *id) {
+                    self.camera.fly_to(w.lat_deg, w.lon_deg, 0.0, 2_600.0);
+                }
+            }
+            SelectedTarget::InternetOutage(id) => {
+                if let Some(o) = tele.internet_outages.iter().find(|o| o.id == *id) {
+                    self.camera.fly_to(o.lat_deg, o.lon_deg, 0.0, 5_000.0);
+                }
+            }
+            SelectedTarget::DsnDish(name) => {
+                if let Some(d) = tele.dsn_links.iter().find(|d| d.dish_name == *name) {
+                    self.camera.fly_to(d.station_lat, d.station_lon, 0.0, 6_500.0);
+                }
+            }
+        }
+    }
+
+    fn pick_entity_at(&mut self, px: f32, py: f32) {
+        let Some(gpu) = &self.gpu else { return };
+        let vw = gpu.surface_config.width as f32;
+        let vh = gpu.surface_config.height as f32;
+        let click = Vec2::new(px, py);
+        let now = Utc::now();
+
+        let Ok(mut tele) = self.telemetry.lock() else {
+            return;
+        };
+
+        let mut best_dist = 22.0_f32;
+        let mut best_target: Option<SelectedTarget> = None;
+
+        // Priority 1: Satellites & ISS
+        if self.config.layers.satellites {
+            for sat in &tele.satellites {
+                if !sat.valid {
+                    continue;
+                }
+                let f = geodetic_to_flat_vec2(sat.lat_deg, sat.lon_deg);
+                if let Some((screen, _)) =
+                    self.camera
+                        .project_to_screen(sat.world_pos.as_vec3(), f, vw, vh)
+                {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Satellite(sat.norad_id));
+                    }
+                }
+            }
+        }
+
+        // Priority 2: Earthquakes, Disasters, Severe Warnings, Outages, DSN Complexes
+        if self.config.layers.earthquakes {
+            for q in &tele.earthquakes {
+                let g = geodetic_to_world_vec3(q.lat_deg, q.lon_deg, 4_600.0);
+                let f = geodetic_to_flat_vec2(q.lat_deg, q.lon_deg);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Earthquake(q.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.disasters || self.config.layers.conflicts || self.config.layers.thermal_firms {
+            for ev in &tele.global_events {
+                let g = geodetic_to_world_vec3(ev.lat_deg, ev.lon_deg, 4_800.0);
+                let f = geodetic_to_flat_vec2(ev.lat_deg, ev.lon_deg);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::GlobalEvent(ev.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.severe_weather {
+            for w in &tele.weather_warnings {
+                let g = geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 4_900.0);
+                let f = geodetic_to_flat_vec2(w.lat_deg, w.lon_deg);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::WeatherWarning(w.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.internet_outages {
+            for o in &tele.internet_outages {
+                let g = geodetic_to_world_vec3(o.lat_deg, o.lon_deg, 5_000.0);
+                let f = geodetic_to_flat_vec2(o.lat_deg, o.lon_deg);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::InternetOutage(o.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.dsn_beams {
+            for dsn in &tele.dsn_links {
+                let g = geodetic_to_world_vec3(dsn.station_lat, dsn.station_lon, 5_000.0);
+                let f = geodetic_to_flat_vec2(dsn.station_lat, dsn.station_lon);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::DsnDish(dsn.dish_name.clone()));
+                    }
+                }
+            }
+        }
+
+        // Priority 3: Ocean Science Sensors (DART, Buoys, Argo, Gliders)
+        if self.config.layers.ocean_buoys || self.config.layers.dart_tsunami {
+            for b in &tele.buoys {
+                let g = geodetic_to_world_vec3(b.lat_deg, b.lon_deg, 3_600.0);
+                let f = geodetic_to_flat_vec2(b.lat_deg, b.lon_deg);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Buoy(b.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.argo_floats {
+            for fl in &tele.argo_floats {
+                let g = geodetic_to_world_vec3(fl.lat_deg, fl.lon_deg, 3_600.0);
+                let f = geodetic_to_flat_vec2(fl.lat_deg, fl.lon_deg);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::ArgoFloat(fl.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.ocean_gliders {
+            for gl in &tele.gliders {
+                let g = geodetic_to_world_vec3(gl.lat_deg, gl.lon_deg, 3_600.0);
+                let f = geodetic_to_flat_vec2(gl.lat_deg, gl.lon_deg);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Glider(gl.id.clone()));
+                    }
+                }
+            }
+        }
+
+        // Priority 4: Aircraft, Ships, Landing Stations / IXPs
+        if self.config.layers.aircraft {
+            for ac in &tele.aircraft {
+                let (lat, lon, alt) = ac.current_position(now);
+                let g = geodetic_to_world_vec3(lat, lon, alt.max(4_500.0));
+                let f = geodetic_to_flat_vec2(lat, lon);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Aircraft(ac.icao24.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.ships {
+            for ship in tele.ships.values() {
+                let (lat, lon) = ship.current_position(now);
+                let g = geodetic_to_world_vec3(lat, lon, 3_600.0);
+                let f = geodetic_to_flat_vec2(lat, lon);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Ship(ship.mmsi));
+                    }
+                }
+            }
+        }
+        if self.config.layers.landing_points {
+            for (idx, st) in self.geo.landing_stations.iter().enumerate() {
+                let g = geodetic_to_world_vec3(st.lat, st.lon, 4_400.0);
+                let f = geodetic_to_flat_vec2(st.lat, st.lon);
+                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Station(idx));
+                    }
+                }
+            }
+        }
+
+        if let Some(target) = best_target {
+            tele.track_iss = false;
+            tele.selected = Some(target);
+        }
+    }
+
+    fn handle_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Digit1 => self.set_theme(StyleTheme::MctlGreen),
+            KeyCode::Digit2 => self.set_theme(StyleTheme::MctlAmber),
+            KeyCode::Digit3 => self.set_theme(StyleTheme::Matrix),
+            KeyCode::Digit4 => self.set_theme(StyleTheme::CrispModern),
+            KeyCode::Digit5 => self.set_theme(StyleTheme::UltraOrbital),
+            KeyCode::Digit6 => self.set_theme(StyleTheme::NostromoBlueprint),
+            KeyCode::Tab | KeyCode::KeyP => {
+                self.config.projection = match self.config.projection {
+                    ProjectionMode::Globe3D => ProjectionMode::FlatMctl,
+                    ProjectionMode::FlatMctl => ProjectionMode::Globe3D,
+                };
+                self.camera.set_projection(self.config.projection);
+            }
+            KeyCode::Home => {
+                if let Ok(mut tele) = self.telemetry.lock() {
+                    tele.track_iss = false;
+                }
+                self.camera.reset_home(
+                    self.config.initial_lat_deg,
+                    self.config.initial_lon_deg,
+                    self.config.initial_altitude_km,
+                );
+            }
+            KeyCode::Space => {
+                self.config.auto_rotate = !self.config.auto_rotate;
+            }
+            KeyCode::KeyH => {
+                self.config.show_hud = !self.config.show_hud;
+            }
+            KeyCode::KeyI => {
+                if let Ok(mut tele) = self.telemetry.lock() {
+                    tele.track_iss = !tele.track_iss;
+                    tele.selected = Some(SelectedTarget::Satellite(ISS_NORAD_ID));
+                    if let Some(iss) = tele.iss().filter(|s| s.valid) {
+                        self.camera
+                            .fly_to(iss.lat_deg, iss.lon_deg, iss.alt_km, 8_500.0);
+                    }
+                }
+            }
+            KeyCode::F1 => {
+                let next = !self.config.layers.satellites;
+                self.config.layers.satellites = next;
+                self.config.layers.orbits = next;
+                self.config.layers.aurora = next;
+                self.config.layers.dsn_beams = next;
+            }
+            KeyCode::F2 => self.config.layers.aircraft = !self.config.layers.aircraft,
+            KeyCode::F3 => {
+                let next = !self.config.layers.ocean_buoys;
+                self.config.layers.ocean_buoys = next;
+                self.config.layers.dart_tsunami = next;
+                self.config.layers.argo_floats = next;
+                self.config.layers.ocean_gliders = next;
+                self.config.layers.ships = next;
+            }
+            KeyCode::F4 => {
+                let next = !self.config.layers.submarine_cables;
+                self.config.layers.submarine_cables = next;
+                self.config.layers.landing_points = next;
+                self.config.layers.internet_outages = next;
+            }
+            KeyCode::F5 => {
+                let next = !self.config.layers.earthquakes;
+                self.config.layers.earthquakes = next;
+                self.config.layers.lightning = next;
+                self.config.layers.severe_weather = next;
+                self.config.layers.disasters = next;
+            }
+            KeyCode::F6 => self.config.layers.crt_fx = !self.config.layers.crt_fx,
+            _ => {}
+        }
+    }
+
+    fn render_frame(&mut self) {
+        self.apply_wallpaper_bridge_updates();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let dt = {
+            let now = Instant::now();
+            let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
+            self.last_frame = now;
+            dt
+        };
+        #[cfg(target_arch = "wasm32")]
+        let dt = {
+            let now = web_now_ms();
+            let dt = ((now - self.last_frame_ms) / 1000.0) as f32;
+            self.last_frame_ms = now;
+            dt.clamp(0.001, 0.1)
+        };
+
+        self.elapsed_sec += dt;
+        let inst_fps = 1.0 / dt.max(0.0001);
+        self.fps_smooth = self.fps_smooth * 0.92 + inst_fps * 0.08;
+
+        let utc_now = Utc::now();
+        let iss_track_pos = if let Ok(mut tele) = self.telemetry.lock() {
+            tele.elapsed_sec = self.elapsed_sec;
+            tele.propagate_satellites(utc_now);
+            if tele.track_iss {
+                tele.iss()
+                    .filter(|s| s.valid)
+                    .map(|s| (s.lat_deg, s.lon_deg))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((lat, lon)) = iss_track_pos {
+            self.camera.focus_on(lat, lon, None);
+        }
+        self.camera.update(
+            dt,
+            self.config.auto_rotate && !self.dragging && iss_track_pos.is_none(),
+            self.config.auto_rotate_speed,
+        );
+
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+
+        let frame = match gpu.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                return;
+            }
+            Err(e) => {
+                log::warn!("Surface acquire error: {e:?}");
+                return;
+            }
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let vw = gpu.surface_config.width as f32;
+        let vh = gpu.surface_config.height as f32;
+        self.camera.aspect = (vw / vh.max(1.0)) as f64;
+
+        if let Ok(tele) = self.telemetry.lock() {
+            gpu.renderer.prepare_frame(
+                &gpu.queue,
+                &self.camera,
+                &self.config,
+                &tele,
+                &self.geo,
+                self.elapsed_sec,
+            );
+        }
+
+        let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+        let mut hud_action = hud::HudAction::default();
+        let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
+            if let Ok(mut tele) = self.telemetry.lock() {
+                hud_action = hud::draw_hud(
+                    ctx,
+                    &mut self.config,
+                    &self.camera,
+                    &mut tele,
+                    &self.geo,
+                    self.fps_smooth,
+                    vw,
+                    vh,
+                );
+            }
+        });
+        gpu.egui_state
+            .handle_platform_output(&gpu.window, full_output.platform_output);
+
+        let tris = gpu
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, image_delta) in &full_output.textures_delta.set {
+            gpu.egui_renderer
+                .update_texture(&gpu.device, &gpu.queue, *id, image_delta);
+        }
+
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [gpu.surface_config.width, gpu.surface_config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("TerraFrameEncoder"),
+            });
+
+        gpu.renderer.render(&mut encoder, &view, &self.config);
+
+        gpu.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &tris,
+            &screen_descriptor,
+        );
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("EguiHudPass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            gpu.egui_renderer
+                .render(&mut rpass.forget_lifetime(), &tris, &screen_descriptor);
+        }
+
+        for id in &full_output.textures_delta.free {
+            gpu.egui_renderer.free_texture(id);
+        }
+
+        gpu.queue.submit(Some(encoder.finish()));
+        frame.present();
+
+        // Process HUD actions
+        if let Some(theme) = hud_action.theme_changed {
+            self.set_theme(theme);
+        }
+        if let Some(proj) = hud_action.projection_changed {
+            self.config.projection = proj;
+            self.camera.set_projection(proj);
+        }
+        if let Some(preset) = hud_action.preset_applied {
+            self.config.layers.apply_preset(preset);
+        }
+        if hud_action.focus_iss {
+            if let Ok(mut tele) = self.telemetry.lock() {
+                tele.selected = Some(SelectedTarget::Satellite(ISS_NORAD_ID));
+            }
+            self.fly_to_target(&SelectedTarget::Satellite(ISS_NORAD_ID));
+        }
+        if let Some(target) = hud_action.fly_to {
+            self.fly_to_target(&target);
+        }
+        if hud_action.reset_view {
+            if let Ok(mut tele) = self.telemetry.lock() {
+                tele.track_iss = false;
+            }
+            self.camera.reset_home(
+                self.config.initial_lat_deg,
+                self.config.initial_lon_deg,
+                self.config.initial_altitude_km,
+            );
+        }
+    }
+}
+
+impl ApplicationHandler<GpuState> for TerraApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+
+        #[allow(unused_mut)]
+        let mut attrs = WindowAttributes::default()
+            .with_title("TERRA-MCTL // 1:1 WGS-84 Planetary & Oceanic Observatory")
+            .with_inner_size(PhysicalSize::new(1600, 960))
+            .with_decorations(!self.config.borderless && !self.config.wallpaper_mode);
+
+        if self.config.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast;
+            use winit::platform::web::WindowAttributesExtWebSys;
+            let doc = web_sys::window()
+                .and_then(|w| w.document())
+                .expect("DOM document");
+            let canvas = doc
+                .get_element_by_id("terra-canvas")
+                .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+                .expect("#terra-canvas element in index.html");
+            attrs = attrs.with_canvas(Some(canvas));
+        }
+
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("create winit window"),
+        );
+
+        if self.config.wallpaper_mode {
+            match wallpaper::attach_to_desktop_wallpaper(&window) {
+                Ok(()) => log::info!("Attached TERRA-MCTL to Windows desktop wallpaper layer!"),
+                Err(e) => log::warn!("Wallpaper mode fallback: {e}"),
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let gpu = pollster::block_on(init_gpu(window, self.geo.clone()));
+            self.camera.aspect =
+                gpu.surface_config.width as f64 / gpu.surface_config.height.max(1) as f64;
+            gpu.window.request_redraw();
+            self.gpu = Some(gpu);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(proxy) = WASM_PROXY.with(|p| p.borrow().clone()) {
+                let geo = self.geo.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let gpu = init_gpu(window, geo).await;
+                    let _ = proxy.send_event(gpu);
+                });
+            }
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, gpu: GpuState) {
+        self.camera.aspect =
+            gpu.surface_config.width as f64 / gpu.surface_config.height.max(1) as f64;
+        gpu.window.request_redraw();
+        self.gpu = Some(gpu);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let mut consumed_by_hud = false;
+        if let Some(gpu) = self.gpu.as_mut() {
+            let resp = gpu.egui_state.on_window_event(&gpu.window, &event);
+            consumed_by_hud = resp.consumed;
+        }
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    if size.width > 0 && size.height > 0 {
+                        gpu.surface_config.width = size.width;
+                        gpu.surface_config.height = size.height;
+                        gpu.surface.configure(&gpu.device, &gpu.surface_config);
+                        gpu.renderer.resize(&gpu.device, size.width, size.height);
+                        self.camera.aspect = size.width as f64 / size.height as f64;
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if !consumed_by_hud && event.state == ElementState::Pressed {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        if code == KeyCode::Escape && !self.config.wallpaper_mode {
+                            event_loop.exit();
+                        } else {
+                            self.handle_key(code);
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left {
+                    match state {
+                        ElementState::Pressed if !consumed_by_hud => {
+                            self.dragging = true;
+                            self.drag_moved = 0.0;
+                            if let Ok(mut tele) = self.telemetry.lock() {
+                                tele.track_iss = false;
+                            }
+                        }
+                        ElementState::Released => {
+                            if self.dragging && self.drag_moved < 5.0 && !consumed_by_hud {
+                                if let Some((x, y)) = self.last_cursor {
+                                    self.pick_entity_at(x as f32, y as f32);
+                                }
+                            }
+                            self.dragging = false;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.dragging {
+                    if let Some((lx, ly)) = self.last_cursor {
+                        let dx = (position.x - lx) as f32;
+                        let dy = (position.y - ly) as f32;
+                        self.drag_moved += (dx * dx + dy * dy).sqrt();
+                        let vh = self
+                            .gpu
+                            .as_ref()
+                            .map(|g| g.surface_config.height as f32)
+                            .unwrap_or(960.0);
+                        self.camera.orbit_drag(dx, dy, vh);
+                    }
+                }
+                self.last_cursor = Some((position.x, position.y));
+            }
+            WindowEvent::MouseWheel { delta, .. } if !consumed_by_hud => {
+                let scroll = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => (pos.y / 48.0) as f32,
+                };
+                self.camera.zoom(scroll);
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_frame();
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(gpu) = &self.gpu {
+            gpu.window.request_redraw();
+        }
+    }
+}
+
+fn default_wgpu_backends() -> wgpu::Backends {
+    wgpu::Backends::from_env().unwrap_or_else(|| {
+        #[cfg(target_os = "windows")]
+        {
+            wgpu::Backends::DX12
+        }
+        #[cfg(target_os = "macos")]
+        {
+            wgpu::Backends::METAL
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
+        }
+        #[cfg(all(
+            not(target_os = "windows"),
+            not(target_os = "macos"),
+            not(target_arch = "wasm32")
+        ))]
+        {
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        }
+    })
+}
+
+async fn init_gpu(window: Arc<Window>, geo: Arc<GeoDataset>) -> GpuState {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: default_wgpu_backends(),
+        ..Default::default()
+    });
+    let surface = instance
+        .create_surface(window.clone())
+        .expect("create wgpu surface");
+
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        })
+        .await
+        .expect("find compatible GPU adapter");
+
+    let (device, queue) = adapter
+        .request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("TerraDevice"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                    .using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        )
+        .await
+        .expect("request wgpu device");
+
+    let size = window.inner_size();
+    let width = size.width.max(1);
+    let height = size.height.max(1);
+    let caps = surface.get_capabilities(&adapter);
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|f| !f.is_srgb())
+        .unwrap_or(caps.formats[0]);
+
+    let surface_config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width,
+        height,
+        present_mode: wgpu::PresentMode::AutoVsync,
+        alpha_mode: caps.alpha_modes[0],
+        view_formats: vec![],
+        desired_maximum_frame_latency: 2,
+    };
+    surface.configure(&device, &surface_config);
+
+    let renderer = PlanetRenderer::new(&device, format, width, height, &geo);
+    let egui_ctx = egui::Context::default();
+    let egui_state = egui_winit::State::new(
+        egui_ctx.clone(),
+        egui::ViewportId::ROOT,
+        &window,
+        Some(window.scale_factor() as f32),
+        None,
+        None,
+    );
+    let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+
+    GpuState {
+        window,
+        surface,
+        device,
+        queue,
+        surface_config,
+        renderer,
+        egui_ctx,
+        egui_state,
+        egui_renderer,
+    }
+}
+
+pub fn run_app(config: AppConfig) {
+    let event_loop = EventLoop::<GpuState>::with_user_event()
+        .build()
+        .expect("create event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let proxy = event_loop.create_proxy();
+        WASM_PROXY.with(|p| *p.borrow_mut() = Some(proxy));
+    }
+
+    let mut app = TerraApp::new(config);
+    event_loop.run_app(&mut app).expect("run event loop");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_headless_screenshot(
+    config: AppConfig,
+    out_path: &str,
+    wait_live_secs: u64,
+) -> Result<(), String> {
+    let geo = GeoDataset::build_embedded();
+    let telemetry = Arc::new(std::sync::Mutex::new(TelemetryState::new()));
+    if wait_live_secs > 0 {
+        spawn_feeds(telemetry.clone(), &config);
+        log::info!(
+            "Waiting {wait_live_secs}s for live API telemetry (Space, Ocean, Seismic, Disasters, ADS-B, AIS, Aurora, DSN, Lightning)..."
+        );
+        // Tick elapsed_sec so live lightning arrivals get fresh timestamps
+        for step in 0..(wait_live_secs * 5) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if let Ok(mut g) = telemetry.lock() {
+                g.elapsed_sec = step as f32 * 0.2;
+            }
+        }
+    }
+
+    let utc_now = Utc::now();
+    let final_sec = wait_live_secs as f32 + 0.1;
+    if let Ok(mut tele) = telemetry.lock() {
+        tele.elapsed_sec = final_sec;
+        tele.propagate_satellites(utc_now);
+        log::info!(
+            "Live telemetry snapshot: sats={}, aircraft={}, ships={}, buoys={} (DART={}), argo={}, gliders={}, quakes={}, lightning={}, warnings={}, events={}, outages={}, gpsjam={}, dsn={}, aurora_max={}% (Kp={:.1})",
+            tele.satellites.len(),
+            tele.aircraft.len(),
+            tele.ships.len(),
+            tele.buoys.len(),
+            tele.dart_count(),
+            tele.argo_floats.len(),
+            tele.gliders.len(),
+            tele.earthquakes.len(),
+            tele.lightning.len(),
+            tele.weather_warnings.len(),
+            tele.global_events.len(),
+            tele.internet_outages.len(),
+            tele.gps_jam_zones.len(),
+            tele.dsn_links.len(),
+            tele.aurora.max_prob,
+            tele.aurora.kp_index,
+        );
+    }
+
+    let width = config.screenshot_width.max(64);
+    let height = config.screenshot_height.max(64);
+    let mut camera = PlanetCamera::new(
+        config.initial_lat_deg,
+        config.initial_lon_deg,
+        config.initial_altitude_km,
+        width as f64 / height as f64,
+    );
+    camera.set_projection(config.projection);
+    if config.projection == ProjectionMode::FlatMctl {
+        camera.morph = 1.0;
+        camera.flat_center = Vec2::ZERO;
+        camera.flat_zoom = 1.0;
+    }
+
+    pollster::block_on(async move {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: default_wgpu_backends(),
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or("No GPU adapter found for headless render")?;
+
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default(), None)
+            .await
+            .map_err(|e| format!("request_device: {e}"))?;
+
+        let target_format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = PlanetRenderer::new(&device, target_format, width, height, &geo);
+        if let Ok(tele) = telemetry.lock() {
+            renderer.prepare_frame(&queue, &camera, &config, &tele, &geo, final_sec);
+        }
+
+        let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("HeadlessTarget"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bytes_per_row = ((width * 4 + 255) / 256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ScreenshotReadback"),
+            size: (bytes_per_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("HeadlessEncoder"),
+        });
+        renderer.render(&mut encoder, &target_view, &config);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| format!("map recv: {e}"))?
+            .map_err(|e| format!("map_async: {e:?}"))?;
+
+        let data = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height as usize {
+            let start = row * bytes_per_row as usize;
+            rgba.extend_from_slice(&data[start..start + (width as usize * 4)]);
+        }
+        drop(data);
+        readback.unmap();
+
+        if let Some(parent) = std::path::Path::new(out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        image::save_buffer(out_path, &rgba, width, height, image::ColorType::Rgba8)
+            .map_err(|e| format!("save PNG: {e}"))?;
+        log::info!("Saved headless render to {out_path} ({width}x{height})");
+        Ok(())
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static WASM_PROXY: std::cell::RefCell<Option<winit::event_loop::EventLoopProxy<GpuState>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now())
+        .unwrap_or(0.0)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn wasm_main() {
+    console_error_panic_hook::set_once();
+    let _ = console_log::init_with_level(log::Level::Info);
+    let config = AppConfig::default();
+    run_app(config);
+}

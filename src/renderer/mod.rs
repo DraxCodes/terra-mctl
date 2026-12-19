@@ -1,0 +1,1523 @@
+//! Two-pass wgpu 24 planetary rendering engine (Phase 2):
+//! - Pass 1 (Offscreen Rgba16Float HDR + Depth32Float):
+//!     1. Opaque WGS-84 Ocean & Subdivided Continents (depth writes ON)
+//!     2. Atmospheric Limb & Live 360x181 NOAA SWPC OVATION Aurora Curtain Shell (112–215 km, additive)
+//!     3. Vector Overlays: Graticule, Borders, Coastlines, Shipping Lanes, Submarine Cables,
+//!        NWS Severe/Tornado Warning Polygons, SGP4 Orbits, ISS Footprint, NASA DSN Uplink/Downlink Beams
+//!     4. Instanced SDF Entity & Event Markers (ENU-projected Aircraft/Ships, Satellites, ISS,
+//!        NDBC Weather Buoys, DART Tsunami Buoys, Argo Diving Floats, Ocean Gliders,
+//!        USGS Seismic Ripples, Blitzortung Lightning Bolts, Wildfires, Volcanoes, Cyclones,
+//!        Conflicts, IODA Internet Outages, GPSJam EW Zones, NASA DSN Complexes)
+//! - Pass 2: Starfield backdrop, thresholded selective bloom, optional CRT FX, ACES tonemap -> sRGB
+
+use bytemuck::{Pod, Zeroable};
+use chrono::Utc;
+use std::collections::HashSet;
+use wgpu::util::DeviceExt;
+
+use crate::camera::PlanetCamera;
+use crate::config::AppConfig;
+use crate::feeds::events::DisasterKind;
+use crate::feeds::satellites::ISS_NORAD_ID;
+use crate::feeds::{SelectedTarget, TelemetryState};
+use crate::geo_data::{GeoDataset, LineVertex, SurfaceVertex};
+use crate::geodesy::{
+    enu_basis, geodetic_to_flat_vec2, geodetic_to_world_dvec3, geodetic_to_world_vec3,
+    subsolar_point,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+#[cfg(target_arch = "wasm32")]
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const MAX_DYNAMIC_LINE_VERTS: usize = 65_536;
+const MAX_ENTITIES: usize = 50_000;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct FrameUniforms {
+    pub view_proj: [[f32; 4]; 4],
+    pub camera_pos: [f32; 4],
+    pub camera_right: [f32; 4],
+    pub camera_up: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub viewport: [f32; 4],
+    pub fx_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct EntityInstance {
+    pub pos_globe: [f32; 3],
+    pub pos_flat: [f32; 2],
+    pub param0: f32,
+    pub size_px: f32,
+    pub kind: u32,
+    pub param1: f32,
+}
+
+pub struct PlanetRenderer {
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+
+    // Static geospatial GPU buffers
+    ocean_vb: wgpu::Buffer,
+    ocean_ib: wgpu::Buffer,
+    ocean_index_count: u32,
+
+    land_vb: wgpu::Buffer,
+    land_ib: wgpu::Buffer,
+    land_index_count: u32,
+
+    coast_vb: wgpu::Buffer,
+    coast_count: u32,
+    border_vb: wgpu::Buffer,
+    border_count: u32,
+    graticule_vb: wgpu::Buffer,
+    graticule_count: u32,
+    shipping_vb: wgpu::Buffer,
+    shipping_count: u32,
+    cable_vb: wgpu::Buffer,
+    cable_count: u32,
+
+    // Dynamic per-frame GPU buffers (orbits + DSN beams + NWS warning polygons + instanced entities)
+    dynamic_line_vb: wgpu::Buffer,
+    dynamic_line_count: u32,
+    entity_vb: wgpu::Buffer,
+    entity_count: u32,
+
+    // Live 360x181 NOAA SWPC OVATION Aurora GPU texture
+    aurora_texture: wgpu::Texture,
+    aurora_bind_group: wgpu::BindGroup,
+    uploaded_aurora_version: u64,
+
+    // Render pipelines
+    surface_pipeline: wgpu::RenderPipeline,
+    atmosphere_pipeline: wgpu::RenderPipeline,
+    aurora_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
+    entity_pipeline: wgpu::RenderPipeline,
+    post_pipeline: wgpu::RenderPipeline,
+
+    // Offscreen HDR + Depth targets & Post-FX bind group
+    post_bgl: wgpu::BindGroupLayout,
+    post_sampler: wgpu::Sampler,
+    hdr_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    post_bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+
+    // Reusable CPU staging vectors
+    line_scratch: Vec<LineVertex>,
+    entity_scratch: Vec<EntityInstance>,
+}
+
+impl PlanetRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        geo: &GeoDataset,
+    ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+
+        let initial_uniforms = FrameUniforms {
+            view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            camera_pos: [0.0, 0.0, 3.0, 3.0],
+            camera_right: [1.0, 0.0, 0.0, 0.0],
+            camera_up: [0.0, 1.0, 0.0, 0.0],
+            sun_dir: [1.0, 0.0, 0.0, 1.0],
+            viewport: [width as f32, height as f32, 0.0, 1.0],
+            fx_params: [0.0, 0.72, 0.65, 0.0],
+        };
+
+        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("FrameUniforms"),
+            contents: bytemuck::bytes_of(&initial_uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("FrameUniformsBGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("FrameUniformsBG"),
+            layout: &uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        // Live 360x181 R8Unorm NOAA OVATION Aurora texture + Repeat-U / Clamp-V linear sampler
+        let aurora_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("OvationAurora360x181"),
+            size: wgpu::Extent3d {
+                width: 360,
+                height: 181,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let aurora_view = aurora_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let aurora_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("OvationAuroraSampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("TextureSamplerBGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let aurora_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("AuroraBG"),
+            layout: &texture_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&aurora_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&aurora_sampler),
+                },
+            ],
+        });
+
+        let post_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("PostSampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        // Upload static geospatial buffers
+        let ocean_vb = create_vertex_buf(device, "OceanVB", &geo.ocean_vertices);
+        let ocean_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("OceanIB"),
+            contents: bytemuck::cast_slice(&geo.ocean_indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let land_vb = create_vertex_buf(device, "LandVB", &geo.land_vertices);
+        let land_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("LandIB"),
+            contents: bytemuck::cast_slice(&geo.land_indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let coast_vb = create_vertex_buf(device, "CoastVB", &geo.coastline_vertices);
+        let border_vb = create_vertex_buf(device, "BorderVB", &geo.border_vertices);
+        let graticule_vb = create_vertex_buf(device, "GraticuleVB", &geo.graticule_vertices);
+        let shipping_vb = create_vertex_buf(device, "ShippingVB", &geo.shipping_lane_vertices);
+        let cable_vb = create_vertex_buf(device, "CableVB", &geo.cable_vertices);
+
+        let dynamic_line_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("DynamicLineVB"),
+            size: (MAX_DYNAMIC_LINE_VERTS * std::mem::size_of::<LineVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let entity_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("DynamicEntityVB"),
+            size: (MAX_ENTITIES * std::mem::size_of::<EntityInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // Compile WGSL shaders
+        let earth_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("earth.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/earth.wgsl").into()),
+        });
+        let aurora_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aurora.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/aurora.wgsl").into()),
+        });
+        let lines_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lines.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lines.wgsl").into()),
+        });
+        let entities_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("entities.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/entities.wgsl").into()),
+        });
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("postprocess.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/postprocess.wgsl").into()),
+        });
+
+        let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ScenePipelineLayout"),
+            bind_group_layouts: &[&uniform_bgl],
+            push_constant_ranges: &[],
+        });
+        let textured_scene_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("TexturedScenePipelineLayout"),
+                bind_group_layouts: &[&uniform_bgl, &texture_bgl],
+                push_constant_ranges: &[],
+            });
+
+        let surface_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SurfaceVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 32, shader_location: 3, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 40, shader_location: 4, format: wgpu::VertexFormat::Float32 },
+            ],
+        };
+
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+
+        let surface_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("SurfacePipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &earth_shader,
+                entry_point: Some("vs_surface"),
+                buffers: &[surface_layout.clone()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &earth_shader,
+                entry_point: Some("fs_surface"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let atmosphere_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("AtmospherePipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &earth_shader,
+                entry_point: Some("vs_atmosphere"),
+                buffers: &[surface_layout.clone()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &earth_shader,
+                entry_point: Some("fs_atmosphere"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let aurora_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("OvationAuroraPipeline"),
+            layout: Some(&textured_scene_layout),
+            vertex: wgpu::VertexState {
+                module: &aurora_shader,
+                entry_point: Some("vs_aurora"),
+                buffers: &[surface_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &aurora_shader,
+                entry_point: Some("fs_aurora"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let line_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<LineVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 20, shader_location: 2, format: wgpu::VertexFormat::Float32 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 3, format: wgpu::VertexFormat::Uint32 },
+                wgpu::VertexAttribute { offset: 28, shader_location: 4, format: wgpu::VertexFormat::Float32 },
+            ],
+        };
+
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("LinePipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &lines_shader,
+                entry_point: Some("vs_line"),
+                buffers: &[line_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &lines_shader,
+                entry_point: Some("fs_line"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: -2,
+                    slope_scale: -1.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let entity_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<EntityInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
+                wgpu::VertexAttribute { offset: 20, shader_location: 2, format: wgpu::VertexFormat::Float32 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 3, format: wgpu::VertexFormat::Float32 },
+                wgpu::VertexAttribute { offset: 28, shader_location: 4, format: wgpu::VertexFormat::Uint32 },
+                wgpu::VertexAttribute { offset: 32, shader_location: 5, format: wgpu::VertexFormat::Float32 },
+            ],
+        };
+
+        let entity_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("EntityPipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &entities_shader,
+                entry_point: Some("vs_entity"),
+                buffers: &[entity_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &entities_shader,
+                entry_point: Some("fs_entity"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("PostPipeline"),
+            layout: Some(&textured_scene_layout),
+            vertex: wgpu::VertexState {
+                module: &post_shader,
+                entry_point: Some("vs_post"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &post_shader,
+                entry_point: Some("fs_post"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let (hdr_view, depth_view, post_bind_group) =
+            create_offscreen_targets(device, &texture_bgl, &post_sampler, width, height);
+
+        Self {
+            uniform_buffer,
+            uniform_bind_group,
+            ocean_vb,
+            ocean_ib,
+            ocean_index_count: geo.ocean_indices.len() as u32,
+            land_vb,
+            land_ib,
+            land_index_count: geo.land_indices.len() as u32,
+            coast_vb,
+            coast_count: geo.coastline_vertices.len() as u32,
+            border_vb,
+            border_count: geo.border_vertices.len() as u32,
+            graticule_vb,
+            graticule_count: geo.graticule_vertices.len() as u32,
+            shipping_vb,
+            shipping_count: geo.shipping_lane_vertices.len() as u32,
+            cable_vb,
+            cable_count: geo.cable_vertices.len() as u32,
+            dynamic_line_vb,
+            dynamic_line_count: 0,
+            entity_vb,
+            entity_count: 0,
+            aurora_texture,
+            aurora_bind_group,
+            uploaded_aurora_version: 0,
+            surface_pipeline,
+            atmosphere_pipeline,
+            aurora_pipeline,
+            line_pipeline,
+            entity_pipeline,
+            post_pipeline,
+            post_bgl: texture_bgl,
+            post_sampler,
+            hdr_view,
+            depth_view,
+            post_bind_group,
+            width,
+            height,
+            line_scratch: Vec::with_capacity(24_000),
+            entity_scratch: Vec::with_capacity(24_000),
+        }
+    }
+
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if width == self.width && height == self.height {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        let (hdr_view, depth_view, post_bind_group) =
+            create_offscreen_targets(device, &self.post_bgl, &self.post_sampler, width, height);
+        self.hdr_view = hdr_view;
+        self.depth_view = depth_view;
+        self.post_bind_group = post_bind_group;
+    }
+
+    pub fn prepare_frame(
+        &mut self,
+        queue: &wgpu::Queue,
+        camera: &PlanetCamera,
+        config: &AppConfig,
+        telemetry: &TelemetryState,
+        geo: &GeoDataset,
+        elapsed_sec: f32,
+    ) {
+        let now = Utc::now();
+        let (_sun_lat, _sun_lon, sun_dir) = subsolar_point(now);
+        let (vp, eye, right, up) = camera.view_proj_mat4();
+
+        // Upload live 360x181 NOAA OVATION Aurora texture whenever a fresh forecast arrives
+        if telemetry.aurora.version != self.uploaded_aurora_version
+            && telemetry.aurora.data.len() == (360 * 181)
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.aurora_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &telemetry.aurora.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(360),
+                    rows_per_image: Some(181),
+                },
+                wgpu::Extent3d {
+                    width: 360,
+                    height: 181,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.uploaded_aurora_version = telemetry.aurora.version;
+        }
+
+        let suppress_city = if (config.layers.lightning && !telemetry.lightning.is_empty())
+            || (config.layers.thermal_firms
+                && telemetry
+                    .global_events
+                    .iter()
+                    .any(|e| e.category == DisasterKind::ThermalHotspot))
+        {
+            1.0
+        } else {
+            0.0
+        };
+
+        let uniforms = FrameUniforms {
+            view_proj: vp.to_cols_array_2d(),
+            camera_pos: [eye.x, eye.y, eye.z, camera.distance as f32],
+            camera_right: [right.x, right.y, right.z, camera.morph],
+            camera_up: [up.x, up.y, up.z, elapsed_sec],
+            sun_dir: [
+                sun_dir.x as f32,
+                sun_dir.y as f32,
+                sun_dir.z as f32,
+                if config.layers.day_night { 1.0 } else { 0.0 },
+            ],
+            viewport: [
+                self.width as f32,
+                self.height as f32,
+                (config.theme as u32) as f32,
+                config.cable_pulse_speed,
+            ],
+            fx_params: [
+                if config.layers.crt_fx { 1.0 } else { 0.0 },
+                config.crt_intensity,
+                config.bloom_strength,
+                suppress_city,
+            ],
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        // 1. Dynamic lines: SGP4 Orbits + NASA DSN Live Beams + NOAA NWS Severe Weather Polygons
+        self.line_scratch.clear();
+
+        if config.layers.orbits && config.layers.satellites {
+            let selected_sat_id = match &telemetry.selected {
+                Some(SelectedTarget::Satellite(id)) => Some(*id),
+                _ => None,
+            };
+            let mut secondary_tracks = 0usize;
+            for sat in &telemetry.satellites {
+                if !sat.valid {
+                    continue;
+                }
+                let is_highlight =
+                    sat.norad_id == ISS_NORAD_ID || selected_sat_id == Some(sat.norad_id);
+                if is_highlight {
+                    sat.build_orbit_track(now, true, &mut self.line_scratch);
+                } else if secondary_tracks < 10 {
+                    sat.build_orbit_track(now, false, &mut self.line_scratch);
+                    secondary_tracks += 1;
+                }
+                if self.line_scratch.len() + 500 > MAX_DYNAMIC_LINE_VERTS {
+                    break;
+                }
+            }
+        }
+
+        // NASA Deep Space Network live azimuth/elevation beams firing off Goldstone, Madrid, Canberra!
+        if config.layers.dsn_beams {
+            for (idx, link) in telemetry.dsn_links.iter().enumerate() {
+                let (Some(az_deg), Some(el_deg)) = (link.azimuth_deg, link.elevation_deg) else {
+                    continue;
+                };
+                if !link.has_uplink && !link.has_downlink {
+                    continue;
+                }
+                let (east, north, up_v) = enu_basis(link.station_lat, link.station_lon);
+                let az = az_deg.to_radians();
+                let el = el_deg.clamp(3.0, 89.0).to_radians();
+                let dir = (east * az.sin() + north * az.cos()) * el.cos() + up_v * el.sin();
+                let start = geodetic_to_world_dvec3(link.station_lat, link.station_lon, 5_000.0);
+                let beam_len = 0.68; // reaches cleanly into deep space beyond LEO
+                let kind = if link.has_uplink { 10u32 } else { 11u32 };
+                let seed = (idx as f32 * 0.271) % 1.0;
+
+                // Flat-mode short directional vector
+                let flat_start = geodetic_to_flat_vec2(link.station_lat, link.station_lon);
+                let flat_dir = glam::Vec2::new(az.sin() as f32, az.cos() as f32) * 0.14;
+
+                let segs = 12usize;
+                for s in 0..segs {
+                    if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
+                        break;
+                    }
+                    let t0 = s as f64 / segs as f64;
+                    let t1 = (s + 1) as f64 / segs as f64;
+                    let p0 = (start + dir * (beam_len * t0)).as_vec3();
+                    let p1 = (start + dir * (beam_len * t1)).as_vec3();
+                    let f0 = flat_start + flat_dir * t0 as f32;
+                    let f1 = flat_start + flat_dir * t1 as f32;
+                    self.line_scratch.push(LineVertex {
+                        pos_globe: p0.to_array(),
+                        pos_flat: f0.to_array(),
+                        phase: t0 as f32,
+                        kind,
+                        seed,
+                    });
+                    self.line_scratch.push(LineVertex {
+                        pos_globe: p1.to_array(),
+                        pos_flat: f1.to_array(),
+                        phase: t1 as f32,
+                        kind,
+                        seed,
+                    });
+                }
+            }
+        }
+
+        // NOAA NWS Active Severe / Tornado Warning Polygons (#FF49B2 perimeter)
+        if config.layers.severe_weather {
+            for (idx, warn) in telemetry.weather_warnings.iter().enumerate() {
+                let seed = (idx as f32 * 0.193) % 1.0;
+                for ring in &warn.polygons {
+                    for w in ring.windows(2) {
+                        if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
+                            break;
+                        }
+                        let (lat0, lon0) = w[0];
+                        let (lat1, lon1) = w[1];
+                        if (lon1 - lon0).abs() > 160.0 {
+                            continue;
+                        }
+                        let p0 = geodetic_to_world_vec3(lat0, lon0, 4_800.0);
+                        let p1 = geodetic_to_world_vec3(lat1, lon1, 4_800.0);
+                        let f0 = geodetic_to_flat_vec2(lat0, lon0);
+                        let f1 = geodetic_to_flat_vec2(lat1, lon1);
+                        self.line_scratch.push(LineVertex {
+                            pos_globe: p0.to_array(),
+                            pos_flat: f0.to_array(),
+                            phase: 0.0,
+                            kind: 12,
+                            seed,
+                        });
+                        self.line_scratch.push(LineVertex {
+                            pos_globe: p1.to_array(),
+                            pos_flat: f1.to_array(),
+                            phase: 1.0,
+                            kind: 12,
+                            seed,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.dynamic_line_count = self.line_scratch.len().min(MAX_DYNAMIC_LINE_VERTS) as u32;
+        if self.dynamic_line_count > 0 {
+            queue.write_buffer(
+                &self.dynamic_line_vb,
+                0,
+                bytemuck::cast_slice(&self.line_scratch[..self.dynamic_line_count as usize]),
+            );
+        }
+
+        // 2. Instanced SDF Entities & Live Event Effects (logarithmic altitude sizing + density clustering!)
+        self.entity_scratch.clear();
+        let altitude_km = camera.altitude_km().max(200.0) as f32;
+        let zoom = ((15_000.0_f32 / altitude_km).ln() / 75.0_f32.ln()).clamp(0.0, 1.0);
+        let vw = self.width as f32;
+        let vh = self.height as f32;
+
+        // 2a. GPSJam GNSS Electronic Warfare Interference Zones (underlay hex rings)
+        if config.layers.gps_jamming {
+            let mut jam_cells: HashSet<(i32, i32)> = HashSet::with_capacity(512);
+            let jam_px = 5.5 + zoom * 7.5;
+            for z in &telemetry.gps_jam_zones {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(z.lat_deg, z.lon_deg, 4_400.0);
+                let f = geodetic_to_flat_vec2(z.lat_deg, z.lon_deg);
+                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
+                    let cell = ((scr.x / 10.0) as i32, (scr.y / 10.0) as i32);
+                    if zoom < 0.7 && !jam_cells.insert(cell) {
+                        continue;
+                    }
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: jam_px,
+                        kind: 17,
+                        param1: z.bad_ratio,
+                    });
+                }
+            }
+        }
+
+        // 2b. Landing points & Tier-1 IXPs
+        if config.layers.landing_points {
+            let landing_px = 1.6 + zoom * 2.2;
+            let ixp_px = 3.2 + zoom * 3.8;
+            for (idx, st) in geo.landing_stations.iter().enumerate() {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(st.lat, st.lon, 4_400.0);
+                let f = geodetic_to_flat_vec2(st.lat, st.lon);
+                let (kind, size_px) = if st.is_ixp {
+                    (5u32, ixp_px)
+                } else {
+                    (4u32, landing_px)
+                };
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: p.to_array(),
+                    pos_flat: f.to_array(),
+                    param0: 0.0,
+                    size_px,
+                    kind,
+                    param1: (idx as f32 * 0.137) % 1.0,
+                });
+            }
+        }
+
+        // 2c. Ocean Science Fleet: NDBC Buoys, DART Tsunami Stations, Argo Floats, IOOS Gliders
+        let ocean_cell = (18.0 - zoom * 10.0).clamp(6.0, 18.0);
+        let mut ocean_cells: HashSet<(i32, i32)> = HashSet::with_capacity(2048);
+
+        if config.layers.ocean_buoys || config.layers.dart_tsunami {
+            let buoy_px = 2.6 + zoom * 3.8;
+            let dart_px = 4.2 + zoom * 4.4;
+            for buoy in &telemetry.buoys {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
+                    break;
+                }
+                if buoy.is_dart && !config.layers.dart_tsunami {
+                    continue;
+                }
+                if !buoy.is_dart && !config.layers.ocean_buoys {
+                    continue;
+                }
+                let p = geodetic_to_world_vec3(buoy.lat_deg, buoy.lon_deg, 3_600.0);
+                let f = geodetic_to_flat_vec2(buoy.lat_deg, buoy.lon_deg);
+                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
+                    // DART tsunami stations bypass routine clustering per Astra spec!
+                    if !buoy.is_dart && zoom < 0.72 {
+                        let cell = ((scr.x / ocean_cell) as i32, (scr.y / ocean_cell) as i32);
+                        if !ocean_cells.insert(cell) {
+                            continue;
+                        }
+                    }
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: if buoy.is_dart { dart_px } else { buoy_px },
+                        kind: if buoy.is_dart { 8 } else { 7 },
+                        param1: buoy.wave_height_m.unwrap_or(0.0),
+                    });
+                }
+            }
+        }
+
+        if config.layers.argo_floats {
+            let argo_px = 2.8 + zoom * 3.6;
+            for fl in &telemetry.argo_floats {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(fl.lat_deg, fl.lon_deg, 3_600.0);
+                let f = geodetic_to_flat_vec2(fl.lat_deg, fl.lon_deg);
+                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
+                    if zoom < 0.72 {
+                        let cell = ((scr.x / ocean_cell) as i32, (scr.y / ocean_cell) as i32);
+                        if !ocean_cells.insert(cell) {
+                            continue;
+                        }
+                    }
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: argo_px,
+                        kind: 9,
+                        param1: 0.5,
+                    });
+                }
+            }
+        }
+
+        if config.layers.ocean_gliders {
+            let glider_px = 3.8 + zoom * 4.0;
+            for gl in &telemetry.gliders {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(gl.lat_deg, gl.lon_deg, 3_600.0);
+                let f = geodetic_to_flat_vec2(gl.lat_deg, gl.lon_deg);
+                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: glider_px,
+                        kind: 9,
+                        param1: 1.0,
+                    });
+                }
+            }
+        }
+
+        // 2d. Live AIS Ships (ENU-projected heading!)
+        let mut occupied_cells: HashSet<(i32, i32)> = HashSet::with_capacity(4096);
+        let cell_px = (6.5 - zoom * 3.5).clamp(2.5, 6.5);
+        if config.layers.ships {
+            let ship_px = 2.4 + zoom * 5.2;
+            for ship in telemetry.ships.values() {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
+                    break;
+                }
+                let (lat, lon) = ship.current_position(now);
+                let p = geodetic_to_world_vec3(lat, lon, 3_600.0);
+                let f = geodetic_to_flat_vec2(lat, lon);
+                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
+                    let cell = ((scr.x / cell_px) as i32, (scr.y / cell_px) as i32);
+                    if zoom < 0.78 && !occupied_cells.insert(cell) {
+                        continue;
+                    }
+                    let h = camera.project_heading_rad(lat, lon, ship.cog_deg, p, f);
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: h,
+                        size_px: ship_px,
+                        kind: 1,
+                        param1: 0.5,
+                    });
+                }
+            }
+        }
+
+        // 2e. Live ADS-B Aircraft (ENU-projected heading, crisp 3.0px->9.5px silhouettes, decluttered at overview!)
+        if config.layers.aircraft {
+            occupied_cells.clear();
+            let air_cell_px = (9.0 - zoom * 6.0).clamp(2.5, 9.0);
+            let air_px = 3.0 + zoom * 6.5;
+            for ac in &telemetry.aircraft {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
+                    break;
+                }
+                let (lat, lon, alt_m) = ac.current_position(now);
+                let p = geodetic_to_world_vec3(lat, lon, alt_m.max(4_500.0));
+                let f = geodetic_to_flat_vec2(lat, lon);
+                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
+                    let cell = ((scr.x / air_cell_px) as i32, (scr.y / air_cell_px) as i32);
+                    if zoom < 0.80 && !occupied_cells.insert(cell) {
+                        continue;
+                    }
+                    let h = camera.project_heading_rad(lat, lon, ac.heading_deg, p, f);
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: h,
+                        size_px: air_px,
+                        kind: 0,
+                        param1: 0.5,
+                    });
+                }
+            }
+        }
+
+        // 2f. USGS Earthquakes (magnitude-scaled concentric seismic wave ripples!)
+        if config.layers.earthquakes {
+            for (idx, q) in telemetry.earthquakes.iter().enumerate() {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
+                    break;
+                }
+                if q.magnitude < 2.5 && zoom < 0.4 {
+                    continue;
+                }
+                let p = geodetic_to_world_vec3(q.lat_deg, q.lon_deg, 4_600.0);
+                let f = geodetic_to_flat_vec2(q.lat_deg, q.lon_deg);
+                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                    let m = (q.magnitude - 2.5).clamp(0.0, 6.5);
+                    let radius_px = (7.0 + 22.0 * (1.0 + m).log2()) * (0.75 + 0.45 * zoom);
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: q.magnitude,
+                        size_px: radius_px,
+                        kind: 10,
+                        param1: (idx as f32 * 0.371) % 1.0,
+                    });
+                }
+            }
+        }
+
+        // 2g. Global Disasters, Volcanoes, Wildfires, Cyclones, FIRMS Thermal & ACLED Conflicts
+        if config.layers.disasters || config.layers.thermal_firms || config.layers.conflicts {
+            let ev_px = 6.2 + zoom * 5.0;
+            for ev in &telemetry.global_events {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
+                    break;
+                }
+                let (kind, sub_flag, enabled) = match ev.category {
+                    DisasterKind::ThermalHotspot => (12u32, 1.0, config.layers.thermal_firms),
+                    DisasterKind::Wildfire => (12u32, 0.0, config.layers.disasters),
+                    DisasterKind::Volcano => (13u32, 0.0, config.layers.disasters),
+                    DisasterKind::Cyclone | DisasterKind::SevereStorm => {
+                        (14u32, 0.0, config.layers.disasters)
+                    }
+                    DisasterKind::Conflict | DisasterKind::Explosion => {
+                        (15u32, 0.0, config.layers.conflicts)
+                    }
+                    _ => (12u32, 1.0, config.layers.disasters),
+                };
+                if !enabled {
+                    continue;
+                }
+                let p = geodetic_to_world_vec3(ev.lat_deg, ev.lon_deg, 4_800.0);
+                let f = geodetic_to_flat_vec2(ev.lat_deg, ev.lon_deg);
+                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: if ev.category == DisasterKind::ThermalHotspot {
+                            3.0 + zoom * 3.0
+                        } else {
+                            ev_px
+                        },
+                        kind,
+                        param1: sub_flag,
+                    });
+                }
+            }
+        }
+
+        // 2h. NOAA NWS Tornado / Severe Weather Warning Centroid Markers
+        if config.layers.severe_weather {
+            let warn_px = 6.8 + zoom * 5.2;
+            for w in &telemetry.weather_warnings {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 4_900.0);
+                let f = geodetic_to_flat_vec2(w.lat_deg, w.lon_deg);
+                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: warn_px,
+                        kind: 14,
+                        param1: 1.0, // Tornado/severe funnel glyph (#FF49B2)
+                    });
+                }
+            }
+        }
+
+        // 2i. Georgia Tech IODA Internet Outages (#B394FF broken hexagon)
+        if config.layers.internet_outages {
+            let out_px = 7.2 + zoom * 4.8;
+            for out in &telemetry.internet_outages {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 96 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(out.lat_deg, out.lon_deg, 5_000.0);
+                let f = geodetic_to_flat_vec2(out.lat_deg, out.lon_deg);
+                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: out_px,
+                        kind: 16,
+                        param1: 1.0,
+                    });
+                }
+            }
+        }
+
+        // 2j. Real-Time Blitzortung Lightning Strikes (transient 0..1.5s starburst + jagged bolt + decay ring!)
+        if config.layers.lightning {
+            let bolt_px = 11.0 + zoom * 10.0;
+            for st in &telemetry.lightning {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 64 {
+                    break;
+                }
+                let age = elapsed_sec - st.received_sec;
+                if age < 0.0 || age > 1.8 {
+                    continue;
+                }
+                let p = geodetic_to_world_vec3(st.lat_deg, st.lon_deg, 5_200.0);
+                let f = geodetic_to_flat_vec2(st.lat_deg, st.lon_deg);
+                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: age,
+                        size_px: bolt_px,
+                        kind: 11,
+                        param1: ((st.id % 997) as f32) / 997.0,
+                    });
+                }
+            }
+        }
+
+        // 2k. NASA Deep Space Network Ground Complexes (Goldstone, Madrid, Canberra)
+        if config.layers.dsn_beams {
+            let mut drawn_stations: HashSet<&str> = HashSet::new();
+            for link in &telemetry.dsn_links {
+                if !drawn_stations.insert(link.station_name.as_str()) {
+                    continue;
+                }
+                let p = geodetic_to_world_vec3(link.station_lat, link.station_lon, 5_000.0);
+                let f = geodetic_to_flat_vec2(link.station_lat, link.station_lon);
+                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: 7.5 + zoom * 4.5,
+                        kind: 18,
+                        param1: 1.0,
+                    });
+                }
+            }
+        }
+
+        // 2l. Live SGP4 Satellites + ISS Priority Station (exact 1:1 orbital altitude!)
+        if config.layers.satellites {
+            let iss_px = 10.5 + zoom * 7.5;
+            let sat_px = 4.2 + zoom * 3.8;
+            for sat in &telemetry.satellites {
+                if !sat.valid || self.entity_scratch.len() >= MAX_ENTITIES - 16 {
+                    break;
+                }
+                let f = geodetic_to_flat_vec2(sat.lat_deg, sat.lon_deg);
+                let is_priority = sat.norad_id == ISS_NORAD_ID;
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: sat.world_pos.as_vec3().to_array(),
+                    pos_flat: f.to_array(),
+                    param0: 0.0,
+                    size_px: if is_priority { iss_px } else { sat_px },
+                    kind: if is_priority { 3 } else { 2 },
+                    param1: if is_priority { 1.0 } else { 0.4 },
+                });
+            }
+        }
+
+        // 2m. Selected target corner brackets (always drawn on top!)
+        if let Some(sel) = &telemetry.selected {
+            if let Some((pg, pf)) = resolve_selected_pos(sel, telemetry, geo, now) {
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 15.5,
+                    kind: 6,
+                    param1: 1.0,
+                });
+            }
+        }
+
+        self.entity_count = self.entity_scratch.len().min(MAX_ENTITIES) as u32;
+        if self.entity_count > 0 {
+            queue.write_buffer(
+                &self.entity_vb,
+                0,
+                bytemuck::cast_slice(&self.entity_scratch[..self.entity_count as usize]),
+            );
+        }
+    }
+
+    pub fn render(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        config: &AppConfig,
+    ) {
+        // PASS 1: HDR Offscreen Planetary Scene
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("PlanetScenePass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.hdr_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
+
+            // 1. Opaque WGS-84 Ocean & Subdivided Continents
+            rpass.set_pipeline(&self.surface_pipeline);
+            rpass.set_vertex_buffer(0, self.ocean_vb.slice(..));
+            rpass.set_index_buffer(self.ocean_ib.slice(..), wgpu::IndexFormat::Uint32);
+            rpass.draw_indexed(0..self.ocean_index_count, 0, 0..1);
+
+            if config.layers.continents && self.land_index_count > 0 {
+                rpass.set_vertex_buffer(0, self.land_vb.slice(..));
+                rpass.set_index_buffer(self.land_ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.land_index_count, 0, 0..1);
+            }
+
+            // 2. Live NOAA OVATION Aurora Borealis & Australis 5-layer volumetric curtain shell
+            if config.layers.aurora {
+                rpass.set_pipeline(&self.aurora_pipeline);
+                rpass.set_bind_group(1, &self.aurora_bind_group, &[]);
+                rpass.set_vertex_buffer(0, self.ocean_vb.slice(..));
+                rpass.set_index_buffer(self.ocean_ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.draw_indexed(0..self.ocean_index_count, 0, 0..5);
+            }
+
+            // 3. Vector Lines (Graticule, Shipping, Borders, Coastlines, Cables, Orbits, DSN Beams, NWS Polygons)
+            rpass.set_pipeline(&self.line_pipeline);
+            if config.layers.graticule && self.graticule_count > 0 {
+                rpass.set_vertex_buffer(0, self.graticule_vb.slice(..));
+                rpass.draw(0..self.graticule_count, 0..1);
+            }
+            if config.layers.shipping_lanes && self.shipping_count > 0 {
+                rpass.set_vertex_buffer(0, self.shipping_vb.slice(..));
+                rpass.draw(0..self.shipping_count, 0..1);
+            }
+            if config.layers.borders && self.border_count > 0 {
+                rpass.set_vertex_buffer(0, self.border_vb.slice(..));
+                rpass.draw(0..self.border_count, 0..1);
+            }
+            if config.layers.coastlines && self.coast_count > 0 {
+                rpass.set_vertex_buffer(0, self.coast_vb.slice(..));
+                rpass.draw(0..self.coast_count, 0..1);
+            }
+            if config.layers.submarine_cables && self.cable_count > 0 {
+                rpass.set_vertex_buffer(0, self.cable_vb.slice(..));
+                rpass.draw(0..self.cable_count, 0..1);
+            }
+            if self.dynamic_line_count > 0 {
+                rpass.set_vertex_buffer(0, self.dynamic_line_vb.slice(..));
+                rpass.draw(0..self.dynamic_line_count, 0..1);
+            }
+
+            // 4. Instanced SDF Entities & Event Effects
+            if self.entity_count > 0 {
+                rpass.set_pipeline(&self.entity_pipeline);
+                rpass.set_vertex_buffer(0, self.entity_vb.slice(..));
+                rpass.draw(0..6, 0..self.entity_count);
+            }
+
+            // 5. Outer Atmospheric Limb Shell (3D Globe)
+            rpass.set_pipeline(&self.atmosphere_pipeline);
+            rpass.set_vertex_buffer(0, self.ocean_vb.slice(..));
+            rpass.set_index_buffer(self.ocean_ib.slice(..), wgpu::IndexFormat::Uint32);
+            rpass.draw_indexed(0..self.ocean_index_count, 0, 0..1);
+        }
+
+        // PASS 2: Full-Screen Style Post-Processing
+        {
+            let mut ppass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("PostProcessPass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            ppass.set_pipeline(&self.post_pipeline);
+            ppass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            ppass.set_bind_group(1, &self.post_bind_group, &[]);
+            ppass.draw(0..3, 0..1);
+        }
+    }
+}
+
+pub fn resolve_selected_pos(
+    sel: &SelectedTarget,
+    telemetry: &TelemetryState,
+    geo: &GeoDataset,
+    now: chrono::DateTime<Utc>,
+) -> Option<(glam::Vec3, glam::Vec2)> {
+    match sel {
+        SelectedTarget::Satellite(id) => telemetry
+            .find_satellite(*id)
+            .filter(|s| s.valid)
+            .map(|s| (s.world_pos.as_vec3(), geodetic_to_flat_vec2(s.lat_deg, s.lon_deg))),
+        SelectedTarget::Aircraft(icao) => telemetry
+            .aircraft
+            .iter()
+            .find(|a| a.icao24 == *icao)
+            .map(|a| {
+                let (lat, lon, alt) = a.current_position(now);
+                (
+                    geodetic_to_world_vec3(lat, lon, alt.max(4_500.0)),
+                    geodetic_to_flat_vec2(lat, lon),
+                )
+            }),
+        SelectedTarget::Ship(mmsi) => telemetry.ships.get(mmsi).map(|s| {
+            let (lat, lon) = s.current_position(now);
+            (
+                geodetic_to_world_vec3(lat, lon, 3_600.0),
+                geodetic_to_flat_vec2(lat, lon),
+            )
+        }),
+        SelectedTarget::Station(idx) => geo.landing_stations.get(*idx).map(|st| {
+            (
+                geodetic_to_world_vec3(st.lat, st.lon, 4_400.0),
+                geodetic_to_flat_vec2(st.lat, st.lon),
+            )
+        }),
+        SelectedTarget::Buoy(id) => telemetry.buoys.iter().find(|b| b.id == *id).map(|b| {
+            (
+                geodetic_to_world_vec3(b.lat_deg, b.lon_deg, 3_600.0),
+                geodetic_to_flat_vec2(b.lat_deg, b.lon_deg),
+            )
+        }),
+        SelectedTarget::ArgoFloat(id) => {
+            telemetry.argo_floats.iter().find(|a| a.id == *id).map(|a| {
+                (
+                    geodetic_to_world_vec3(a.lat_deg, a.lon_deg, 3_600.0),
+                    geodetic_to_flat_vec2(a.lat_deg, a.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::Glider(id) => telemetry.gliders.iter().find(|g| g.id == *id).map(|g| {
+            (
+                geodetic_to_world_vec3(g.lat_deg, g.lon_deg, 3_600.0),
+                geodetic_to_flat_vec2(g.lat_deg, g.lon_deg),
+            )
+        }),
+        SelectedTarget::Earthquake(id) => {
+            telemetry.earthquakes.iter().find(|q| q.id == *id).map(|q| {
+                (
+                    geodetic_to_world_vec3(q.lat_deg, q.lon_deg, 4_600.0),
+                    geodetic_to_flat_vec2(q.lat_deg, q.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::GlobalEvent(id) => {
+            telemetry.global_events.iter().find(|e| e.id == *id).map(|e| {
+                (
+                    geodetic_to_world_vec3(e.lat_deg, e.lon_deg, 4_800.0),
+                    geodetic_to_flat_vec2(e.lat_deg, e.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::WeatherWarning(id) => telemetry
+            .weather_warnings
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|w| {
+                (
+                    geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 4_900.0),
+                    geodetic_to_flat_vec2(w.lat_deg, w.lon_deg),
+                )
+            }),
+        SelectedTarget::InternetOutage(id) => telemetry
+            .internet_outages
+            .iter()
+            .find(|o| o.id == *id)
+            .map(|o| {
+                (
+                    geodetic_to_world_vec3(o.lat_deg, o.lon_deg, 5_000.0),
+                    geodetic_to_flat_vec2(o.lat_deg, o.lon_deg),
+                )
+            }),
+        SelectedTarget::DsnDish(name) => {
+            telemetry.dsn_links.iter().find(|d| d.dish_name == *name).map(|d| {
+                (
+                    geodetic_to_world_vec3(d.station_lat, d.station_lon, 5_000.0),
+                    geodetic_to_flat_vec2(d.station_lat, d.station_lon),
+                )
+            })
+        }
+    }
+}
+
+fn create_vertex_buf<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
+    if data.is_empty() {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: std::mem::size_of::<T>().max(16) as u64,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        })
+    } else {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(data),
+            usage: wgpu::BufferUsages::VERTEX,
+        })
+    }
+}
+
+fn create_offscreen_targets(
+    device: &wgpu::Device,
+    post_bgl: &wgpu::BindGroupLayout,
+    post_sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+) -> (wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup) {
+    let hdr_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SceneHDR"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SceneDepth"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let post_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("PostProcessBG"),
+        layout: post_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(post_sampler),
+            },
+        ],
+    });
+
+    (hdr_view, depth_view, post_bind_group)
+}

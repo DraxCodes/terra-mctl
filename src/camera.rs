@@ -1,0 +1,396 @@
+//! Smooth inertial orbital & 2D orthographic tactical map camera with f64 precision,
+//! non-collapsing 3D<->2D projection transition, ellipsoid ray occlusion, high-altitude
+//! satellite framing (e.g. GPS at 20,200 km), and ENU screen-space heading projection.
+
+use glam::{DMat4, DVec3, Mat4, Vec2, Vec3};
+
+use crate::config::ProjectionMode;
+use crate::geodesy::{
+    enu_basis, geodetic_to_flat_vec2, geodetic_to_world_dvec3, FLAT_MAP_HALF_HEIGHT,
+    FLAT_MAP_HALF_WIDTH, WGS84_A_KM, WGS84_B_NORM,
+};
+
+/// Shared physical anchor used consistently across GPU rendering, mouse picking, HUD callouts, and Fly-To.
+#[derive(Debug, Clone, Copy)]
+pub struct WorldAnchor {
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub alt_km: f64,
+    pub pos_globe: Vec3,
+    pub pos_flat: Vec2,
+}
+
+impl WorldAnchor {
+    pub fn from_geodetic(lat_deg: f64, lon_deg: f64, alt_m: f64) -> Self {
+        let pos_globe = geodetic_to_world_dvec3(lat_deg, lon_deg, alt_m).as_vec3();
+        let pos_flat = geodetic_to_flat_vec2(lat_deg, lon_deg);
+        Self {
+            lat_deg,
+            lon_deg,
+            alt_km: alt_m / 1000.0,
+            pos_globe,
+            pos_flat,
+        }
+    }
+
+    pub fn from_world_and_geodetic(world: DVec3, lat_deg: f64, lon_deg: f64, alt_km: f64) -> Self {
+        Self {
+            lat_deg,
+            lon_deg,
+            alt_km,
+            pos_globe: world.as_vec3(),
+            pos_flat: geodetic_to_flat_vec2(lat_deg, lon_deg),
+        }
+    }
+}
+
+pub struct PlanetCamera {
+    /// Center target latitude / longitude in degrees
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    /// Camera altitude above WGS-84 surface in km (1:1 physical scale, log-damped)
+    pub altitude_km: f64,
+    pub target_lat_deg: f64,
+    pub target_lon_deg: f64,
+    pub target_altitude_km: f64,
+
+    /// Legacy-compatible Earth-radii distance (1.0 + altitude_km / WGS84_A_KM)
+    pub distance: f64,
+    /// Smooth quintic-eased morph parameter: 0.0 = 3D WGS-84 Globe, 1.0 = 2D MCTL Flat Map
+    pub morph: f32,
+    morph_linear: f32,
+    pub target_morph: f32,
+
+    /// Vertical field of view (radians) for 3D perspective
+    pub fov_y_rad: f64,
+    pub aspect: f64,
+
+    /// Independent 2D orthographic framing (fills ~94% of viewport cleanly!)
+    pub flat_center: Vec2,
+    pub target_flat_center: Vec2,
+    pub flat_zoom: f64,
+    pub target_flat_zoom: f64,
+}
+
+impl PlanetCamera {
+    pub const MIN_ALTITUDE_KM: f64 = 75.0;
+    pub const MAX_ALTITUDE_KM: f64 = 72_000.0;
+
+    pub fn new(lat_deg: f64, lon_deg: f64, altitude_km: f64, aspect: f64) -> Self {
+        let alt = altitude_km.clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
+        let dist = 1.0 + alt / WGS84_A_KM;
+        Self {
+            lat_deg,
+            lon_deg,
+            altitude_km: alt,
+            target_lat_deg: lat_deg,
+            target_lon_deg: lon_deg,
+            target_altitude_km: alt,
+            distance: dist,
+            morph: 0.0,
+            morph_linear: 0.0,
+            target_morph: 0.0,
+            fov_y_rad: 42.0_f64.to_radians(),
+            aspect: aspect.max(0.1),
+            flat_center: Vec2::ZERO,
+            target_flat_center: Vec2::ZERO,
+            flat_zoom: 1.0,
+            target_flat_zoom: 1.0,
+        }
+    }
+
+    pub fn set_projection(&mut self, mode: ProjectionMode) {
+        self.target_morph = match mode {
+            ProjectionMode::Globe3D => 0.0,
+            ProjectionMode::FlatMctl => 1.0,
+        };
+        if mode == ProjectionMode::FlatMctl {
+            // Preserve current focus if zoomed in, or frame full world cleanly at overview
+            if self.altitude_km > 9_000.0 {
+                self.target_flat_center = Vec2::ZERO;
+                self.target_flat_zoom = 1.0;
+            } else {
+                self.target_flat_center = geodetic_to_flat_vec2(self.lat_deg, self.lon_deg);
+                self.target_flat_zoom = (14_000.0 / self.altitude_km.max(250.0)).clamp(1.0, 14.0);
+            }
+        }
+    }
+
+    pub fn reset_home(&mut self, lat_deg: f64, lon_deg: f64, altitude_km: f64) {
+        self.focus_on(lat_deg, lon_deg, Some(altitude_km));
+        self.target_flat_center = Vec2::ZERO;
+        self.target_flat_zoom = 1.0;
+    }
+
+    /// Shortest-longitude smooth Fly-To with automatic high-altitude clearance (e.g. GPS at 20,200 km!).
+    pub fn fly_to(&mut self, lat_deg: f64, lon_deg: f64, target_alt_km: f64, preferred_cam_alt_km: f64) {
+        let clearance = (target_alt_km * 0.45).max(3_200.0);
+        let safe_cam_alt = preferred_cam_alt_km
+            .max(target_alt_km + clearance)
+            .clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
+        self.focus_on(lat_deg, lon_deg, Some(safe_cam_alt));
+        self.target_flat_center = geodetic_to_flat_vec2(lat_deg, lon_deg);
+        self.target_flat_zoom = (14_000.0 / preferred_cam_alt_km.max(300.0)).clamp(1.2, 16.0);
+    }
+
+    pub fn focus_on(&mut self, lat_deg: f64, lon_deg: f64, altitude_km: Option<f64>) {
+        self.target_lat_deg = lat_deg.clamp(-85.0, 85.0);
+        // Choose shortest longitude wrap relative to current camera longitude
+        let mut dlon = (lon_deg - self.lon_deg).rem_euclid(360.0);
+        if dlon > 180.0 {
+            dlon -= 360.0;
+        }
+        self.target_lon_deg = self.lon_deg + dlon;
+        if let Some(alt) = altitude_km {
+            self.target_altitude_km = alt.clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
+        }
+        self.target_flat_center = geodetic_to_flat_vec2(lat_deg, lon_deg);
+    }
+
+    /// Half-height of the 2D flat world view in flat-map world units (fits 94% of viewport cleanly).
+    pub fn flat_half_height(&self) -> f64 {
+        let base_half_h = FLAT_MAP_HALF_HEIGHT
+            .max(FLAT_MAP_HALF_WIDTH / self.aspect.max(0.25))
+            / 0.94;
+        base_half_h / self.flat_zoom.clamp(0.85, 24.0)
+    }
+
+    pub fn orbit_drag(&mut self, dx_px: f32, dy_px: f32, viewport_h: f32) {
+        let vh = viewport_h.max(1.0) as f64;
+        if self.morph > 0.5 {
+            let world_per_px = (2.0 * self.flat_half_height()) / vh;
+            self.target_flat_center.x = (self.target_flat_center.x
+                - (dx_px as f64 * world_per_px) as f32)
+                .clamp(-(FLAT_MAP_HALF_WIDTH as f32), FLAT_MAP_HALF_WIDTH as f32);
+            self.target_flat_center.y = (self.target_flat_center.y
+                + (dy_px as f64 * world_per_px) as f32)
+                .clamp(-(FLAT_MAP_HALF_HEIGHT as f32), FLAT_MAP_HALF_HEIGHT as f32);
+        } else {
+            let scale = (self.distance - 0.92).max(0.025) * 110.0 / vh;
+            self.target_lon_deg -= dx_px as f64 * scale;
+            self.target_lat_deg = (self.target_lat_deg + dy_px as f64 * scale).clamp(-85.0, 85.0);
+        }
+    }
+
+    pub fn zoom(&mut self, delta: f32) {
+        if self.morph > 0.5 {
+            let factor = (delta as f64 * 0.14).exp();
+            self.target_flat_zoom = (self.target_flat_zoom * factor).clamp(0.95, 22.0);
+            // Keep 3D altitude roughly synced when switching back
+            self.target_altitude_km =
+                (14_500.0 / self.target_flat_zoom).clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
+        } else {
+            let factor = (-delta as f64 * 0.14).exp();
+            self.target_altitude_km =
+                (self.target_altitude_km * factor).clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
+        }
+    }
+
+    pub fn update(&mut self, dt_sec: f32, auto_rotate: bool, auto_rotate_speed: f32) {
+        let dt = dt_sec.clamp(0.001, 0.1) as f64;
+        if auto_rotate && self.morph < 0.25 {
+            self.target_lon_deg += auto_rotate_speed as f64 * 32.0 * dt;
+        }
+        if self.target_lon_deg > 360.0 {
+            self.target_lon_deg -= 360.0;
+            self.lon_deg -= 360.0;
+        } else if self.target_lon_deg < -360.0 {
+            self.target_lon_deg += 360.0;
+            self.lon_deg += 360.0;
+        }
+
+        // Smooth damping (logarithmic damping for altitude so deep zoom feels silky!)
+        let k = 1.0 - (-9.5 * dt).exp();
+        self.lat_deg += (self.target_lat_deg - self.lat_deg) * k;
+        self.lon_deg += (self.target_lon_deg - self.lon_deg) * k;
+
+        let log_cur = self.altitude_km.max(Self::MIN_ALTITUDE_KM).ln();
+        let log_tgt = self.target_altitude_km.max(Self::MIN_ALTITUDE_KM).ln();
+        self.altitude_km = (log_cur + (log_tgt - log_cur) * k).exp();
+        self.distance = 1.0 + self.altitude_km / WGS84_A_KM;
+
+        self.flat_center += (self.target_flat_center - self.flat_center) * k as f32;
+        let log_fz = self.flat_zoom.ln();
+        let log_tfz = self.target_flat_zoom.ln();
+        self.flat_zoom = (log_fz + (log_tfz - log_fz) * k).exp();
+
+        // Smooth 650ms quintic-eased 3D <-> 2D morph transition
+        let step = (dt_sec / 0.65).min(1.0);
+        if (self.target_morph - self.morph_linear).abs() <= step {
+            self.morph_linear = self.target_morph;
+        } else if self.target_morph > self.morph_linear {
+            self.morph_linear = (self.morph_linear + step).min(1.0);
+        } else {
+            self.morph_linear = (self.morph_linear - step).max(0.0);
+        }
+        let t = self.morph_linear;
+        self.morph = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    }
+
+    pub fn altitude_km(&self) -> f64 {
+        self.altitude_km
+    }
+
+    /// Ellipsoid-aware 3D eye: `surface_point + geodetic_up * altitude_km / WGS84_A_KM`.
+    fn globe_eye_dvec3(&self) -> DVec3 {
+        let surf = geodetic_to_world_dvec3(self.lat_deg, self.lon_deg, 0.0);
+        let (_, _, up) = enu_basis(self.lat_deg, self.lon_deg);
+        surf + up * (self.altitude_km / WGS84_A_KM)
+    }
+
+    /// Safe, non-collapsing eye interpolation (spherical slerp/arc around origin so eye NEVER passes through 0!).
+    pub fn eye_world_dvec3(&self) -> DVec3 {
+        let g_eye = self.globe_eye_dvec3();
+        let flat_half_h = self.flat_half_height();
+        let flat_z = flat_half_h / (self.fov_y_rad * 0.5).tan();
+        let f_eye = DVec3::new(self.flat_center.x as f64, self.flat_center.y as f64, flat_z);
+
+        let m = self.morph as f64;
+        if m <= 0.0001 {
+            return g_eye;
+        }
+        if m >= 0.9999 {
+            return f_eye;
+        }
+
+        // Interpolate direction on unit sphere (keeping safe arc outside radius >= 1.5 even from 0N 90E!)
+        let g_dir = g_eye.normalize();
+        let f_dir = f_eye.normalize();
+        let mut dir = g_dir.lerp(f_dir, m);
+        if dir.length_squared() < 0.05 {
+            // Antipodal safeguard (near 0°N, 90°E): arc cleanly over +X/+Y
+            dir = DVec3::new(0.8, 0.6, 0.0);
+        }
+        let r_g = g_eye.length();
+        let r_f = f_eye.length();
+        let r = r_g + (r_f - r_g) * m;
+        dir.normalize() * r
+    }
+
+    pub fn target_world_dvec3(&self) -> DVec3 {
+        let flat_target = DVec3::new(self.flat_center.x as f64, self.flat_center.y as f64, 0.0);
+        DVec3::ZERO.lerp(flat_target, self.morph as f64)
+    }
+
+    pub fn view_proj_mat4(&self) -> (Mat4, Vec3, Vec3, Vec3) {
+        let eye = self.eye_world_dvec3();
+        let target = self.target_world_dvec3();
+        let view = DMat4::look_at_rh(eye, target, DVec3::Y);
+
+        let near = ((self.altitude_km / WGS84_A_KM) * 0.05).clamp(0.0008, 0.25);
+        let far = (self.distance + 32.0).max(48.0);
+        let proj = if self.morph > 0.999 {
+            // Pure aspect-fitted orthographic projection in 2D MCTL mode (fills 94% of viewport!)
+            let half_h = self.flat_half_height();
+            let half_w = half_h * self.aspect;
+            DMat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.01, far)
+        } else {
+            DMat4::perspective_rh(self.fov_y_rad, self.aspect, near, far)
+        };
+        let vp = (proj * view).as_mat4();
+
+        let fwd = (target - eye).normalize();
+        let right = fwd.cross(DVec3::Y).normalize();
+        let up = right.cross(fwd).normalize();
+
+        (vp, eye.as_vec3(), right.as_vec3(), up.as_vec3())
+    }
+
+    /// Exact ray-vs-WGS-84-ellipsoid occlusion check: returns `true` if `point` is occluded by Earth from `eye`.
+    pub fn is_occluded_by_earth(&self, eye: DVec3, point: DVec3) -> bool {
+        if self.morph > 0.45 {
+            return false;
+        }
+        // Transform into unit-sphere space by scaling Y by 1 / WGS84_B_NORM
+        let inv_b = 1.0 / WGS84_B_NORM;
+        let o = DVec3::new(eye.x, eye.y * inv_b, eye.z);
+        let p = DVec3::new(point.x, point.y * inv_b, point.z);
+        let d = p - o;
+        let len_sq = d.length_squared();
+        if len_sq < 1e-12 {
+            return false;
+        }
+        // Slight shrink (0.9975) so surface markers on the front horizon remain cleanly visible
+        let r2 = 0.9975 * 0.9975;
+        let a = len_sq;
+        let b = 2.0 * o.dot(d);
+        let c = o.length_squared() - r2;
+        let disc = b * b - 4.0 * a * c;
+        if disc <= 0.0 {
+            return false;
+        }
+        let sqrt_d = disc.sqrt();
+        let t1 = (-b - sqrt_d) / (2.0 * a);
+        let t2 = (-b + sqrt_d) / (2.0 * a);
+        // Occluded if the ray hits Earth strictly between eye (t=0) and point (t=0.992)
+        (t1 > 0.001 && t1 < 0.992) || (t2 > 0.001 && t2 < 0.992)
+    }
+
+    /// Project a world position (globe/flat morphed) into physical screen pixels `(x, y)` if visible.
+    pub fn project_to_screen(
+        &self,
+        pos_globe: Vec3,
+        pos_flat: Vec2,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Option<(Vec2, f32)> {
+        let (vp, eye, _, _) = self.view_proj_mat4();
+        if self.morph < 0.45 && self.is_occluded_by_earth(eye.as_dvec3(), pos_globe.as_dvec3()) {
+            return None;
+        }
+        let pos = pos_globe.lerp(Vec3::new(pos_flat.x, pos_flat.y, 0.002), self.morph);
+        let clip = vp * pos.extend(1.0);
+        if clip.w <= 0.001 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.x.abs() > 1.08 || ndc.y.abs() > 1.08 || ndc.z < 0.0 || ndc.z > 1.0 {
+            return None;
+        }
+        let sx = (ndc.x * 0.5 + 0.5) * viewport_w;
+        let sy = (1.0 - (ndc.y * 0.5 + 0.5)) * viewport_h;
+        Some((Vec2::new(sx, sy), ndc.z))
+    }
+
+    /// Project a geographic heading (clockwise from True North, degrees) into a screen-space rotation angle (radians)
+    /// for aircraft & ship SDF silhouettes so markers point accurately even near the poles or limb!
+    pub fn project_heading_rad(
+        &self,
+        lat_deg: f64,
+        lon_deg: f64,
+        heading_deg: f64,
+        pos_globe: Vec3,
+        pos_flat: Vec2,
+    ) -> f32 {
+        if self.morph > 0.75 {
+            return -(heading_deg as f32).to_radians();
+        }
+        let (east, north, _) = enu_basis(lat_deg, lon_deg);
+        let h_rad = heading_deg.to_radians();
+        let tangent = (north * h_rad.cos() + east * h_rad.sin()).as_vec3();
+        let (vp, _, _, _) = self.view_proj_mat4();
+        let p0 = pos_globe.lerp(Vec3::new(pos_flat.x, pos_flat.y, 0.002), self.morph);
+        let p1 = (pos_globe + tangent * 0.015).lerp(
+            Vec3::new(
+                pos_flat.x + (h_rad.sin() as f32) * 0.015,
+                pos_flat.y + (h_rad.cos() as f32) * 0.015,
+                0.002,
+            ),
+            self.morph,
+        );
+        let c0 = vp * p0.extend(1.0);
+        let c1 = vp * p1.extend(1.0);
+        if c0.w.abs() < 1e-4 || c1.w.abs() < 1e-4 {
+            return -(heading_deg as f32).to_radians();
+        }
+        let ndc0 = c0.truncate() / c0.w;
+        let ndc1 = c1.truncate() / c1.w;
+        let dx = (ndc1.x - ndc0.x) * self.aspect as f32;
+        let dy = ndc1.y - ndc0.y;
+        if dx * dx + dy * dy < 1e-10 {
+            return -(heading_deg as f32).to_radians();
+        }
+        // In entities.wgsl rot2d(p, angle), +Y is nose up, so clockwise angle from +Y is -atan2(dx, dy)
+        -dx.atan2(dy)
+    }
+}

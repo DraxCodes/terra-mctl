@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>TERRA-MCTL — Planetary Telemetry Engine</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <canvas id="terra-canvas"></canvas>
+
+  <div id="status-banner" role="status" aria-live="polite">
+    <div class="status-title">TERRA-MCTL</div>
+    <div id="status-message">Initializing WebGPU/WebGL2 planetary telemetry runtime...</div>
+    <div id="status-hint" hidden></div>
+  </div>
+
+  <script type="module">
+    const banner = document.getElementById("status-banner");
+    const statusMsg = document.getElementById("status-message");
+    const statusHint = document.getElementById("status-hint");
+
+    function showStatus(message, hint = "", isError = false) {
+      banner.hidden = false;
+      banner.classList.toggle("error", isError);
+      statusMsg.textContent = message;
+      if (hint) {
+        statusHint.textContent = hint;
+        statusHint.hidden = false;
+      } else {
+        statusHint.textContent = "";
+        statusHint.hidden = true;
+      }
+    }
+
+    function hideStatus() {
+      banner.hidden = true;
+    }
+
+    let wasmApi = null;
+    const pendingProps = {};
+
+    const LAYER_KEYS = [
+      "satellites",
+      "orbits",
+      "aurora",
+      "dsn_beams",
+      "aircraft",
+      "ships",
+      "shipping_lanes",
+      "ocean_buoys",
+      "dart_tsunami",
+      "argo_floats",
+      "earthquakes",
+      "lightning",
+      "severe_weather",
+      "disasters",
+      "submarine_cables",
+      "internet_outages",
+      "gps_jamming",
+      "borders",
+      "graticule",
+      "day_night",
+      "crt_fx",
+    ];
+
+    function applyProperties(props) {
+      if (!props) return;
+
+      // Merge into pending buffer so values arriving before WASM finishes loading are replayed.
+      Object.assign(pendingProps, props);
+
+      if (!wasmApi) return;
+
+      if (props.style_theme !== undefined && typeof wasmApi.set_theme === "function") {
+        wasmApi.set_theme(String(props.style_theme.value));
+      }
+      if (props.projection !== undefined && typeof wasmApi.set_projection === "function") {
+        wasmApi.set_projection(String(props.projection.value));
+      }
+      if (props.layer_preset !== undefined && typeof wasmApi.set_preset === "function") {
+        wasmApi.set_preset(String(props.layer_preset.value));
+      }
+
+      if (typeof wasmApi.set_layer === "function") {
+        for (const key of LAYER_KEYS) {
+          if (props[key] !== undefined) {
+            wasmApi.set_layer(key, Boolean(props[key].value));
+          }
+        }
+      }
+
+      if (props.crt_intensity !== undefined && typeof wasmApi.set_crt_intensity === "function") {
+        wasmApi.set_crt_intensity(Number(props.crt_intensity.value));
+      }
+      if (props.bloom_strength !== undefined && typeof wasmApi.set_bloom === "function") {
+        wasmApi.set_bloom(Number(props.bloom_strength.value));
+      }
+      if (props.auto_rotate !== undefined && typeof wasmApi.set_auto_rotate === "function") {
+        wasmApi.set_auto_rotate(Boolean(props.auto_rotate.value));
+      }
+      if (props.show_hud !== undefined && typeof wasmApi.set_show_hud === "function") {
+        wasmApi.set_show_hud(Boolean(props.show_hud.value));
+      }
+      if (props.openwaters_api_key !== undefined && typeof wasmApi.set_openwaters_key === "function") {
+        wasmApi.set_openwaters_key(String(props.openwaters_api_key.value ?? ""));
+      }
+      if (props.aisstream_api_key !== undefined && typeof wasmApi.set_aisstream_key === "function") {
+        wasmApi.set_aisstream_key(String(props.aisstream_api_key.value ?? ""));
+      }
+      if (props.nasa_firms_key !== undefined && typeof wasmApi.set_nasa_firms_key === "function") {
+        wasmApi.set_nasa_firms_key(String(props.nasa_firms_key.value ?? ""));
+      }
+      if (props.acled_api_key !== undefined && typeof wasmApi.set_acled_key === "function") {
+        wasmApi.set_acled_key(String(props.acled_api_key.value ?? ""));
+      }
+      if (props.acled_email !== undefined && typeof wasmApi.set_acled_email === "function") {
+        wasmApi.set_acled_email(String(props.acled_email.value ?? ""));
+      }
+      if (props.argovis_api_key !== undefined && typeof wasmApi.set_argovis_key === "function") {
+        wasmApi.set_argovis_key(String(props.argovis_api_key.value ?? ""));
+      }
+      if (props.relay_url !== undefined && typeof wasmApi.set_relay_url === "function") {
+        wasmApi.set_relay_url(String(props.relay_url.value ?? ""));
+      }
+    }
+
+    // Wire Wallpaper Engine live property listener immediately (before WASM resolves).
+    window.wallpaperPropertyListener = {
+      applyUserProperties(properties) {
+        applyProperties(properties);
+      },
+    };
+
+    async function boot() {
+      let mod;
+      try {
+        mod = await import("./pkg/terra_mctl.js");
+      } catch (err) {
+        console.warn("TERRA-MCTL WASM package not found:", err);
+        showStatus(
+          "WASM bundle not found at ./pkg/terra_mctl.js",
+          "Build the web target first by running: powershell -ExecutionPolicy Bypass -File scripts/build_web.ps1",
+          true
+        );
+        return;
+      }
+
+      try {
+        if (typeof mod.default === "function") {
+          await mod.default();
+        }
+        wasmApi = mod;
+        // Replay any Wallpaper Engine properties delivered prior to WASM init.
+        applyProperties({ ...pendingProps });
+        hideStatus();
+      } catch (err) {
+        console.error("TERRA-MCTL failed to initialize:", err);
+        showStatus(
+          "Failed to initialize TERRA-MCTL WASM runtime",
+          String(err),
+          true
+        );
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
