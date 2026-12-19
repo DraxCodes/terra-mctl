@@ -130,15 +130,27 @@ pub struct LayerConfig {
     pub borders: bool,
     pub graticule: bool,
     pub day_night: bool,
+    pub map_labels: bool,
+    pub street_detail: bool,
     // Space
     pub satellites: bool,
+    pub sat_stations: bool,
+    pub sat_science: bool,
+    pub sat_military: bool,
+    pub sat_weather: bool,
+    pub sat_comms: bool,
+    pub sat_gnss: bool,
+    pub sat_earth_obs: bool,
     pub orbits: bool,
     pub aurora: bool,
     pub dsn_beams: bool,
     pub launches: bool,
     // Aviation & Maritime
     pub aircraft: bool,
+    pub military_aircraft: bool,
     pub ships: bool,
+    pub military_ships: bool,
+    pub fishing_ships: bool,
     pub shipping_lanes: bool,
     // Ocean Science
     pub ocean_buoys: bool,
@@ -149,10 +161,12 @@ pub struct LayerConfig {
     pub earthquakes: bool,
     pub lightning: bool,
     pub severe_weather: bool,
+    pub weather_stations: bool,
     // Disasters, Thermal, Conflict & OSINT
     pub disasters: bool,
     pub thermal_firms: bool,
     pub conflicts: bool,
+    pub news_events: bool,
     // Internet & Electronic Warfare
     pub submarine_cables: bool,
     pub landing_points: bool,
@@ -170,13 +184,25 @@ impl Default for LayerConfig {
             borders: true,
             graticule: true,
             day_night: true,
+            map_labels: true,
+            street_detail: false,
             satellites: true,
+            sat_stations: true,
+            sat_science: true,
+            sat_military: true,
+            sat_weather: true,
+            sat_comms: true,
+            sat_gnss: true,
+            sat_earth_obs: true,
             orbits: true,
             aurora: true,
             dsn_beams: true,
             launches: true,
             aircraft: true,
+            military_aircraft: true,
             ships: true,
+            military_ships: true,
+            fishing_ships: true,
             shipping_lanes: true,
             ocean_buoys: true,
             dart_tsunami: true,
@@ -185,9 +211,11 @@ impl Default for LayerConfig {
             earthquakes: true,
             lightning: true,
             severe_weather: true,
+            weather_stations: true,
             disasters: true,
             thermal_firms: true,
             conflicts: true,
+            news_events: true,
             submarine_cables: true,
             landing_points: true,
             internet_outages: true,
@@ -200,20 +228,33 @@ impl Default for LayerConfig {
 impl LayerConfig {
     pub fn apply_preset(&mut self, preset: LayerPreset) {
         let crt = self.crt_fx;
+        let street = self.street_detail;
         *self = Self {
             continents: true,
             coastlines: true,
             borders: true,
             graticule: true,
             day_night: true,
+            map_labels: true,
+            street_detail: street,
             crt_fx: crt,
             satellites: false,
+            sat_stations: true,
+            sat_science: true,
+            sat_military: true,
+            sat_weather: true,
+            sat_comms: true,
+            sat_gnss: true,
+            sat_earth_obs: true,
             orbits: false,
             aurora: false,
             dsn_beams: false,
             launches: false,
             aircraft: false,
+            military_aircraft: false,
             ships: false,
+            military_ships: false,
+            fishing_ships: false,
             shipping_lanes: false,
             ocean_buoys: false,
             dart_tsunami: false,
@@ -222,9 +263,11 @@ impl LayerConfig {
             earthquakes: false,
             lightning: false,
             severe_weather: false,
+            weather_stations: false,
             disasters: false,
             thermal_firms: false,
             conflicts: false,
+            news_events: false,
             submarine_cables: false,
             landing_points: false,
             internet_outages: false,
@@ -232,7 +275,7 @@ impl LayerConfig {
         };
         match preset {
             LayerPreset::AllLive => {
-                *self = Self { crt_fx: crt, ..Self::default() };
+                *self = Self { crt_fx: crt, street_detail: street, ..Self::default() };
             }
             LayerPreset::Orbital => {
                 self.satellites = true;
@@ -243,6 +286,8 @@ impl LayerConfig {
             }
             LayerPreset::OceanScience => {
                 self.ships = true;
+                self.military_ships = true;
+                self.fishing_ships = true;
                 self.shipping_lanes = true;
                 self.ocean_buoys = true;
                 self.dart_tsunami = true;
@@ -254,6 +299,7 @@ impl LayerConfig {
                 self.earthquakes = true;
                 self.lightning = true;
                 self.severe_weather = true;
+                self.weather_stations = true;
                 self.disasters = true;
                 self.aurora = true;
                 self.ocean_buoys = true;
@@ -266,7 +312,10 @@ impl LayerConfig {
                 self.gps_jamming = true;
                 self.shipping_lanes = true;
                 self.aircraft = true;
+                self.military_aircraft = true;
                 self.ships = true;
+                self.military_ships = true;
+                self.fishing_ships = true;
             }
             LayerPreset::MinimalGeo => {}
         }
@@ -279,13 +328,18 @@ impl LayerConfig {
             "borders" => self.borders = enabled,
             "graticule" => self.graticule = enabled,
             "day_night" => self.day_night = enabled,
+            "map_labels" | "labels" => self.map_labels = enabled,
+            "street_detail" | "streets" => self.street_detail = enabled,
             "satellites" => self.satellites = enabled,
             "orbits" => self.orbits = enabled,
             "aurora" => self.aurora = enabled,
             "dsn_beams" | "dsn" => self.dsn_beams = enabled,
             "launches" | "rockets" => self.launches = enabled,
             "aircraft" => self.aircraft = enabled,
+            "military_aircraft" | "mil_air" => self.military_aircraft = enabled,
             "ships" => self.ships = enabled,
+            "military_ships" | "mil_ships" => self.military_ships = enabled,
+            "fishing_ships" | "fishing" => self.fishing_ships = enabled,
             "shipping_lanes" => self.shipping_lanes = enabled,
             "ocean_buoys" | "buoys" => self.ocean_buoys = enabled,
             "dart_tsunami" | "dart" => self.dart_tsunami = enabled,
@@ -294,9 +348,11 @@ impl LayerConfig {
             "earthquakes" | "quakes" => self.earthquakes = enabled,
             "lightning" => self.lightning = enabled,
             "severe_weather" | "weather" => self.severe_weather = enabled,
+            "weather_stations" | "metar" => self.weather_stations = enabled,
             "disasters" | "eonet" | "gdacs" => self.disasters = enabled,
             "thermal_firms" | "firms" => self.thermal_firms = enabled,
             "conflicts" | "acled" => self.conflicts = enabled,
+            "news_events" | "news" => self.news_events = enabled,
             "submarine_cables" | "cables" => self.submarine_cables = enabled,
             "landing_points" | "ixp" => self.landing_points = enabled,
             "internet_outages" | "ioda" => self.internet_outages = enabled,

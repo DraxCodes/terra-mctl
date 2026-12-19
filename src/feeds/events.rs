@@ -117,6 +117,28 @@ pub struct GpsJamZone {
     pub good_count: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct NewsItem {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub source: String,
+    pub region_label: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub time_utc: DateTime<Utc>,
+    pub url: String,
+    pub is_military_related: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreetLabel {
+    pub name: String,
+    pub kind: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+}
+
 fn valid_lat_lon(lat: f64, lon: f64) -> bool {
     lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0
 }
@@ -1432,6 +1454,205 @@ pub fn parse_tsunami_atom_xml(xml: &str, center: &str) -> Vec<GlobalEvent> {
     out
 }
 
+pub fn bbc_world_rss_url(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/news/bbc", r.trim_end_matches('/'))
+    } else {
+        "https://feeds.bbci.co.uk/news/world/rss.xml".to_string()
+    }
+}
+
+pub fn aljazeera_rss_url(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/news/aljazeera", r.trim_end_matches('/'))
+    } else {
+        "https://www.aljazeera.com/xml/rss/all.xml".to_string()
+    }
+}
+
+pub fn photon_reverse_url(lat: f64, lon: f64, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/geo/streets?lat={lat:.4}&lon={lon:.4}", r.trim_end_matches('/'))
+    } else {
+        format!("https://photon.komoot.io/reverse?lon={lon:.4}&lat={lat:.4}&limit=10")
+    }
+}
+
+fn clean_xml_cdata(s: &str) -> String {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix("<![CDATA[")
+        .and_then(|x| x.strip_suffix("]]>"))
+        .unwrap_or(t);
+    strip_html_tags(inner)
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+/// Match headline/description against a global geopolitical & country gazetteer.
+fn geolocate_news_text(text: &str) -> Option<(&'static str, f64, f64)> {
+    let low = text.to_ascii_lowercase();
+    const GAZETTEER: &[(&str, &str, f64, f64)] = &[
+        ("ukraine", "Ukraine", 48.38, 31.17), ("kyiv", "Kyiv, Ukraine", 50.45, 30.52),
+        ("gaza", "Gaza", 31.50, 34.47), ("israel", "Israel", 31.05, 34.85),
+        ("lebanon", "Lebanon", 33.85, 35.86), ("syria", "Syria", 34.80, 39.00),
+        ("iran", "Iran", 32.43, 53.69), ("tehran", "Tehran, Iran", 35.69, 51.39),
+        ("yemen", "Yemen", 15.55, 48.52), ("red sea", "Red Sea", 20.0, 38.5),
+        ("sudan", "Sudan", 15.50, 32.56), ("taiwan", "Taiwan", 23.70, 120.96),
+        ("south china sea", "South China Sea", 14.5, 114.5), ("china", "China", 35.86, 104.20),
+        ("beijing", "Beijing, China", 39.90, 116.41), ("russia", "Russia", 55.76, 37.62),
+        ("moscow", "Moscow, Russia", 55.76, 37.62), ("north korea", "North Korea", 40.34, 127.51),
+        ("south korea", "South Korea", 37.57, 126.98), ("japan", "Japan", 36.20, 138.25),
+        ("tokyo", "Tokyo, Japan", 35.68, 139.65), ("india", "India", 20.59, 78.96),
+        ("pakistan", "Pakistan", 30.38, 69.35), ("afghanistan", "Afghanistan", 33.94, 67.71),
+        ("myanmar", "Myanmar", 21.91, 95.96), ("philippines", "Philippines", 12.88, 121.77),
+        ("indonesia", "Indonesia", -0.79, 113.92), ("australia", "Australia", -25.27, 133.78),
+        ("new zealand", "New Zealand", -40.90, 174.89), ("black sea", "Black Sea", 43.4, 34.3),
+        ("baltic sea", "Baltic Sea", 58.0, 20.0),
+        ("britain", "United Kingdom", 54.0, -2.0), ("uk ", "United Kingdom", 54.0, -2.0),
+        ("london", "London, UK", 51.51, -0.13), ("france", "France", 46.23, 2.21),
+        ("paris", "Paris, France", 48.86, 2.35), ("germany", "Germany", 51.17, 10.45),
+        ("berlin", "Berlin, Germany", 52.52, 13.41), ("italy", "Italy", 41.87, 12.57),
+        ("spain", "Spain", 40.46, -3.75), ("poland", "Poland", 51.92, 19.15),
+        ("turkey", "Turkey", 38.96, 35.24), ("greece", "Greece", 39.07, 21.82),
+        ("sweden", "Sweden", 60.13, 18.64), ("finland", "Finland", 61.92, 25.75),
+        ("norway", "Norway", 60.47, 8.47), ("egypt", "Egypt", 26.82, 30.80),
+        ("nigeria", "Nigeria", 9.08, 8.68), ("kenya", "Kenya", -0.02, 37.91),
+        ("ethiopia", "Ethiopia", 9.15, 40.49), ("south africa", "South Africa", -30.56, 22.94),
+        ("somalia", "Somalia", 5.15, 46.20), ("congo", "DR Congo", -4.04, 21.76),
+        ("united states", "United States", 38.91, -77.04), ("pentagon", "Pentagon, US", 38.87, -77.05),
+        ("washington", "Washington DC", 38.91, -77.04), ("new york", "New York, US", 40.71, -74.01),
+        ("california", "California, US", 36.78, -119.42), ("texas", "Texas, US", 31.97, -99.90),
+        ("canada", "Canada", 56.13, -106.35), ("mexico", "Mexico", 23.63, -102.55),
+        ("brazil", "Brazil", -14.24, -51.93), ("argentina", "Argentina", -38.42, -63.62),
+        ("venezuela", "Venezuela", 6.42, -66.59), ("colombia", "Colombia", 4.57, -74.30),
+        ("greenland", "Greenland", 71.71, -42.60), ("arctic", "Arctic", 78.0, 15.0),
+        ("nato", "NATO / Brussels", 50.85, 4.35),
+        ("baltic", "Baltic Sea", 57.5, 19.5), ("black sea", "Black Sea", 43.4, 34.2),
+        ("iraq", "Iraq", 33.22, 43.68), ("saudi", "Saudi Arabia", 23.89, 45.08),
+        ("qatar", "Qatar", 25.35, 51.18), ("uae", "UAE", 23.42, 53.85),
+    ];
+    for &(needle, label, lat, lon) in GAZETTEER {
+        if low.contains(needle) {
+            return Some((label, lat, lon));
+        }
+    }
+    None
+}
+
+/// Parse RSS 2.0 XML news items (BBC World, Al Jazeera) and correlate them geographically.
+pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut idx = 0usize;
+
+    while let Some(rel) = xml[cursor..].find("<item") {
+        let start = cursor + rel;
+        let Some(end_rel) = xml[start..].find("</item>") else { break };
+        let item = &xml[start..start + end_rel + "</item>".len()];
+        cursor = start + end_rel + "</item>".len();
+
+        let title = extract_xml_tag_text(item, "title")
+            .map(clean_xml_cdata)
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let summary = extract_xml_tag_text(item, "description")
+            .map(clean_xml_cdata)
+            .unwrap_or_default();
+        let combined = format!("{title} {summary}");
+        let Some((region, lat_deg, lon_deg)) = geolocate_news_text(&combined) else {
+            continue;
+        };
+        let url = extract_xml_tag_text(item, "link")
+            .map(clean_xml_cdata)
+            .unwrap_or_default();
+        let low = combined.to_ascii_lowercase();
+        let is_military_related = [
+            "military", "troop", "navy", "warship", "missile", "strike", "exercise", "drill",
+            "nato", "army", "air force", "drone", "carrier", "defense", "defence", "deployment",
+            "fighter jet", "artillery", "ceasefire", "soldier",
+        ]
+        .iter()
+        .any(|kw| low.contains(kw));
+
+        // Slight deterministic jitter so multiple headlines in the same country don't stack identically
+        idx += 1;
+        let j_lat = (((idx * 37) % 11) as f64 - 5.0) * 0.22;
+        let j_lon = (((idx * 53) % 11) as f64 - 5.0) * 0.28;
+
+        out.push(NewsItem {
+            id: format!("news_{source}_{idx}"),
+            title,
+            summary: summary.chars().take(240).collect(),
+            source: source.to_string(),
+            region_label: region.to_string(),
+            lat_deg: (lat_deg + j_lat).clamp(-85.0, 85.0),
+            lon_deg: (lon_deg + j_lon).clamp(-179.5, 179.5),
+            time_utc: Utc::now(),
+            url,
+            is_military_related,
+        });
+        if out.len() >= 18 {
+            break;
+        }
+    }
+    out
+}
+
+/// Parse Photon Komoot reverse-geocoder GeoJSON into local street/neighborhood labels.
+pub fn parse_photon_reverse_streets(json: &str) -> Vec<StreetLabel> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(feats) = root.get("features").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for f in feats {
+        let Some(coords) = f
+            .get("geometry")
+            .and_then(|g| g.get("coordinates"))
+            .and_then(|c| c.as_array())
+        else {
+            continue;
+        };
+        if coords.len() < 2 { continue; }
+        let lon_deg = coords[0].as_f64().unwrap_or(0.0);
+        let lat_deg = coords[1].as_f64().unwrap_or(0.0);
+        if !valid_lat_lon(lat_deg, lon_deg) { continue; }
+        let Some(p) = f.get("properties") else { continue };
+        let name = p
+            .get("street")
+            .or_else(|| p.get("name"))
+            .or_else(|| p.get("district"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(name) = name else { continue };
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let kind = p
+            .get("osm_value")
+            .or_else(|| p.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("street")
+            .to_string();
+        out.push(StreetLabel {
+            name: name.to_string(),
+            kind,
+            lat_deg,
+            lon_deg,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1536,5 +1757,38 @@ mod tests {
         let a = parse_acled_json(acled);
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].category, DisasterKind::Explosion);
+    }
+
+    #[test]
+    fn parses_geolocated_news_and_photon_streets() {
+        let rss = r#"<rss><channel>
+            <item>
+                <title><![CDATA[NATO naval exercise begins in Baltic Sea near Finland]]></title>
+                <description><![CDATA[Joint maritime drills with frigates and aircraft.]]></description>
+                <link>https://www.bbc.co.uk/news/world-europe-123</link>
+                <pubDate>Sat, 19 Dec 2026 12:00:00 GMT</pubDate>
+            </item>
+            <item>
+                <title>Trade talks open in Tokyo</title>
+                <description>Ministers discuss semiconductors.</description>
+                <link>https://www.bbc.co.uk/news/world-asia-456</link>
+                <pubDate>Sat, 19 Dec 2026 11:00:00 GMT</pubDate>
+            </item>
+        </channel></rss>"#;
+        let items = parse_geolocated_news_rss(rss, "BBC-WORLD");
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_military_related);
+        assert_eq!(items[0].region_label, "Baltic Sea");
+        assert!(!items[1].is_military_related);
+        assert_eq!(items[1].region_label, "Tokyo, Japan");
+
+        let photon = r#"{"features":[
+            {"geometry":{"coordinates":[-0.1276,51.5072]},"properties":{"street":"Whitehall","district":"Westminster","city":"London"}},
+            {"geometry":{"coordinates":[-0.1280,51.5080]},"properties":{"name":"Trafalgar Square","city":"London"}}
+        ]}"#;
+        let streets = parse_photon_reverse_streets(photon);
+        assert_eq!(streets.len(), 2);
+        assert_eq!(streets[0].name, "Whitehall");
+        assert_eq!(streets[1].name, "Trafalgar Square");
     }
 }

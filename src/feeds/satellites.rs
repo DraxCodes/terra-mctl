@@ -18,9 +18,13 @@ pub const HUBBLE_NORAD_ID: u64 = 20580;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SatelliteCategory {
     SpaceStation,
-    VisualBright,
-    NavigationGps,
+    Science,
+    Military,
     Weather,
+    Communications,
+    NavigationGps,
+    EarthObs,
+    VisualBright,
     Other,
 }
 
@@ -28,10 +32,40 @@ impl SatelliteCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::SpaceStation => "STATION",
-            Self::VisualBright => "OPTICAL/SCI",
-            Self::NavigationGps => "GNSS/GPS",
+            Self::Science => "SCIENCE",
+            Self::Military => "MILITARY",
             Self::Weather => "WEATHER",
+            Self::Communications => "COMMS",
+            Self::NavigationGps => "GNSS/GPS",
+            Self::EarthObs => "EARTH OBS",
+            Self::VisualBright => "OPTICAL",
             Self::Other => "ACTIVE",
+        }
+    }
+
+    pub fn color_code(self) -> f32 {
+        match self {
+            Self::SpaceStation => 1.0,
+            Self::Science => 2.0,
+            Self::Military => 3.0,
+            Self::Weather => 4.0,
+            Self::Communications => 5.0,
+            Self::NavigationGps => 6.0,
+            Self::EarthObs => 7.0,
+            Self::VisualBright | Self::Other => 0.0,
+        }
+    }
+
+    pub fn is_enabled(self, layers: &crate::config::LayerConfig) -> bool {
+        match self {
+            Self::SpaceStation => layers.sat_stations,
+            Self::Science => layers.sat_science,
+            Self::Military => layers.sat_military,
+            Self::Weather => layers.sat_weather,
+            Self::Communications => layers.sat_comms,
+            Self::NavigationGps => layers.sat_gnss,
+            Self::EarthObs => layers.sat_earth_obs,
+            Self::VisualBright | Self::Other => layers.sat_stations || layers.sat_science,
         }
     }
 }
@@ -271,10 +305,14 @@ pub fn merge_satellites(existing: &mut Vec<TrackedSatellite>, incoming: Vec<Trac
         _ => (
             match s.category {
                 SatelliteCategory::SpaceStation => 1,
-                SatelliteCategory::VisualBright => 2,
-                SatelliteCategory::Weather => 3,
-                SatelliteCategory::NavigationGps => 4,
-                SatelliteCategory::Other => 5,
+                SatelliteCategory::Military => 2,
+                SatelliteCategory::Science => 3,
+                SatelliteCategory::Weather => 4,
+                SatelliteCategory::EarthObs => 5,
+                SatelliteCategory::NavigationGps => 6,
+                SatelliteCategory::Communications => 7,
+                SatelliteCategory::VisualBright => 8,
+                SatelliteCategory::Other => 9,
             },
             s.norad_id,
         ),
@@ -284,9 +322,14 @@ pub fn merge_satellites(existing: &mut Vec<TrackedSatellite>, incoming: Vec<Trac
 
 pub const CELESTRAK_GROUPS: &[(&str, SatelliteCategory)] = &[
     ("stations", SatelliteCategory::SpaceStation),
-    ("visual", SatelliteCategory::VisualBright),
+    ("science", SatelliteCategory::Science),
+    ("military", SatelliteCategory::Military),
     ("weather", SatelliteCategory::Weather),
     ("gps-ops", SatelliteCategory::NavigationGps),
+    ("galileo", SatelliteCategory::NavigationGps),
+    ("resource", SatelliteCategory::EarthObs),
+    ("iridium-NEXT", SatelliteCategory::Communications),
+    ("visual", SatelliteCategory::VisualBright),
 ];
 
 pub fn celestrak_url(group: &str, relay_url: Option<&str>) -> String {

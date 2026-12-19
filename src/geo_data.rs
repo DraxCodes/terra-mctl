@@ -65,6 +65,27 @@ pub struct CableInfo {
     pub name: String,
     pub anchor_lat: f64,
     pub anchor_lon: f64,
+    pub pos_globe: [f32; 3],
+    pub pos_flat: [f32; 2],
+    pub length_km: f32,
+    pub capacity_tbps: f32,
+    pub fiber_pairs: u8,
+    pub rfs_year: u16,
+    pub owners: &'static str,
+    pub redundancy_peers: u16,
+    pub is_capacity_known: bool,
+    pub capacity_norm: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MapLabel {
+    pub name: &'static str,
+    pub lat: f64,
+    pub lon: f64,
+    pub pos_globe: [f32; 3],
+    pub pos_flat: [f32; 2],
+    /// 0 = Country, 1 = Major World Capital / Megacity, 2 = Regional City
+    pub tier: u8,
 }
 
 pub struct GeoDataset {
@@ -79,6 +100,7 @@ pub struct GeoDataset {
     pub cable_vertices: Vec<LineVertex>,
     pub landing_stations: Vec<LandingStation>,
     pub cables: Vec<CableInfo>,
+    pub map_labels: Vec<MapLabel>,
 }
 
 impl GeoDataset {
@@ -91,9 +113,10 @@ impl GeoDataset {
         let shipping_lane_vertices = build_shipping_lanes();
         let (cable_vertices, cables) = build_submarine_cables(CABLES_GEOJSON);
         let landing_stations = build_landing_stations(LANDING_POINTS_GEOJSON);
+        let map_labels = build_map_labels();
 
         log::info!(
-            "GeoDataset ready: ocean_tris={}, land_tris={}, coast_segs={}, border_segs={}, cable_segs={}, cables={}, stations={}",
+            "GeoDataset ready: ocean_tris={}, land_tris={}, coast_segs={}, border_segs={}, cable_segs={}, cables={}, stations={}, labels={}",
             ocean_indices.len() / 3,
             land_indices.len() / 3,
             coastline_vertices.len() / 2,
@@ -101,6 +124,7 @@ impl GeoDataset {
             cable_vertices.len() / 2,
             cables.len(),
             landing_stations.len(),
+            map_labels.len(),
         );
 
         Self {
@@ -115,6 +139,7 @@ impl GeoDataset {
             cable_vertices,
             landing_stations,
             cables,
+            map_labels,
         }
     }
 }
@@ -336,9 +361,90 @@ fn build_geojson_lines(bytes: &[u8], kind: u32, alt_m: f64) -> Vec<LineVertex> {
     out
 }
 
+/// Curated public design-capacity specs `(capacity_tbps, fiber_pairs, rfs_year, owners)` for major global trunks.
+fn lookup_known_cable_spec(name: &str) -> Option<(f32, u8, u16, &'static str)> {
+    let n = name.to_ascii_lowercase();
+    let spec = if n.contains("amitie") || n.contains("amitié") {
+        (400.0, 16, 2023, "Meta, Microsoft, Amazon, Orange, Vodafone")
+    } else if n.contains("grace hopper") {
+        (340.0, 16, 2022, "Google")
+    } else if n.contains("bifrost") {
+        (260.0, 12, 2025, "Meta, Keppel, Telin")
+    } else if n.contains("echo") && !n.contains("echoes") {
+        (144.0, 12, 2023, "Google, Meta")
+    } else if n.contains("dunant") {
+        (250.0, 12, 2021, "Google, Orange")
+    } else if n.contains("marea") {
+        (200.0, 8, 2018, "Microsoft, Meta, Telxius")
+    } else if n.contains("peace cable") || n == "peace" {
+        (192.0, 12, 2022, "PEACE Cable International (Hengtong)")
+    } else if n.contains("2africa") {
+        (180.0, 16, 2024, "Meta, China Mobile, MTN, Orange, STC, Vodafone")
+    } else if n.contains("equiano") {
+        (144.0, 12, 2023, "Google")
+    } else if n.contains("plcn") || n.contains("pacific light") {
+        (144.0, 6, 2022, "Google, Meta")
+    } else if n.contains("sea-me-we 6") {
+        (126.0, 10, 2025, "Singtel, Orange, Microsoft, Bharti Airtel, Telin")
+    } else if n.contains("havfrue") || n.contains("aec-2") {
+        (108.0, 6, 2020, "Google, Meta, Aqua Comms, Bulk")
+    } else if n.contains("ellalink") {
+        (100.0, 4, 2021, "EllaLink Consortium")
+    } else if n.contains("curie") {
+        (72.0, 4, 2019, "Google")
+    } else if n.contains("monet") {
+        (64.0, 6, 2017, "Google, Algar, Antel, Angola Cables")
+    } else if n.contains("faster") {
+        (60.0, 6, 2016, "Google, KDDI, Singtel, China Mobile, Global Transit")
+    } else if n.contains("jupiter") {
+        (60.0, 5, 2020, "Amazon, Meta, NTT, PCCW, PLDT, SoftBank")
+    } else if n.contains("aae-1") {
+        (40.0, 5, 2017, "AAE-1 Consortium (19 Global Carriers)")
+    } else if n.contains("sea-me-we 5") {
+        (38.0, 3, 2016, "SEA-ME-WE 5 Consortium")
+    } else if n.contains("apollo") {
+        (32.0, 4, 2003, "Vodafone")
+    } else if n.contains("hibernia") || n.contains("aec-1") {
+        (60.0, 6, 2015, "GTT / Aqua Comms")
+    } else if n.contains("southern cross next") {
+        (72.0, 4, 2022, "Spark NZ, Telstra, Singtel Optus, Verizon")
+    } else if n.contains("indigo") {
+        (36.0, 2, 2019, "Google, AARNet, Indosat, Singtel, SubPartners, Telstra")
+    } else if n.contains("sjc2") {
+        (144.0, 8, 2024, "China Mobile, Meta, KDDI, Singtel, Chunghwa")
+    } else if n.contains("firmina") {
+        (180.0, 12, 2024, "Google")
+    } else {
+        return None;
+    };
+    Some(spec)
+}
+
+fn estimate_linestring_km(pts: &[Value]) -> f32 {
+    let mut km = 0.0_f64;
+    let mut prev: Option<(f64, f64)> = None;
+    for pt in pts {
+        let Some(arr) = pt.as_array() else { continue };
+        if arr.len() < 2 { continue; }
+        let lon = arr[0].as_f64().unwrap_or(0.0);
+        let lat = arr[1].as_f64().unwrap_or(0.0);
+        if let Some((plon, plat)) = prev {
+            if (lon - plon).abs() < 170.0 {
+                let dlat = (lat - plat).to_radians();
+                let dlon = (lon - plon).to_radians();
+                let a = (dlat * 0.5).sin().powi(2)
+                    + plat.to_radians().cos() * lat.to_radians().cos() * (dlon * 0.5).sin().powi(2);
+                km += 2.0 * 6371.0 * a.sqrt().min(1.0).asin();
+            }
+        }
+        prev = Some((lon, lat));
+    }
+    km as f32
+}
+
 fn build_submarine_cables(bytes: &[u8]) -> (Vec<LineVertex>, Vec<CableInfo>) {
     let mut out = Vec::with_capacity(80_000);
-    let mut infos = Vec::with_capacity(700);
+    let mut infos = Vec::with_capacity(750);
     let Ok(root) = serde_json::from_slice::<Value>(bytes) else {
         return (out, infos);
     };
@@ -346,8 +452,7 @@ fn build_submarine_cables(bytes: &[u8]) -> (Vec<LineVertex>, Vec<CableInfo>) {
         return (out, infos);
     };
 
-    for (idx, feat) in features.iter().enumerate() {
-        let seed = ((idx as f32 * 0.381_966) % 1.0).abs();
+    for feat in features {
         let props = feat.get("properties");
         let name = props
             .and_then(|p| p.get("name"))
@@ -355,35 +460,162 @@ fn build_submarine_cables(bytes: &[u8]) -> (Vec<LineVertex>, Vec<CableInfo>) {
             .unwrap_or("Submarine Fiber System")
             .to_string();
 
-        if let Some(anchor) = props.and_then(|p| p.get("coordinates")).and_then(|v| v.as_array()) {
-            if anchor.len() >= 2 {
-                infos.push(CableInfo {
-                    name,
-                    anchor_lon: anchor[0].as_f64().unwrap_or(0.0),
-                    anchor_lat: anchor[1].as_f64().unwrap_or(0.0),
-                });
-            }
-        }
-
         let Some(geom) = feat.get("geometry") else { continue };
         let gtype = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let Some(coords) = geom.get("coordinates").and_then(|v| v.as_array()) else {
             continue;
         };
+
+        let length_km = match gtype {
+            "LineString" => estimate_linestring_km(coords),
+            "MultiLineString" => coords
+                .iter()
+                .filter_map(|l| l.as_array())
+                .map(|a| estimate_linestring_km(a))
+                .sum(),
+            _ => 0.0,
+        };
+
+        let (capacity_tbps, fiber_pairs, rfs_year, owners, is_known) =
+            if let Some((cap, fp, yr, own)) = lookup_known_cable_spec(&name) {
+                (cap, fp, yr, own, true)
+            } else if length_km > 6_000.0 {
+                (48.0, 6, 2019, "International Consortium (Inferred Trunk)", false)
+            } else if length_km > 1_500.0 {
+                (24.0, 4, 2017, "Regional Subsea Consortium (Inferred)", false)
+            } else {
+                (8.0, 2, 2015, "Domestic / Coastal Fiber Link (Inferred)", false)
+            };
+
+        // Normalized capacity (0.12..1.0) drives optical pulse speed & luminance in lines.wgsl!
+        let capacity_norm = ((capacity_tbps.ln() - 1.5) / 4.5).clamp(0.12, 1.0);
+
+        if let Some(anchor) = props.and_then(|p| p.get("coordinates")).and_then(|v| v.as_array()) {
+            if anchor.len() >= 2 {
+                let alon = anchor[0].as_f64().unwrap_or(0.0);
+                let alat = anchor[1].as_f64().unwrap_or(0.0);
+                infos.push(CableInfo {
+                    name,
+                    anchor_lon: alon,
+                    anchor_lat: alat,
+                    pos_globe: geodetic_to_world_vec3(alat, alon, 4_300.0).to_array(),
+                    pos_flat: geodetic_to_flat_vec2(alat, alon).to_array(),
+                    length_km,
+                    capacity_tbps,
+                    fiber_pairs,
+                    rfs_year,
+                    owners,
+                    redundancy_peers: 0,
+                    is_capacity_known: is_known,
+                    capacity_norm,
+                });
+            }
+        }
+
         // Lift submarine cables slightly (900m) for crisp visibility over ocean/coast at planetary scale
         match gtype {
-            "LineString" => push_linestring(coords, 5, 900.0, seed, &mut out),
+            "LineString" => push_linestring(coords, 5, 900.0, capacity_norm, &mut out),
             "MultiLineString" => {
                 for line in coords {
                     if let Some(arr) = line.as_array() {
-                        push_linestring(arr, 5, 900.0, seed, &mut out);
+                        push_linestring(arr, 5, 900.0, capacity_norm, &mut out);
                     }
                 }
             }
             _ => {}
         }
     }
+
+    // Infer corridor redundancy / fallback peer count (cables anchored within ~3.5° of each other)
+    let len = infos.len();
+    for i in 0..len {
+        let (la, lo) = (infos[i].anchor_lat, infos[i].anchor_lon);
+        let mut peers = 0u16;
+        for j in 0..len {
+            if i == j { continue; }
+            if (infos[j].anchor_lat - la).abs() < 3.5 && (infos[j].anchor_lon - lo).abs() < 4.5 {
+                peers = peers.saturating_add(1);
+            }
+        }
+        infos[i].redundancy_peers = peers;
+    }
+
     (out, infos)
+}
+
+fn build_map_labels() -> Vec<MapLabel> {
+    let entries: &[(&str, f64, f64, u8)] = &[
+        // Tier 0: Major Sovereign Countries (clean overview cartography)
+        ("UNITED STATES", 39.5, -98.5, 0), ("CANADA", 58.0, -106.0, 0), ("MEXICO", 23.6, -102.5, 0),
+        ("BRAZIL", -11.5, -51.9, 0), ("ARGENTINA", -35.5, -64.0, 0), ("CHILE", -31.0, -71.0, 0),
+        ("COLOMBIA", 4.5, -74.0, 0), ("PERU", -9.2, -75.0, 0), ("VENEZUELA", 6.5, -66.5, 0),
+        ("GREENLAND", 72.0, -42.0, 0), ("UNITED KINGDOM", 54.5, -2.5, 0), ("IRELAND", 53.3, -8.2, 0),
+        ("FRANCE", 46.6, 2.2, 0), ("SPAIN", 40.3, -3.7, 0), ("PORTUGAL", 39.5, -8.1, 0),
+        ("GERMANY", 51.2, 10.4, 0), ("ITALY", 42.5, 12.6, 0), ("POLAND", 52.0, 19.3, 0),
+        ("UKRAINE", 49.0, 31.4, 0), ("NORWAY", 61.5, 8.5, 0), ("SWEDEN", 62.0, 16.0, 0),
+        ("FINLAND", 63.0, 26.0, 0), ("ICELAND", 64.9, -18.8, 0), ("TURKEY", 39.0, 35.2, 0),
+        ("GREECE", 39.0, 22.0, 0), ("ROMANIA", 45.9, 25.0, 0), ("RUSSIA", 62.0, 96.0, 0),
+        ("KAZAKHSTAN", 48.0, 67.0, 0), ("CHINA", 35.8, 104.2, 0), ("MONGOLIA", 46.8, 103.8, 0),
+        ("INDIA", 21.5, 79.0, 0), ("PAKISTAN", 30.4, 69.3, 0), ("IRAN", 32.4, 53.7, 0),
+        ("IRAQ", 33.2, 43.7, 0), ("SAUDI ARABIA", 24.0, 45.0, 0), ("EGYPT", 26.8, 30.8, 0),
+        ("LIBYA", 27.0, 17.2, 0), ("ALGERIA", 28.0, 2.6, 0), ("MOROCCO", 31.8, -7.1, 0),
+        ("NIGERIA", 9.1, 8.7, 0), ("ETHIOPIA", 9.1, 40.5, 0), ("KENYA", 0.2, 37.9, 0),
+        ("DR CONGO", -3.0, 23.0, 0), ("ANGOLA", -11.2, 17.9, 0), ("SOUTH AFRICA", -29.0, 24.5, 0),
+        ("MADAGASCAR", -19.0, 46.8, 0), ("SUDAN", 15.5, 30.2, 0), ("SOMALIA", 5.2, 46.2, 0),
+        ("YEMEN", 15.6, 48.5, 0), ("OMAN", 21.5, 56.0, 0), ("AFGHANISTAN", 33.9, 67.7, 0),
+        ("THAILAND", 15.8, 101.0, 0), ("VIETNAM", 15.8, 107.8, 0), ("MYANMAR", 21.5, 96.0, 0),
+        ("INDONESIA", -2.0, 117.0, 0), ("MALAYSIA", 4.2, 102.0, 0), ("PHILIPPINES", 12.8, 122.0, 0),
+        ("JAPAN", 36.2, 138.2, 0), ("SOUTH KOREA", 36.5, 127.8, 0), ("NORTH KOREA", 40.3, 127.5, 0),
+        ("TAIWAN", 23.7, 121.0, 0), ("AUSTRALIA", -25.3, 134.0, 0), ("NEW ZEALAND", -41.5, 173.0, 0),
+        ("PAPUA NEW GUINEA", -6.3, 144.0, 0),
+        // Tier 1: Global Megacities & Capitals
+        ("LONDON", 51.5074, -0.1278, 1), ("NEW YORK", 40.7128, -74.0060, 1),
+        ("WASHINGTON DC", 38.9072, -77.0369, 1), ("LOS ANGELES", 34.0522, -118.2437, 1),
+        ("CHICAGO", 41.8781, -87.6298, 1), ("SAN FRANCISCO", 37.7749, -122.4194, 1),
+        ("TORONTO", 43.6532, -79.3832, 1), ("MEXICO CITY", 19.4326, -99.1332, 1),
+        ("SAO PAULO", -23.5505, -46.6333, 1), ("BUENOS AIRES", -34.6037, -58.3816, 1),
+        ("PARIS", 48.8566, 2.3522, 1), ("BERLIN", 52.5200, 13.4050, 1),
+        ("MADRID", 40.4168, -3.7038, 1), ("ROME", 41.9028, 12.4964, 1),
+        ("AMSTERDAM", 52.3676, 4.9041, 1), ("FRANKFURT", 50.1109, 8.6821, 1),
+        ("KYIV", 50.4501, 30.5234, 1), ("MOSCOW", 55.7558, 37.6173, 1),
+        ("ISTANBUL", 41.0082, 28.9784, 1), ("CAIRO", 30.0444, 31.2357, 1),
+        ("DUBAI", 25.2048, 55.2708, 1), ("RIYADH", 24.7136, 46.6753, 1),
+        ("TEHRAN", 35.6892, 51.3890, 1), ("MUMBAI", 19.0760, 72.8777, 1),
+        ("NEW DELHI", 28.6139, 77.2090, 1), ("SINGAPORE", 1.3521, 103.8198, 1),
+        ("BANGKOK", 13.7563, 100.5018, 1), ("HONG KONG", 22.3193, 114.1694, 1),
+        ("BEIJING", 39.9042, 116.4074, 1), ("SHANGHAI", 31.2304, 121.4737, 1),
+        ("TAIPEI", 25.0330, 121.5654, 1), ("SEOUL", 37.5665, 126.9780, 1),
+        ("TOKYO", 35.6762, 139.6503, 1), ("SYDNEY", -33.8688, 151.2093, 1),
+        ("AUCKLAND", -36.8485, 174.7633, 1), ("JOHANNESBURG", -26.2041, 28.0473, 1),
+        ("LAGOS", 6.5244, 3.3792, 1), ("NAIROBI", -1.2921, 36.8219, 1),
+        // Tier 2: Regional Hubs
+        ("MIAMI", 25.7617, -80.1918, 2), ("SEATTLE", 47.6062, -122.3321, 2),
+        ("HOUSTON", 29.7604, -95.3698, 2), ("DENVER", 39.7392, -104.9903, 2),
+        ("VANCOUVER", 49.2827, -123.1207, 2), ("BOGOTA", 4.7110, -74.0721, 2),
+        ("LIMA", -12.0464, -77.0428, 2), ("SANTIAGO", -33.4489, -70.6693, 2),
+        ("LISBON", 38.7223, -9.1393, 2), ("DUBLIN", 53.3498, -6.2603, 2),
+        ("STOCKHOLM", 59.3293, 18.0686, 2), ("OSLO", 59.9139, 10.7522, 2),
+        ("HELSINKI", 60.1699, 24.9384, 2), ("WARSAW", 52.2297, 21.0122, 2),
+        ("ATHENS", 37.9838, 23.7275, 2), ("TEL AVIV", 32.0853, 34.7818, 2),
+        ("DOHA", 25.2854, 51.5310, 2), ("BENGALURU", 12.9716, 77.5946, 2),
+        ("JAKARTA", -6.2088, 106.8456, 2), ("MANILA", 14.5995, 120.9842, 2),
+        ("OSAKA", 34.6937, 135.5023, 2), ("MELBOURNE", -37.8136, 144.9631, 2),
+        ("PERTH", -31.9505, 115.8605, 2), ("CAPE TOWN", -33.9249, 18.4241, 2),
+        ("HONOLULU", 21.3069, -157.8583, 2), ("ANCHORAGE", 61.2181, -149.9003, 2),
+        ("REYKJAVIK", 64.1466, -21.9426, 2),
+    ];
+
+    entries
+        .iter()
+        .map(|&(name, lat, lon, tier)| MapLabel {
+            name,
+            lat,
+            lon,
+            pos_globe: geodetic_to_world_vec3(lat, lon, 4_500.0).to_array(),
+            pos_flat: geodetic_to_flat_vec2(lat, lon).to_array(),
+            tier,
+        })
+        .collect()
 }
 
 fn push_linestring(
@@ -680,4 +912,19 @@ fn push_seg(
         kind,
         seed,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_enriched_cables_and_progressive_map_labels() {
+        let geo = GeoDataset::build_embedded();
+        assert!(geo.cables.len() > 100);
+        assert!(geo.cables.iter().any(|c| c.is_capacity_known && c.capacity_tbps >= 100.0));
+        assert!(geo.cables.iter().all(|c| c.capacity_tbps > 0.0 && c.capacity_norm > 0.0));
+        assert!(geo.map_labels.iter().any(|l| l.tier == 0));
+        assert!(geo.map_labels.iter().any(|l| l.tier == 1));
+    }
 }

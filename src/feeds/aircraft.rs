@@ -1,5 +1,6 @@
-//! Real-time ADS-B aircraft tracking from OpenSky Network & ADSB.lol
-//! with smooth WGS-84 geodesic dead-reckoning between API refreshes.
+//! Real-time ADS-B aircraft tracking (OpenSky Network & ADSB.lol),
+//! live breadcrumb flight trails, military vs. civil classification,
+//! HexDB public aircraft/route/airport enrichment, and ICAO type capacity lookup.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -11,6 +12,11 @@ pub struct Aircraft {
     pub icao24: String,
     pub callsign: String,
     pub origin_country: String,
+    pub registration: String,
+    pub aircraft_type: String,
+    pub emitter_category: String,
+    pub emergency: String,
+    pub is_military: bool,
     pub lat_deg: f64,
     pub lon_deg: f64,
     pub alt_m: f64,
@@ -21,6 +27,35 @@ pub struct Aircraft {
     pub on_ground: bool,
     pub updated_utc: DateTime<Utc>,
     pub source: &'static str,
+    /// Recent recorded live track points `(lat_deg, lon_deg, alt_m)` for selected flight path rendering
+    pub trail: Vec<(f64, f64, f64)>,
+}
+
+/// On-demand public enrichment for a selected aircraft (HexDB aircraft + route + airport coordinates).
+#[derive(Debug, Clone, Default)]
+pub struct AircraftEnrichment {
+    pub icao24: String,
+    pub registration: String,
+    pub manufacturer: String,
+    pub model: String,
+    pub icao_type: String,
+    pub owner_operator: String,
+    pub route_str: String,
+    pub origin_icao: String,
+    pub origin_name: String,
+    pub origin_lat_lon: Option<(f64, f64)>,
+    pub dest_icao: String,
+    pub dest_name: String,
+    pub dest_lat_lon: Option<(f64, f64)>,
+    pub loading: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AircraftTypeSpec {
+    pub model: &'static str,
+    pub role: &'static str,
+    pub pax_estimate: &'static str,
+    pub is_military: bool,
 }
 
 impl Aircraft {
@@ -41,6 +76,128 @@ impl Aircraft {
         let alt = (self.alt_m + self.vertical_rate_mps * dt_clamped).clamp(100.0, 22_000.0);
         (lat, lon, alt)
     }
+
+    /// Merge historical trail from previous snapshot and append current position if moved significantly.
+    pub fn carry_trail_from(&mut self, prev: &Aircraft) {
+        self.trail = prev.trail.clone();
+        if self.aircraft_type.is_empty() && !prev.aircraft_type.is_empty() {
+            self.aircraft_type = prev.aircraft_type.clone();
+        }
+        if self.registration.is_empty() && !prev.registration.is_empty() {
+            self.registration = prev.registration.clone();
+        }
+        if prev.is_military {
+            self.is_military = true;
+        }
+        let should_push = match self.trail.last() {
+            Some(&(plat, plon, _)) => {
+                (plat - self.lat_deg).abs() > 0.015 || (plon - self.lon_deg).abs() > 0.015
+            }
+            None => true,
+        };
+        if should_push {
+            self.trail.push((self.lat_deg, self.lon_deg, self.alt_m));
+            if self.trail.len() > 48 {
+                let excess = self.trail.len() - 48;
+                self.trail.drain(0..excess);
+            }
+        }
+    }
+}
+
+/// Curated public ICAO aircraft type specification table (model, role, typical seating capacity, military flag).
+pub fn lookup_aircraft_spec(icao_type: &str) -> Option<AircraftTypeSpec> {
+    let t = icao_type.trim().to_ascii_uppercase();
+    let spec = match t.as_str() {
+        // Commercial Narrowbody
+        "B737" | "B73G" => AircraftTypeSpec { model: "Boeing 737-700", role: "Commercial Airliner", pax_estimate: "126–149 pax", is_military: false },
+        "B738" => AircraftTypeSpec { model: "Boeing 737-800", role: "Commercial Airliner", pax_estimate: "162–189 pax", is_military: false },
+        "B739" => AircraftTypeSpec { model: "Boeing 737-900ER", role: "Commercial Airliner", pax_estimate: "178–215 pax", is_military: false },
+        "B38M" => AircraftTypeSpec { model: "Boeing 737 MAX 8", role: "Commercial Airliner", pax_estimate: "162–210 pax", is_military: false },
+        "B39M" => AircraftTypeSpec { model: "Boeing 737 MAX 9", role: "Commercial Airliner", pax_estimate: "178–220 pax", is_military: false },
+        "A319" | "A19N" => AircraftTypeSpec { model: "Airbus A319", role: "Commercial Airliner", pax_estimate: "124–156 pax", is_military: false },
+        "A320" => AircraftTypeSpec { model: "Airbus A320", role: "Commercial Airliner", pax_estimate: "150–186 pax", is_military: false },
+        "A20N" => AircraftTypeSpec { model: "Airbus A320neo", role: "Commercial Airliner", pax_estimate: "150–194 pax", is_military: false },
+        "A321" => AircraftTypeSpec { model: "Airbus A321", role: "Commercial Airliner", pax_estimate: "185–220 pax", is_military: false },
+        "A21N" => AircraftTypeSpec { model: "Airbus A321neo", role: "Commercial Airliner", pax_estimate: "185–244 pax", is_military: false },
+        "BCS1" | "A221" => AircraftTypeSpec { model: "Airbus A220-100", role: "Commercial Airliner", pax_estimate: "100–135 pax", is_military: false },
+        "BCS3" | "A223" => AircraftTypeSpec { model: "Airbus A220-300", role: "Commercial Airliner", pax_estimate: "120–160 pax", is_military: false },
+        "B752" => AircraftTypeSpec { model: "Boeing 757-200", role: "Commercial / Cargo", pax_estimate: "200–239 pax", is_military: false },
+        // Commercial Widebody
+        "B763" => AircraftTypeSpec { model: "Boeing 767-300", role: "Widebody / Freighter", pax_estimate: "218–290 pax", is_military: false },
+        "B772" => AircraftTypeSpec { model: "Boeing 777-200ER", role: "Long-Haul Widebody", pax_estimate: "305–380 pax", is_military: false },
+        "B77W" => AircraftTypeSpec { model: "Boeing 777-300ER", role: "Long-Haul Widebody", pax_estimate: "350–400 pax", is_military: false },
+        "B77L" => AircraftTypeSpec { model: "Boeing 777-200LR / F", role: "Long-Haul / Freighter", pax_estimate: "301 pax / Cargo", is_military: false },
+        "B788" => AircraftTypeSpec { model: "Boeing 787-8 Dreamliner", role: "Long-Haul Widebody", pax_estimate: "242–290 pax", is_military: false },
+        "B789" => AircraftTypeSpec { model: "Boeing 787-9 Dreamliner", role: "Long-Haul Widebody", pax_estimate: "280–330 pax", is_military: false },
+        "B78X" => AircraftTypeSpec { model: "Boeing 787-10 Dreamliner", role: "Long-Haul Widebody", pax_estimate: "330–360 pax", is_military: false },
+        "B744" => AircraftTypeSpec { model: "Boeing 747-400", role: "Heavy Widebody / Freighter", pax_estimate: "380–416 pax / Cargo", is_military: false },
+        "B748" => AircraftTypeSpec { model: "Boeing 747-8", role: "Heavy Widebody / Freighter", pax_estimate: "364–467 pax / Cargo", is_military: false },
+        "A332" => AircraftTypeSpec { model: "Airbus A330-200", role: "Long-Haul Widebody", pax_estimate: "247–293 pax", is_military: false },
+        "A333" => AircraftTypeSpec { model: "Airbus A330-300", role: "Long-Haul Widebody", pax_estimate: "277–335 pax", is_military: false },
+        "A339" => AircraftTypeSpec { model: "Airbus A330-900neo", role: "Long-Haul Widebody", pax_estimate: "287–360 pax", is_military: false },
+        "A343" | "A346" => AircraftTypeSpec { model: "Airbus A340", role: "Long-Haul Widebody", pax_estimate: "295–380 pax", is_military: false },
+        "A359" => AircraftTypeSpec { model: "Airbus A350-900", role: "Long-Haul Widebody", pax_estimate: "300–350 pax", is_military: false },
+        "A35K" => AircraftTypeSpec { model: "Airbus A350-1000", role: "Long-Haul Widebody", pax_estimate: "350–410 pax", is_military: false },
+        "A388" => AircraftTypeSpec { model: "Airbus A380-800", role: "Superjumbo Widebody", pax_estimate: "500–615 pax", is_military: false },
+        // Regional & Business
+        "E170" | "E75L" | "E75S" => AircraftTypeSpec { model: "Embraer E175", role: "Regional Jet", pax_estimate: "70–88 pax", is_military: false },
+        "E190" | "E195" | "E290" | "E295" => AircraftTypeSpec { model: "Embraer E190/195", role: "Regional Jet", pax_estimate: "96–132 pax", is_military: false },
+        "CRJ2" | "CRJ7" | "CRJ9" | "CRJX" => AircraftTypeSpec { model: "Bombardier CRJ Series", role: "Regional Jet", pax_estimate: "50–100 pax", is_military: false },
+        "DH8D" => AircraftTypeSpec { model: "De Havilland Dash 8 Q400", role: "Regional Turboprop", pax_estimate: "74–86 pax", is_military: false },
+        "AT72" | "AT75" | "AT76" => AircraftTypeSpec { model: "ATR 72", role: "Regional Turboprop", pax_estimate: "68–78 pax", is_military: false },
+        "GLF5" | "GLF6" | "G650" | "GLEX" | "GL7T" => AircraftTypeSpec { model: "Long-Range Business Jet", role: "Private / Executive", pax_estimate: "12–19 pax", is_military: false },
+        "C56X" | "C680" | "CL35" | "CL60" | "PC12" | "BE20" => AircraftTypeSpec { model: "Business / Utility Aircraft", role: "Private / Charter", pax_estimate: "6–12 pax", is_military: false },
+        "C172" | "C182" | "SR22" | "PA28" => AircraftTypeSpec { model: "Light Single-Engine Aircraft", role: "General Aviation", pax_estimate: "2–4 pax", is_military: false },
+        // Military Transport, Tankers, ISR, Fighters, Helicopters
+        "C17" => AircraftTypeSpec { model: "Boeing C-17 Globemaster III", role: "Military Strategic Airlifter", pax_estimate: "Crew + up to 102 troops", is_military: true },
+        "C5M" => AircraftTypeSpec { model: "Lockheed C-5M Super Galaxy", role: "Heavy Strategic Airlifter", pax_estimate: "Crew + heavy cargo", is_military: true },
+        "C130" | "C30J" => AircraftTypeSpec { model: "Lockheed C-130 Hercules / J", role: "Military Tactical Transport", pax_estimate: "Crew + up to 92 troops", is_military: true },
+        "A400" => AircraftTypeSpec { model: "Airbus A400M Atlas", role: "Military Tactical Airlifter", pax_estimate: "Crew + up to 116 troops", is_military: true },
+        "K35R" | "K35E" => AircraftTypeSpec { model: "Boeing KC-135 Stratotanker", role: "Aerial Refueling Tanker", pax_estimate: "3–4 flight crew", is_military: true },
+        "KC46" => AircraftTypeSpec { model: "Boeing KC-46A Pegasus", role: "Aerial Refueling Tanker", pax_estimate: "3–15 crew", is_military: true },
+        "KC10" => AircraftTypeSpec { model: "McDonnell Douglas KC-10", role: "Aerial Refueling Tanker", pax_estimate: "4 crew", is_military: true },
+        "A332MRTT" | "MRTT" => AircraftTypeSpec { model: "Airbus A330 MRTT", role: "Multi-Role Tanker Transport", pax_estimate: "Crew / troop transport", is_military: true },
+        "P8" => AircraftTypeSpec { model: "Boeing P-8A Poseidon", role: "Maritime Patrol / ASW", pax_estimate: "9 mission crew", is_military: true },
+        "E3CF" | "E3TF" => AircraftTypeSpec { model: "Boeing E-3 Sentry AWACS", role: "Airborne Early Warning", pax_estimate: "17–23 mission crew", is_military: true },
+        "R135" => AircraftTypeSpec { model: "Boeing RC-135 Rivet Joint", role: "Strategic Reconnaissance / SIGINT", pax_estimate: "20–27 crew", is_military: true },
+        "B52" => AircraftTypeSpec { model: "Boeing B-52 Stratofortress", role: "Strategic Bomber", pax_estimate: "5 crew", is_military: true },
+        "B1" => AircraftTypeSpec { model: "Rockwell B-1B Lancer", role: "Supersonic Strategic Bomber", pax_estimate: "4 crew", is_military: true },
+        "F15" => AircraftTypeSpec { model: "McDonnell Douglas F-15", role: "Tactical Fighter", pax_estimate: "1–2 crew", is_military: true },
+        "F16" => AircraftTypeSpec { model: "General Dynamics F-16", role: "Multirole Fighter", pax_estimate: "1–2 crew", is_military: true },
+        "F18" | "F18S" => AircraftTypeSpec { model: "Boeing F/A-18 Hornet", role: "Carrier Multirole Fighter", pax_estimate: "1–2 crew", is_military: true },
+        "F35" => AircraftTypeSpec { model: "Lockheed Martin F-35", role: "5th-Gen Stealth Fighter", pax_estimate: "1 pilot", is_military: true },
+        "EUFI" => AircraftTypeSpec { model: "Eurofighter Typhoon", role: "Multirole Fighter", pax_estimate: "1–2 crew", is_military: true },
+        "RFAL" => AircraftTypeSpec { model: "Dassault Rafale", role: "Multirole Fighter", pax_estimate: "1–2 crew", is_military: true },
+        "T38" | "TEX2" | "HAWK" | "T6" => AircraftTypeSpec { model: "Military Jet / Flight Trainer", role: "Military Training", pax_estimate: "1–2 crew", is_military: true },
+        "RQ4" | "MQ9" => AircraftTypeSpec { model: "Unmanned ISR Drone", role: "Military UAV / Recon", pax_estimate: "0 (Unmanned)", is_military: true },
+        "H60" | "UH60" | "S70" | "H47" | "V22" | "AS65" => AircraftTypeSpec { model: "Military / Coast Guard Rotorcraft", role: "Military Utility / SAR", pax_estimate: "3–4 crew + mission", is_military: true },
+        _ => return None,
+    };
+    Some(spec)
+}
+
+/// Heuristic military callsign & ICAO24 range detection (supplements ADSB.lol `dbFlags & 1`).
+fn infer_military(icao24: &str, callsign: &str, aircraft_type: &str, source_tag: &str, db_flags: u64) -> bool {
+    if source_tag.contains("MIL") || (db_flags & 1) != 0 {
+        return true;
+    }
+    if lookup_aircraft_spec(aircraft_type).is_some_and(|s| s.is_military) {
+        return true;
+    }
+    // US DoD Mode-S block AE0000..AFFFFF & UK RAF 43C000..43CFFF
+    if let Ok(hex_val) = u32::from_str_radix(icao24.trim(), 16) {
+        if (0xAE0000..=0xAFFFFF).contains(&hex_val) || (0x43C000..=0x43CFFF).contains(&hex_val) {
+            return true;
+        }
+    }
+    let cs = callsign.trim().to_ascii_uppercase();
+    const MIL_PREFIXES: &[&str] = &[
+        "RCH", "REACH", "CNV", "EVAC", "SPAR", "SAM", "AF1", "AF2", "RRR", "ASCOT",
+        "GAF", "CTM", "FAF", "IAM", "NATO", "FORTE", "JAKE", "LAGR", "NCHO", "QID",
+        "DUKE", "PAT", "KING", "JOLLY", "NAVY", "USCG", "COAST",
+    ];
+    MIL_PREFIXES.iter().any(|p| cs.starts_with(p))
 }
 
 /// Parse OpenSky Network `/api/states/all` JSON response.
@@ -81,13 +238,21 @@ pub fn parse_opensky_states(json: &str) -> Vec<Aircraft> {
             continue;
         }
 
+        let is_military = infer_military(&icao24, &callsign, "", "OPENSKY", 0);
+        let alt_clamped = alt_m.max(50.0);
+
         out.push(Aircraft {
             icao24,
             callsign,
             origin_country,
+            registration: String::new(),
+            aircraft_type: String::new(),
+            emitter_category: String::new(),
+            emergency: String::new(),
+            is_military,
             lat_deg: lat,
             lon_deg: lon,
-            alt_m: alt_m.max(50.0),
+            alt_m: alt_clamped,
             velocity_mps,
             heading_deg,
             vertical_rate_mps,
@@ -95,6 +260,7 @@ pub fn parse_opensky_states(json: &str) -> Vec<Aircraft> {
             on_ground,
             updated_utc: now,
             source: "OPENSKY",
+            trail: vec![(lat, lon, alt_clamped)],
         });
     }
     out
@@ -135,8 +301,32 @@ pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let registration = ac
+            .get("r")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let aircraft_type = ac
+            .get("t")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let emitter_category = ac
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let emergency = ac
+            .get("emergency")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.eq_ignore_ascii_case("none"))
+            .unwrap_or("")
+            .to_string();
+        let db_flags = ac.get("dbFlags").and_then(|v| v.as_u64()).unwrap_or(0);
 
-        // ADSB.lol altitudes are in feet ("ground" if on ground); ground speed `gs` in knots
         let alt_val = ac.get("alt_geom").or_else(|| ac.get("alt_baro"));
         let on_ground = alt_val
             .and_then(|v| v.as_str())
@@ -162,16 +352,23 @@ pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
             .unwrap_or(0.0);
         let vertical_rate_mps = geom_rate_fpm * 0.005_08;
 
-        let aircraft_type = ac
-            .get("t")
+        let is_military = infer_military(&icao24, &callsign, &aircraft_type, source_tag, db_flags);
+        let origin_country = ac
+            .get("ownOp")
+            .or_else(|| ac.get("desc"))
             .and_then(|v| v.as_str())
-            .unwrap_or("")
+            .unwrap_or(&aircraft_type)
             .to_string();
 
         out.push(Aircraft {
             icao24,
             callsign,
-            origin_country: aircraft_type,
+            origin_country,
+            registration,
+            aircraft_type,
+            emitter_category,
+            emergency,
+            is_military,
             lat_deg: lat,
             lon_deg: lon,
             alt_m,
@@ -182,9 +379,67 @@ pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
             on_ground,
             updated_utc: now,
             source: source_tag,
+            trail: vec![(lat, lon, alt_m)],
         });
     }
     out
+}
+
+/// Parse HexDB `/api/v1/aircraft/{icao24}` response into an `AircraftEnrichment`.
+pub fn parse_hexdb_aircraft(json: &str, target: &mut AircraftEnrichment) {
+    let Ok(v) = serde_json::from_str::<Value>(json) else {
+        return;
+    };
+    if let Some(s) = v.get("Registration").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        target.registration = s.trim().to_string();
+    }
+    if let Some(s) = v.get("Manufacturer").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        target.manufacturer = s.trim().to_string();
+    }
+    if let Some(s) = v.get("Type").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        target.model = s.trim().to_string();
+    }
+    if let Some(s) = v.get("ICAOTypeCode").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        target.icao_type = s.trim().to_ascii_uppercase();
+    }
+    if let Some(s) = v.get("RegisteredOwners").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        target.owner_operator = s.trim().to_string();
+    }
+}
+
+/// Parse HexDB `/api/v1/route/icao/{callsign}` -> `(origin_icao, dest_icao, full_route)`.
+pub fn parse_hexdb_route(json: &str) -> Option<(String, String, String)> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let route = v.get("route")?.as_str()?.trim();
+    let mut parts = route.split('-');
+    let orig = parts.next()?.trim().to_ascii_uppercase();
+    let dest = parts.next_back()?.trim().to_ascii_uppercase();
+    if orig.len() >= 3 && dest.len() >= 3 && orig != dest {
+        Some((orig, dest, route.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Parse HexDB `/api/v1/airport/icao/{icao}` -> `(airport_label, lat, lon)`.
+pub fn parse_hexdb_airport(json: &str) -> Option<(String, f64, f64)> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let lat = v.get("latitude")?.as_f64()?;
+    let lon = v.get("longitude")?.as_f64()?;
+    if !lat.is_finite() || !lon.is_finite() {
+        return None;
+    }
+    let name = v.get("airport").and_then(|x| x.as_str()).unwrap_or("");
+    let iata = v.get("iata").and_then(|x| x.as_str()).unwrap_or("");
+    let cc = v.get("country_code").and_then(|x| x.as_str()).unwrap_or("");
+    let label = if !iata.is_empty() && !name.is_empty() {
+        format!("{iata} · {name} ({cc})")
+    } else if !name.is_empty() {
+        format!("{name} ({cc})")
+    } else {
+        cc.to_string()
+    };
+    Some((label, lat, lon))
 }
 
 pub fn opensky_url(relay_url: Option<&str>) -> String {
@@ -219,5 +474,46 @@ pub fn adsblol_point_url(lat: f64, lon: f64, dist_nm: u32, relay_url: Option<&st
         )
     } else {
         format!("https://api.adsb.lol/v2/point/{lat:.2}/{lon:.2}/{dist_nm}")
+    }
+}
+
+pub fn hexdb_aircraft_url(icao24: &str) -> String {
+    format!("https://hexdb.io/api/v1/aircraft/{}", icao24.trim().to_ascii_lowercase())
+}
+
+pub fn hexdb_route_url(callsign: &str) -> String {
+    format!("https://hexdb.io/api/v1/route/icao/{}", callsign.trim().to_ascii_uppercase())
+}
+
+pub fn hexdb_airport_url(icao: &str) -> String {
+    format!("https://hexdb.io/api/v1/airport/icao/{}", icao.trim().to_ascii_uppercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_military_adsb_and_hexdb_enrichment() {
+        let mil_json = r#"{"ac":[{"hex":"ae57d5","flight":"C2011 ","r":"2011","t":"C30J","dbFlags":1,"alt_geom":10675,"gs":287.1,"track":161.9,"lat":20.30,"lon":-156.78,"category":"A3"}]}"#;
+        let acs = parse_adsblol_v2(mil_json, "ADSB.LOL-MIL");
+        assert_eq!(acs.len(), 1);
+        assert!(acs[0].is_military);
+        assert_eq!(acs[0].aircraft_type, "C30J");
+        assert_eq!(acs[0].registration, "2011");
+
+        let spec = lookup_aircraft_spec("C30J").unwrap();
+        assert!(spec.is_military);
+
+        let mut enr = AircraftEnrichment { icao24: "AE2661".into(), ..Default::default() };
+        parse_hexdb_aircraft(
+            r#"{"ModeS":"AE2661","Registration":"6507","Manufacturer":"Aerospatiale","ICAOTypeCode":"AS65","Type":"MH-65E Dolphin","RegisteredOwners":"United States Coast Guard"}"#,
+            &mut enr,
+        );
+        assert_eq!(enr.owner_operator, "United States Coast Guard");
+        assert_eq!(enr.model, "MH-65E Dolphin");
+
+        let (o, d, _) = parse_hexdb_route(r#"{"flight":"BAW117","route":"EGLL-KJFK"}"#).unwrap();
+        assert_eq!((o.as_str(), d.as_str()), ("EGLL", "KJFK"));
     }
 }

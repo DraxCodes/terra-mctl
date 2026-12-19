@@ -19,11 +19,12 @@ use crate::camera::PlanetCamera;
 use crate::config::AppConfig;
 use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::ISS_NORAD_ID;
+use crate::feeds::ships::ShipCategory;
 use crate::feeds::{SelectedTarget, TelemetryState};
 use crate::geo_data::{GeoDataset, LineVertex, SurfaceVertex};
 use crate::geodesy::{
-    enu_basis, geodetic_to_flat_vec2, geodetic_to_world_dvec3, geodetic_to_world_vec3,
-    subsolar_point,
+    dead_reckon, enu_basis, geodetic_to_flat_vec2, geodetic_to_world_dvec3,
+    geodetic_to_world_vec3, subsolar_point,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -120,9 +121,11 @@ pub struct PlanetRenderer {
     // Dynamic line buffer cache keys (avoids ~1,200 redundant SGP4 orbit propagations every frame)
     last_orbit_rebuild_sec: f32,
     last_line_selected_sat: Option<u64>,
+    last_line_selected_air: Option<String>,
     last_sat_updated: Option<DateTime<Utc>>,
     last_dsn_updated: Option<DateTime<Utc>>,
     last_weather_updated: Option<DateTime<Utc>>,
+    last_air_updated: Option<DateTime<Utc>>,
     last_line_layer_mask: u8,
 }
 
@@ -624,9 +627,11 @@ impl PlanetRenderer {
             drawn_stations: HashSet::with_capacity(8),
             last_orbit_rebuild_sec: -999.0,
             last_line_selected_sat: None,
+            last_line_selected_air: None,
             last_sat_updated: None,
             last_dsn_updated: None,
             last_weather_updated: None,
+            last_air_updated: None,
             last_line_layer_mask: u8::MAX,
         }
     }
@@ -725,10 +730,13 @@ impl PlanetRenderer {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        // 1. Dynamic lines: SGP4 Orbits + NASA DSN Live Beams + NOAA NWS Severe Weather Polygons
-        // Cached across frames and rebuilt only every 4s or when selection/feed-timestamps/toggles change!
+        // 1. Dynamic lines: SGP4 Orbits + NASA DSN Live Beams + NOAA NWS Severe Weather Polygons + Selected Flight Path
         let selected_sat_id = match &telemetry.selected {
             Some(SelectedTarget::Satellite(id)) => Some(*id),
+            _ => None,
+        };
+        let selected_air_id = match &telemetry.selected {
+            Some(SelectedTarget::Aircraft(id)) => Some(id.clone()),
             _ => None,
         };
         let line_layer_mask: u8 = ((config.layers.orbits && config.layers.satellites) as u8)
@@ -736,18 +744,24 @@ impl PlanetRenderer {
             | ((config.layers.severe_weather as u8) << 2);
         let need_line_rebuild = line_layer_mask != self.last_line_layer_mask
             || selected_sat_id != self.last_line_selected_sat
+            || selected_air_id != self.last_line_selected_air
             || telemetry.sat_meta.last_updated != self.last_sat_updated
             || telemetry.dsn_meta.last_updated != self.last_dsn_updated
             || telemetry.weather_meta.last_updated != self.last_weather_updated
+            || (selected_air_id.is_some()
+                && (telemetry.air_meta.last_updated != self.last_air_updated
+                    || (elapsed_sec - self.last_orbit_rebuild_sec).abs() >= 2.0))
             || ((config.layers.orbits && config.layers.satellites)
                 && (elapsed_sec - self.last_orbit_rebuild_sec).abs() >= 4.0);
 
         if need_line_rebuild {
             self.last_line_layer_mask = line_layer_mask;
             self.last_line_selected_sat = selected_sat_id;
+            self.last_line_selected_air = selected_air_id.clone();
             self.last_sat_updated = telemetry.sat_meta.last_updated;
             self.last_dsn_updated = telemetry.dsn_meta.last_updated;
             self.last_weather_updated = telemetry.weather_meta.last_updated;
+            self.last_air_updated = telemetry.air_meta.last_updated;
             self.last_orbit_rebuild_sec = elapsed_sec;
 
             self.line_scratch.clear();
@@ -755,7 +769,7 @@ impl PlanetRenderer {
             if config.layers.orbits && config.layers.satellites {
                 let mut secondary_tracks = 0usize;
                 for sat in &telemetry.satellites {
-                    if !sat.valid {
+                    if !sat.valid || !sat.category.is_enabled(&config.layers) {
                         continue;
                     }
                     let is_highlight =
@@ -768,6 +782,122 @@ impl PlanetRenderer {
                     }
                     if self.line_scratch.len() + 500 > MAX_DYNAMIC_LINE_VERTS {
                         break;
+                    }
+                }
+            }
+
+            // Selected Aircraft Live Flight Path (historical trail + great-circle Origin->Aircraft->Dest or 25m projected track!)
+            if let Some(ref air_id) = selected_air_id {
+                if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == air_id) {
+                    let (cur_lat, cur_lon, cur_alt) = ac.current_position(now);
+                    let kind_trail = if ac.is_military { 12u32 } else { 7u32 };
+                    let kind_route = if ac.is_military { 10u32 } else { 8u32 };
+
+                    // 1) Recorded historical trail
+                    if ac.trail.len() >= 2 {
+                        for w in ac.trail.windows(2) {
+                            if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
+                                break;
+                            }
+                            let (la0, lo0, al0) = w[0];
+                            let (la1, lo1, al1) = w[1];
+                            if (lo1 - lo0).abs() > 160.0 {
+                                continue;
+                            }
+                            self.line_scratch.push(LineVertex {
+                                pos_globe: geodetic_to_world_vec3(la0, lo0, al0.max(5_000.0)).to_array(),
+                                pos_flat: geodetic_to_flat_vec2(la0, lo0).to_array(),
+                                phase: 0.2,
+                                kind: kind_trail,
+                                seed: 0.5,
+                            });
+                            self.line_scratch.push(LineVertex {
+                                pos_globe: geodetic_to_world_vec3(la1, lo1, al1.max(5_000.0)).to_array(),
+                                pos_flat: geodetic_to_flat_vec2(la1, lo1).to_array(),
+                                phase: 0.9,
+                                kind: kind_trail,
+                                seed: 0.5,
+                            });
+                        }
+                    }
+
+                    // 2) Enriched Origin -> Aircraft -> Destination great-circle arc if available
+                    let mut drew_route = false;
+                    if let Some(enr) = telemetry.aircraft_enrichment.get(air_id) {
+                        let mut draw_arc = |a: (f64, f64), b: (f64, f64), k: u32| {
+                            let segs = 36usize;
+                            let v0 = geodetic_to_world_dvec3(a.0, a.1, 0.0).normalize();
+                            let v1 = geodetic_to_world_dvec3(b.0, b.1, 0.0).normalize();
+                            let omega = v0.dot(v1).clamp(-1.0, 1.0).acos();
+                            let sin_o = omega.sin();
+                            let mut prev: Option<(glam::Vec3, glam::Vec2, f64)> = None;
+                            for i in 0..=segs {
+                                let t = i as f64 / segs as f64;
+                                let dir = if sin_o > 1e-4 {
+                                    (v0 * ((1.0 - t) * omega).sin() + v1 * (t * omega).sin()) / sin_o
+                                } else {
+                                    v0.lerp(v1, t).normalize()
+                                };
+                                let (la, lo, _) = crate::geodesy::world_to_geodetic(dir);
+                                let cruise_alt = (cur_alt.max(9_000.0)) * (t * std::f64::consts::PI).sin().sqrt().max(0.15);
+                                let pg = geodetic_to_world_vec3(la, lo, cruise_alt);
+                                let pf = geodetic_to_flat_vec2(la, lo);
+                                if let Some((ppg, ppf, plo)) = prev {
+                                    if (lo - plo).abs() < 160.0 && self.line_scratch.len() + 2 <= MAX_DYNAMIC_LINE_VERTS {
+                                        self.line_scratch.push(LineVertex {
+                                            pos_globe: ppg.to_array(),
+                                            pos_flat: ppf.to_array(),
+                                            phase: t as f32,
+                                            kind: k,
+                                            seed: 0.25,
+                                        });
+                                        self.line_scratch.push(LineVertex {
+                                            pos_globe: pg.to_array(),
+                                            pos_flat: pf.to_array(),
+                                            phase: t as f32,
+                                            kind: k,
+                                            seed: 0.25,
+                                        });
+                                    }
+                                }
+                                prev = Some((pg, pf, lo));
+                            }
+                        };
+                        if let Some(orig) = enr.origin_lat_lon {
+                            draw_arc(orig, (cur_lat, cur_lon), kind_trail);
+                            drew_route = true;
+                        }
+                        if let Some(dest) = enr.dest_lat_lon {
+                            draw_arc((cur_lat, cur_lon), dest, kind_route);
+                            drew_route = true;
+                        }
+                    }
+
+                    // 3) Fallback 25-minute projected dead-reckoning track ahead of the aircraft
+                    if !drew_route && !ac.on_ground && ac.velocity_mps > 20.0 {
+                        let steps = 15usize;
+                        let mut prev = (cur_lat, cur_lon);
+                        for s in 1..=steps {
+                            let dt_s = (s as f64) * 100.0; // 100s steps -> 25 min ahead
+                            let next = dead_reckon(cur_lat, cur_lon, ac.velocity_mps, ac.heading_deg, dt_s);
+                            if (next.1 - prev.1).abs() < 160.0 && self.line_scratch.len() + 2 <= MAX_DYNAMIC_LINE_VERTS {
+                                self.line_scratch.push(LineVertex {
+                                    pos_globe: geodetic_to_world_vec3(prev.0, prev.1, cur_alt.max(5_000.0)).to_array(),
+                                    pos_flat: geodetic_to_flat_vec2(prev.0, prev.1).to_array(),
+                                    phase: (s - 1) as f32 / steps as f32,
+                                    kind: kind_route,
+                                    seed: 0.7,
+                                });
+                                self.line_scratch.push(LineVertex {
+                                    pos_globe: geodetic_to_world_vec3(next.0, next.1, cur_alt.max(5_000.0)).to_array(),
+                                    pos_flat: geodetic_to_flat_vec2(next.0, next.1).to_array(),
+                                    phase: s as f32 / steps as f32,
+                                    kind: kind_route,
+                                    seed: 0.7,
+                                });
+                            }
+                            prev = next;
+                        }
                     }
                 }
             }
@@ -1016,21 +1146,36 @@ impl PlanetRenderer {
             }
         }
 
-        // 2d. Live AIS Ships (ENU-projected heading via cached CameraFrame!)
+        // 2d. Live AIS Ships (Civil vs Military/Naval vs Fishing — ENU-projected heading via CameraFrame!)
         self.occupied_cells.clear();
         let cell_px = (6.5 - zoom * 3.5).clamp(2.5, 6.5);
-        if config.layers.ships {
+        if config.layers.ships || config.layers.military_ships || config.layers.fishing_ships {
             let ship_px = 2.4 + zoom * 5.2;
+            let mil_ship_px = 4.2 + zoom * 6.0;
             for ship in telemetry.ships.values() {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
                     break;
                 }
+                let (kind, size_px, bypass_cluster) = match ship.category {
+                    ShipCategory::Military => {
+                        if !config.layers.military_ships { continue; }
+                        (22u32, mil_ship_px, true)
+                    }
+                    ShipCategory::Fishing => {
+                        if !config.layers.fishing_ships { continue; }
+                        (23u32, ship_px * 1.08, false)
+                    }
+                    _ => {
+                        if !config.layers.ships { continue; }
+                        (1u32, ship_px, false)
+                    }
+                };
                 let (lat, lon) = ship.current_position(now);
                 let p = geodetic_to_world_vec3(lat, lon, 3_600.0);
                 let f = geodetic_to_flat_vec2(lat, lon);
                 if let Some((scr, _)) = cam.project_to_screen(p, f) {
                     let cell = ((scr.x / cell_px) as i32, (scr.y / cell_px) as i32);
-                    if zoom < 0.78 && !self.occupied_cells.insert(cell) {
+                    if !bypass_cluster && zoom < 0.78 && !self.occupied_cells.insert(cell) {
                         continue;
                     }
                     let h = cam.project_heading_rad(lat, lon, ship.cog_deg, p, f);
@@ -1038,29 +1183,37 @@ impl PlanetRenderer {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
                         param0: h,
-                        size_px: ship_px,
-                        kind: 1,
+                        size_px,
+                        kind,
                         param1: 0.5,
                     });
                 }
             }
         }
 
-        // 2e. Live ADS-B Aircraft (ENU-projected heading via cached CameraFrame!)
-        if config.layers.aircraft {
+        // 2e. Live ADS-B Aircraft (Civil gold dart vs Military crimson-amber delta-wing!)
+        if config.layers.aircraft || config.layers.military_aircraft {
             self.occupied_cells.clear();
             let air_cell_px = (9.0 - zoom * 6.0).clamp(2.5, 9.0);
             let air_px = 3.0 + zoom * 6.5;
+            let mil_air_px = 5.0 + zoom * 6.8;
             for ac in &telemetry.aircraft {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
                     break;
+                }
+                if ac.is_military && !config.layers.military_aircraft {
+                    continue;
+                }
+                if !ac.is_military && !config.layers.aircraft {
+                    continue;
                 }
                 let (lat, lon, alt_m) = ac.current_position(now);
                 let p = geodetic_to_world_vec3(lat, lon, alt_m.max(4_500.0));
                 let f = geodetic_to_flat_vec2(lat, lon);
                 if let Some((scr, _)) = cam.project_to_screen(p, f) {
                     let cell = ((scr.x / air_cell_px) as i32, (scr.y / air_cell_px) as i32);
-                    if zoom < 0.80 && !self.occupied_cells.insert(cell) {
+                    // Military flights always bypass routine density clustering!
+                    if !ac.is_military && zoom < 0.80 && !self.occupied_cells.insert(cell) {
                         continue;
                     }
                     let h = cam.project_heading_rad(lat, lon, ac.heading_deg, p, f);
@@ -1068,9 +1221,9 @@ impl PlanetRenderer {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
                         param0: h,
-                        size_px: air_px,
-                        kind: 0,
-                        param1: 0.5,
+                        size_px: if ac.is_military { mil_air_px } else { air_px },
+                        kind: if ac.is_military { 21 } else { 0 },
+                        param1: if ac.is_military { 1.0 } else { 0.5 },
                     });
                 }
             }
@@ -1176,6 +1329,34 @@ impl PlanetRenderer {
             }
         }
 
+        // 2h2. Live Global Surface Weather Stations (Aviation Weather Center METARs, kind=24)
+        if config.layers.weather_stations {
+            let wx_px = 4.6 + zoom * 4.4;
+            for st in &telemetry.weather_stations {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 96 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(st.lat_deg, st.lon_deg, 4_700.0);
+                let f = geodetic_to_flat_vec2(st.lat_deg, st.lon_deg);
+                if cam.project_to_screen(p, f).is_some() {
+                    let cat_code = match st.flight_cat.as_str() {
+                        "MVFR" => 1.0,
+                        "IFR" => 2.0,
+                        "LIFR" => 3.0,
+                        _ => 0.0,
+                    };
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: wx_px,
+                        kind: 24,
+                        param1: cat_code,
+                    });
+                }
+            }
+        }
+
         // 2i. Georgia Tech IODA Internet Outages (#B394FF broken hexagon)
         if config.layers.internet_outages {
             let out_px = 7.2 + zoom * 4.8;
@@ -1193,6 +1374,32 @@ impl PlanetRenderer {
                         size_px: out_px,
                         kind: 16,
                         param1: 1.0,
+                    });
+                }
+            }
+        }
+
+        // 2i2. Geolocated World & Military News Dispatches (broadcast diamond, kind = 25)
+        if config.layers.news_events {
+            let news_px = 6.2 + zoom * 4.4;
+            for item in &telemetry.news_items {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 80 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(item.lat_deg, item.lon_deg, 4_850.0);
+                let f = geodetic_to_flat_vec2(item.lat_deg, item.lon_deg);
+                if cam.project_to_screen(p, f).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: if item.is_military_related {
+                            news_px * 1.16
+                        } else {
+                            news_px
+                        },
+                        kind: 25,
+                        param1: if item.is_military_related { 1.0 } else { 0.0 },
                     });
                 }
             }
@@ -1268,12 +1475,15 @@ impl PlanetRenderer {
             }
         }
 
-        // 2l. Live SGP4 Satellites + ISS Priority Station (exact 1:1 orbital altitude!)
+        // 2l. Live SGP4 Satellites + ISS Priority Station (category-filtered & color-coded!)
         if config.layers.satellites {
             let iss_px = 10.5 + zoom * 7.5;
             let sat_px = 4.2 + zoom * 3.8;
             for sat in &telemetry.satellites {
-                if !sat.valid || self.entity_scratch.len() >= MAX_ENTITIES - 16 {
+                if !sat.valid || !sat.category.is_enabled(&config.layers) {
+                    continue;
+                }
+                if self.entity_scratch.len() >= MAX_ENTITIES - 16 {
                     break;
                 }
                 let p = sat.world_pos.as_vec3();
@@ -1288,7 +1498,7 @@ impl PlanetRenderer {
                     param0: 0.0,
                     size_px: if is_priority { iss_px } else { sat_px },
                     kind: if is_priority { 3 } else { 2 },
-                    param1: if is_priority { 1.0 } else { 0.4 },
+                    param1: if is_priority { 1.0 } else { sat.category.color_code() },
                 });
             }
         }
@@ -1470,6 +1680,12 @@ pub fn resolve_selected_pos(
                 geodetic_to_flat_vec2(st.lat, st.lon),
             )
         }),
+        SelectedTarget::SubmarineCable(idx) => geo.cables.get(*idx).map(|c| {
+            (
+                glam::Vec3::from_array(c.pos_globe),
+                glam::Vec2::from_array(c.pos_flat),
+            )
+        }),
         SelectedTarget::Buoy(id) => telemetry.buoys.iter().find(|b| b.id == *id).map(|b| {
             (
                 geodetic_to_world_vec3(b.lat_deg, b.lon_deg, 3_600.0),
@@ -1516,6 +1732,22 @@ pub fn resolve_selected_pos(
                     geodetic_to_flat_vec2(w.lat_deg, w.lon_deg),
                 )
             }),
+        SelectedTarget::WeatherStation(id) => telemetry
+            .weather_stations
+            .iter()
+            .find(|s| s.icao_id == *id)
+            .map(|s| {
+                (
+                    geodetic_to_world_vec3(s.lat_deg, s.lon_deg, 4_700.0),
+                    geodetic_to_flat_vec2(s.lat_deg, s.lon_deg),
+                )
+            }),
+        SelectedTarget::WeatherPoint => telemetry.active_weather.as_ref().map(|w| {
+            (
+                geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 4_700.0),
+                geodetic_to_flat_vec2(w.lat_deg, w.lon_deg),
+            )
+        }),
         SelectedTarget::InternetOutage(id) => telemetry
             .internet_outages
             .iter()
@@ -1524,6 +1756,16 @@ pub fn resolve_selected_pos(
                 (
                     geodetic_to_world_vec3(o.lat_deg, o.lon_deg, 5_000.0),
                     geodetic_to_flat_vec2(o.lat_deg, o.lon_deg),
+                )
+            }),
+        SelectedTarget::GpsJam(hex) => telemetry
+            .gps_jam_zones
+            .iter()
+            .find(|z| z.hex_id == *hex)
+            .map(|z| {
+                (
+                    geodetic_to_world_vec3(z.lat_deg, z.lon_deg, 4_400.0),
+                    geodetic_to_flat_vec2(z.lat_deg, z.lon_deg),
                 )
             }),
         SelectedTarget::DsnDish(name) => {
@@ -1539,6 +1781,14 @@ pub fn resolve_selected_pos(
                 (
                     geodetic_to_world_vec3(l.lat_deg, l.lon_deg, 5_000.0),
                     geodetic_to_flat_vec2(l.lat_deg, l.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::NewsItem(id) => {
+            telemetry.news_items.iter().find(|n| n.id == *id).map(|n| {
+                (
+                    geodetic_to_world_vec3(n.lat_deg, n.lon_deg, 4_850.0),
+                    geodetic_to_flat_vec2(n.lat_deg, n.lon_deg),
                 )
             })
         }

@@ -14,6 +14,7 @@ pub mod ocean;
 pub mod satellites;
 pub mod ships;
 pub mod space_weather;
+pub mod weather;
 
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, VecDeque};
@@ -21,18 +22,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::AppConfig;
-use crate::feeds::aircraft::Aircraft;
+use crate::feeds::aircraft::{Aircraft, AircraftEnrichment};
 use crate::feeds::events::{
-    DisasterKind, Earthquake, GlobalEvent, GpsJamZone, InternetOutage, WeatherWarning,
+    DisasterKind, Earthquake, GlobalEvent, GpsJamZone, InternetOutage, NewsItem, StreetLabel,
+    WeatherWarning,
 };
 use crate::feeds::ocean::{ArgoFloat, OceanBuoy, OceanGlider};
 use crate::feeds::satellites::{
     load_fallback_satellites, merge_satellites, TrackedSatellite, ISS_NORAD_ID,
 };
-use crate::feeds::ships::Ship;
+use crate::feeds::ships::{Ship, ShipStaticMeta};
 use crate::feeds::space_weather::{
     AuroraGrid, DsnLink, LightningStrike, OrbitalLaunch, SpaceWeatherAlert, SpaceWeatherSummary,
 };
+use crate::feeds::weather::{AggregatedWeather, WeatherStation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedStatus {
@@ -63,15 +66,20 @@ pub enum SelectedTarget {
     Aircraft(String),
     Ship(u64),
     Station(usize),
+    SubmarineCable(usize),
     Buoy(String),
     ArgoFloat(String),
     Glider(String),
     Earthquake(String),
     GlobalEvent(String),
     WeatherWarning(String),
+    WeatherStation(String),
+    WeatherPoint,
     InternetOutage(String),
+    GpsJam(String),
     DsnDish(String),
     OrbitalLaunch(String),
+    NewsItem(String),
 }
 
 #[derive(Debug, Clone)]
@@ -150,8 +158,10 @@ pub struct TelemetryState {
     pub launch_meta: FeedMeta,
     // Aviation & Maritime
     pub aircraft: Vec<Aircraft>,
+    pub aircraft_enrichment: HashMap<String, AircraftEnrichment>,
     pub air_meta: FeedMeta,
     pub ships: HashMap<u64, Ship>,
+    pub ship_meta_cache: HashMap<u64, ShipStaticMeta>,
     pub ship_meta: FeedMeta,
     // Ocean Science
     pub buoys: Vec<OceanBuoy>,
@@ -166,12 +176,19 @@ pub struct TelemetryState {
     pub lightning_meta: FeedMeta,
     pub weather_warnings: Vec<WeatherWarning>,
     pub weather_meta: FeedMeta,
+    pub weather_stations: Vec<WeatherStation>,
+    pub weather_stations_meta: FeedMeta,
+    pub active_weather: Option<AggregatedWeather>,
     pub global_events: Vec<GlobalEvent>,
     pub events_meta: FeedMeta,
     pub internet_outages: Vec<InternetOutage>,
     pub outage_meta: FeedMeta,
     pub gps_jam_zones: Vec<GpsJamZone>,
     pub gpsjam_meta: FeedMeta,
+    pub news_items: Vec<NewsItem>,
+    pub news_meta: FeedMeta,
+    pub street_labels: Vec<StreetLabel>,
+    pub last_street_tile: Option<(i32, i32)>,
     // Cached alert ticker (rebuilt only when feeds update!)
     pub ticker_alerts: Vec<TickerAlert>,
     pub ticker_dirty: bool,
@@ -204,8 +221,10 @@ impl TelemetryState {
             launches: Vec::new(),
             launch_meta: FeedMeta::default(),
             aircraft: Vec::new(),
+            aircraft_enrichment: HashMap::new(),
             air_meta: FeedMeta::default(),
             ships: HashMap::new(),
+            ship_meta_cache: HashMap::new(),
             ship_meta: FeedMeta::default(),
             buoys: Vec::new(),
             buoy_meta: FeedMeta::default(),
@@ -218,12 +237,19 @@ impl TelemetryState {
             lightning_meta: FeedMeta::default(),
             weather_warnings: Vec::new(),
             weather_meta: FeedMeta::default(),
+            weather_stations: Vec::new(),
+            weather_stations_meta: FeedMeta::default(),
+            active_weather: None,
             global_events: Vec::new(),
             events_meta: FeedMeta::default(),
             internet_outages: Vec::new(),
             outage_meta: FeedMeta::default(),
             gps_jam_zones: Vec::new(),
             gpsjam_meta: FeedMeta::default(),
+            news_items: Vec::new(),
+            news_meta: FeedMeta::default(),
+            street_labels: Vec::new(),
+            last_street_tile: None,
             ticker_alerts: Vec::new(),
             ticker_dirty: true,
             selected: Some(SelectedTarget::Satellite(ISS_NORAD_ID)),
@@ -422,6 +448,22 @@ impl TelemetryState {
                     lon_deg: 0.0,
                 });
             }
+        }
+
+        // 6b. Geolocated Military & Breaking World News
+        for item in self.news_items.iter().take(6) {
+            let rank = if item.is_military_related { 76 } else { 52 };
+            alerts.push(TickerAlert {
+                severity_rank: rank,
+                badge: if item.is_military_related { "MIL NEWS" } else { "WORLD" }.to_string(),
+                headline: item.title.clone(),
+                detail: item.region_label.clone(),
+                source: item.source.clone(),
+                time_utc: item.time_utc,
+                target: SelectedTarget::NewsItem(item.id.clone()),
+                lat_deg: item.lat_deg,
+                lon_deg: item.lon_deg,
+            });
         }
 
         // 7. Active Deep Space Network link
@@ -845,7 +887,23 @@ async fn native_feed_supervisor(
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
                                 for ac in aircraft::parse_adsblol_v2(&body, tag) {
-                                    combined.entry(ac.icao24.clone()).or_insert(ac);
+                                    // Always prefer richer ADSB.lol military/type metadata over bare OpenSky entry
+                                    if let Some(existing) = combined.get_mut(&ac.icao24) {
+                                        if ac.is_military {
+                                            existing.is_military = true;
+                                        }
+                                        if existing.aircraft_type.is_empty() && !ac.aircraft_type.is_empty() {
+                                            existing.aircraft_type = ac.aircraft_type.clone();
+                                        }
+                                        if existing.registration.is_empty() && !ac.registration.is_empty() {
+                                            existing.registration = ac.registration.clone();
+                                        }
+                                        if existing.emitter_category.is_empty() && !ac.emitter_category.is_empty() {
+                                            existing.emitter_category = ac.emitter_category.clone();
+                                        }
+                                    } else {
+                                        combined.insert(ac.icao24.clone(), ac);
+                                    }
                                 }
                                 if source_label.is_empty() {
                                     source_label = "ADSB.LOL".to_string();
@@ -859,12 +917,12 @@ async fn native_feed_supervisor(
 
                 if let Ok(mut g) = state.lock() {
                     if !combined.is_empty() {
-                        if !got_opensky {
-                            let cutoff = Utc::now() - chrono::Duration::seconds(90);
-                            for old in g.aircraft.drain(..) {
-                                if old.updated_utc > cutoff {
-                                    combined.entry(old.icao24.clone()).or_insert(old);
-                                }
+                        let cutoff = Utc::now() - chrono::Duration::seconds(90);
+                        for old in g.aircraft.drain(..) {
+                            if let Some(new_ac) = combined.get_mut(&old.icao24) {
+                                new_ac.carry_trail_from(&old);
+                            } else if !got_opensky && old.updated_utc > cutoff {
+                                combined.insert(old.icao24.clone(), old);
                             }
                         }
                         g.aircraft = combined.into_values().collect();
@@ -876,14 +934,43 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 5a. Ships AIS (Digitraffic Finland zero-key REST, 60s cadence + stale pruning)
+    // 5a. Ships AIS (Digitraffic Finland zero-key REST + Vessel Static Metadata every 10m)
     {
         let client = client.clone();
         let state = state.clone();
         let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
+            let mut cycle = 0u64;
             while is_active_gen(&gen_arc, my_gen) {
+                // Fetch vessel static metadata (real vessel names, shipType 30=Fishing/35=Military, dimensions, destination) every 10m
+                if cycle % 10 == 0 {
+                    let meta_url = ships::digitraffic_vessels_url(relay.as_deref());
+                    if let Ok(resp) = client
+                        .get(&meta_url)
+                        .header("Digitraffic-User", "TERRA-MCTL/0.2")
+                        .header("Accept", "application/json")
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                let metas = ships::parse_digitraffic_vessels_meta(&body);
+                                if !metas.is_empty() {
+                                    if let Ok(mut g) = state.lock() {
+                                        for m in metas {
+                                            if let Some(sh) = g.ships.get_mut(&m.mmsi) {
+                                                sh.apply_static_meta(&m);
+                                            }
+                                            g.ship_meta_cache.insert(m.mmsi, m);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let url = ships::digitraffic_url(relay.as_deref());
                 match client
                     .get(&url)
@@ -898,7 +985,10 @@ async fn native_feed_supervisor(
                             if !parsed.is_empty() {
                                 if let Ok(mut g) = state.lock() {
                                     prune_stale_ships(&mut g.ships);
-                                    for s in parsed {
+                                    for mut s in parsed {
+                                        if let Some(meta) = g.ship_meta_cache.get(&s.mmsi) {
+                                            s.apply_static_meta(meta);
+                                        }
                                         g.ships.insert(s.mmsi, s);
                                     }
                                     let src = if g.ship_meta.source.contains("AISSTREAM")
@@ -924,6 +1014,7 @@ async fn native_feed_supervisor(
                         }
                     }
                 }
+                cycle = cycle.wrapping_add(1);
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
@@ -1048,10 +1139,20 @@ async fn native_feed_supervisor(
                                             _ => None,
                                         };
                                         if let Some(s) = txt {
-                                            if let Some(ship) = ships::parse_aisstream_message(&s) {
+                                            if let Some(meta) = ships::parse_aisstream_static(&s) {
+                                                if let Ok(mut g) = state.lock() {
+                                                    if let Some(sh) = g.ships.get_mut(&meta.mmsi) {
+                                                        sh.apply_static_meta(&meta);
+                                                    }
+                                                    g.ship_meta_cache.insert(meta.mmsi, meta);
+                                                }
+                                            } else if let Some(mut ship) = ships::parse_aisstream_message(&s) {
                                                 if let Ok(mut g) = state.lock() {
                                                     if g.ships.len() > 18_000 {
                                                         prune_stale_ships(&mut g.ships);
+                                                    }
+                                                    if let Some(meta) = g.ship_meta_cache.get(&ship.mmsi) {
+                                                        ship.apply_static_meta(meta);
                                                     }
                                                     g.ships.insert(ship.mmsi, ship);
                                                     g.ship_meta.mark_live("AISSTREAM-GLOBAL");
@@ -1259,8 +1360,40 @@ async fn native_feed_supervisor(
                     }
                 }
 
-                // Global Disasters: USGS Volcanoes + NASA EONET + GDACS + NOAA NHC Cyclones + NOAA Tsunamis + FIRMS/ACLED (every 5 min)
+                // Global Disasters: USGS Volcanoes + NASA EONET + GDACS + NOAA NHC Cyclones + NOAA Tsunamis + Global METARs + FIRMS/ACLED (every 5 min)
                 if cycle % 5 == 0 {
+                    // Global Live Surface Weather Stations (Aviation Weather Center METARs, 5m cadence)
+                    match client
+                        .get(weather::avwx_metar_url(relay.as_deref()))
+                        .header("Accept", "application/json")
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(body) = resp.text().await {
+                                let stations = weather::parse_avwx_metars(&body);
+                                if !stations.is_empty() {
+                                    if let Ok(mut g) = state.lock() {
+                                        g.weather_stations = stations;
+                                        g.weather_stations_meta.mark_live("AVWX-METAR");
+                                    }
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.weather_stations_meta
+                                    .mark_http_error(resp.status().as_u16(), "AVWX-METAR");
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.weather_stations_meta
+                                    .mark_net_error(format!("AVWX-METAR: {e}"));
+                            }
+                        }
+                    }
+
                     let mut all_events = Vec::new();
                     if let Ok(resp) = client.get(events::usgs_volcanoes_url()).send().await {
                         if resp.status().is_success() {
@@ -1390,6 +1523,44 @@ async fn native_feed_supervisor(
                             if let Ok(mut g) = state.lock() {
                                 g.outage_meta.mark_net_error(format!("IODA: {e}"));
                             }
+                        }
+                    }
+
+                    // Live Geolocated World & Military News RSS (BBC World + Al Jazeera, 5m)
+                    let mut news = Vec::new();
+                    if let Ok(resp) = client
+                        .get(events::bbc_world_rss_url(relay.as_deref()))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(xml) = resp.text().await {
+                                news.extend(events::parse_geolocated_news_rss(&xml, "BBC-WORLD"));
+                            }
+                        }
+                    }
+                    if let Ok(resp) = client
+                        .get(events::aljazeera_rss_url(relay.as_deref()))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(xml) = resp.text().await {
+                                news.extend(events::parse_geolocated_news_rss(&xml, "AL-JAZEERA"));
+                            }
+                        }
+                    }
+                    if !news.is_empty() {
+                        news.sort_by(|a, b| {
+                            b.is_military_related
+                                .cmp(&a.is_military_related)
+                                .then_with(|| b.time_utc.cmp(&a.time_utc))
+                        });
+                        news.truncate(48);
+                        if let Ok(mut g) = state.lock() {
+                            g.news_items = news;
+                            g.news_meta.mark_live("BBC+AJ-RSS");
+                            g.ticker_dirty = true;
                         }
                     }
                 }
@@ -1754,6 +1925,17 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                         evs.extend(events::parse_nasa_eonet(&txt));
                     }
                     if let Some(ref r) = relay {
+                        if let Ok(txt) =
+                            wasm_fetch_text(&weather::avwx_metar_url(Some(r)), &[]).await
+                        {
+                            let stations = weather::parse_avwx_metars(&txt);
+                            if !stations.is_empty() {
+                                if let Ok(mut g) = state.lock() {
+                                    g.weather_stations = stations;
+                                    g.weather_stations_meta.mark_live("AVWX-METAR");
+                                }
+                            }
+                        }
                         if let Ok(txt) = wasm_fetch_text(&events::gdacs_url(Some(r)), &[]).await {
                             evs.extend(events::parse_gdacs_geojson(&txt));
                         }
@@ -1780,6 +1962,30 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                             if let Ok(mut g) = state.lock() {
                                 g.internet_outages = outages;
                                 g.outage_meta.mark_live("IODA-GATECH");
+                                g.ticker_dirty = true;
+                            }
+                        }
+                        let mut news = Vec::new();
+                        if let Ok(xml) =
+                            wasm_fetch_text(&events::bbc_world_rss_url(Some(r)), &[]).await
+                        {
+                            news.extend(events::parse_geolocated_news_rss(&xml, "BBC-WORLD"));
+                        }
+                        if let Ok(xml) =
+                            wasm_fetch_text(&events::aljazeera_rss_url(Some(r)), &[]).await
+                        {
+                            news.extend(events::parse_geolocated_news_rss(&xml, "AL-JAZEERA"));
+                        }
+                        if !news.is_empty() {
+                            news.sort_by(|a, b| {
+                                b.is_military_related
+                                    .cmp(&a.is_military_related)
+                                    .then_with(|| b.time_utc.cmp(&a.time_utc))
+                            });
+                            news.truncate(48);
+                            if let Ok(mut g) = state.lock() {
+                                g.news_items = news;
+                                g.news_meta.mark_live("BBC+AJ-RSS");
                                 g.ticker_dirty = true;
                             }
                         }
@@ -2101,4 +2307,449 @@ async fn wasm_fetch_text(url: &str, headers: &[(&str, &str)]) -> Result<String, 
     text_val
         .as_string()
         .ok_or_else(|| "non-string response".to_string())
+}
+
+/// On-demand non-blocking public enrichment for a selected aircraft (HexDB aircraft + route + airports).
+pub fn request_aircraft_enrichment(state: SharedTelemetry, icao24: String, callsign: String) {
+    let key = icao24.trim().to_ascii_uppercase();
+    if key.is_empty() {
+        return;
+    }
+    {
+        let Ok(mut g) = state.lock() else { return };
+        if g.aircraft_enrichment.contains_key(&key) {
+            return;
+        }
+        g.aircraft_enrichment.insert(
+            key.clone(),
+            AircraftEnrichment {
+                icao24: key.clone(),
+                loading: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::Builder::new()
+            .name(format!("hexdb-{key}"))
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    let Ok(client) = reqwest::Client::builder()
+                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
+                        .timeout(std::time::Duration::from_secs(8))
+                        .build()
+                    else {
+                        return;
+                    };
+                    let mut enr = AircraftEnrichment {
+                        icao24: key.clone(),
+                        loading: false,
+                        ..Default::default()
+                    };
+
+                    if let Ok(resp) = client.get(aircraft::hexdb_aircraft_url(&key)).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                aircraft::parse_hexdb_aircraft(&body, &mut enr);
+                            }
+                        }
+                    }
+
+                    let cs = callsign.trim();
+                    if cs.len() >= 3 {
+                        if let Ok(resp) = client.get(aircraft::hexdb_route_url(cs)).send().await {
+                            if resp.status().is_success() {
+                                if let Ok(body) = resp.text().await {
+                                    if let Some((orig, dest, route_str)) =
+                                        aircraft::parse_hexdb_route(&body)
+                                    {
+                                        enr.origin_icao = orig.clone();
+                                        enr.dest_icao = dest.clone();
+                                        enr.route_str = route_str;
+                                        if let Ok(r1) =
+                                            client.get(aircraft::hexdb_airport_url(&orig)).send().await
+                                        {
+                                            if r1.status().is_success() {
+                                                if let Ok(b1) = r1.text().await {
+                                                    if let Some((lbl, la, lo)) =
+                                                        aircraft::parse_hexdb_airport(&b1)
+                                                    {
+                                                        enr.origin_name = lbl;
+                                                        enr.origin_lat_lon = Some((la, lo));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Ok(r2) =
+                                            client.get(aircraft::hexdb_airport_url(&dest)).send().await
+                                        {
+                                            if r2.status().is_success() {
+                                                if let Ok(b2) = r2.text().await {
+                                                    if let Some((lbl, la, lo)) =
+                                                        aircraft::parse_hexdb_airport(&b2)
+                                                    {
+                                                        enr.dest_name = lbl;
+                                                        enr.dest_lat_lon = Some((la, lo));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Ok(mut g) = state.lock() {
+                        g.aircraft_enrichment.insert(key, enr);
+                    }
+                });
+            })
+            .ok();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut enr = AircraftEnrichment {
+                icao24: key.clone(),
+                loading: false,
+                ..Default::default()
+            };
+            if let Ok(body) = wasm_fetch_text(&aircraft::hexdb_aircraft_url(&key), &[]).await {
+                aircraft::parse_hexdb_aircraft(&body, &mut enr);
+            }
+            let cs = callsign.trim();
+            if cs.len() >= 3 {
+                if let Ok(body) = wasm_fetch_text(&aircraft::hexdb_route_url(cs), &[]).await {
+                    if let Some((orig, dest, route_str)) = aircraft::parse_hexdb_route(&body) {
+                        enr.origin_icao = orig.clone();
+                        enr.dest_icao = dest.clone();
+                        enr.route_str = route_str;
+                        if let Ok(b1) =
+                            wasm_fetch_text(&aircraft::hexdb_airport_url(&orig), &[]).await
+                        {
+                            if let Some((lbl, la, lo)) = aircraft::parse_hexdb_airport(&b1) {
+                                enr.origin_name = lbl;
+                                enr.origin_lat_lon = Some((la, lo));
+                            }
+                        }
+                        if let Ok(b2) =
+                            wasm_fetch_text(&aircraft::hexdb_airport_url(&dest), &[]).await
+                        {
+                            if let Some((lbl, la, lo)) = aircraft::parse_hexdb_airport(&b2) {
+                                enr.dest_name = lbl;
+                                enr.dest_lat_lon = Some((la, lo));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut g) = state.lock() {
+                g.aircraft_enrichment.insert(key, enr);
+            }
+        });
+    }
+}
+
+/// On-demand Multi-Provider Aggregated Global & Local Weather query for any `(lat, lon)`.
+/// Queries Open-Meteo (ECMWF + NOAA GFS + DWD ICON + 5-day forecast + Air Quality + Marine),
+/// MET Norway, Bright Sky DWD (in Europe), plus blends nearest live METAR station & NOAA NDBC buoy!
+pub fn request_aggregated_weather(state: SharedTelemetry, label: String, lat_deg: f64, lon_deg: f64) {
+    // Capture nearby live ground-truth METAR station & NDBC ocean buoy already in memory (< ~120 km)
+    let mut local_samples: Vec<weather::ProviderSample> = Vec::new();
+    let mut buoy_marine: Option<weather::MarineWeatherSnapshot> = None;
+    {
+        let Ok(mut g) = state.lock() else { return };
+        g.active_weather = Some(AggregatedWeather::loading_placeholder(
+            label.clone(),
+            lat_deg,
+            lon_deg,
+        ));
+
+        let deg_dist_sq = |a_lat: f64, a_lon: f64| -> f64 {
+            let dlat = a_lat - lat_deg;
+            let dlon = (a_lon - lon_deg) * lat_deg.to_radians().cos().abs().max(0.2);
+            dlat * dlat + dlon * dlon
+        };
+
+        // Nearest METAR station within ~1.2 deg (~130 km)
+        if let Some(st) = g
+            .weather_stations
+            .iter()
+            .filter(|s| deg_dist_sq(s.lat_deg, s.lon_deg) < 1.44)
+            .min_by(|a, b| {
+                deg_dist_sq(a.lat_deg, a.lon_deg)
+                    .partial_cmp(&deg_dist_sq(b.lat_deg, b.lon_deg))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            local_samples.push(weather::ProviderSample {
+                provider: format!("METAR {} (Local)", st.icao_id),
+                is_local_obs: true,
+                weight: 1.45,
+                temp_c: st.temp_c,
+                feels_like_c: None,
+                dewpoint_c: st.dewpoint_c,
+                humidity_pct: None,
+                pressure_hpa: st.pressure_hpa,
+                wind_speed_mps: st.wind_speed_kt.map(|kt| kt * 0.514_444),
+                wind_gust_mps: st.wind_gust_kt.map(|kt| kt * 0.514_444),
+                wind_dir_deg: st.wind_dir_deg,
+                cloud_cover_pct: None,
+                precip_mm_h: None,
+                visibility_km: st.visibility_km,
+                condition: if !st.wx_string.is_empty() {
+                    format!("{} ({})", st.wx_string, st.flight_cat)
+                } else {
+                    st.flight_cat.clone()
+                },
+            });
+        }
+
+        // Nearest NOAA NDBC buoy within ~1.4 deg (~150 km)
+        if let Some(b) = g
+            .buoys
+            .iter()
+            .filter(|b| (b.air_temp_c.is_some() || b.wave_height_m.is_some()) && deg_dist_sq(b.lat_deg, b.lon_deg) < 1.96)
+            .min_by(|a, b| {
+                deg_dist_sq(a.lat_deg, a.lon_deg)
+                    .partial_cmp(&deg_dist_sq(b.lat_deg, b.lon_deg))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            if b.air_temp_c.is_some() || b.wind_speed_mps.is_some() || b.pressure_hpa.is_some() {
+                local_samples.push(weather::ProviderSample {
+                    provider: format!("NOAA NDBC {} (Buoy)", b.id),
+                    is_local_obs: true,
+                    weight: 1.35,
+                    temp_c: b.air_temp_c,
+                    feels_like_c: None,
+                    dewpoint_c: None,
+                    humidity_pct: None,
+                    pressure_hpa: b.pressure_hpa,
+                    wind_speed_mps: b.wind_speed_mps,
+                    wind_gust_mps: None,
+                    wind_dir_deg: b.wind_dir_deg,
+                    cloud_cover_pct: None,
+                    precip_mm_h: None,
+                    visibility_km: None,
+                    condition: String::new(),
+                });
+            }
+            if b.wave_height_m.is_some() || b.water_temp_c.is_some() {
+                buoy_marine = Some(weather::MarineWeatherSnapshot {
+                    wave_height_m: b.wave_height_m,
+                    wave_period_s: b.wave_period_s,
+                    sea_surface_temp_c: b.water_temp_c,
+                });
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::Builder::new()
+            .name("terra-weather-agg".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    let Ok(client) = reqwest::Client::builder()
+                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
+                        .timeout(std::time::Duration::from_secs(9))
+                        .gzip(true)
+                        .build()
+                    else {
+                        return;
+                    };
+
+                    let mut samples = local_samples;
+                    let mut daily = Vec::new();
+                    let mut aq = weather::AirQualitySnapshot::default();
+                    let mut marine = buoy_marine.unwrap_or_default();
+
+                    let om_fut = client.get(weather::open_meteo_ensemble_url(lat_deg, lon_deg)).send();
+                    let aq_fut = client.get(weather::open_meteo_aq_url(lat_deg, lon_deg)).send();
+                    let mar_fut = client.get(weather::open_meteo_marine_url(lat_deg, lon_deg)).send();
+                    let met_fut = client.get(weather::met_norway_url(lat_deg, lon_deg)).send();
+
+                    let (om_r, aq_r, mar_r, met_r) = tokio::join!(om_fut, aq_fut, mar_fut, met_fut);
+
+                    if let Ok(r) = om_r {
+                        if r.status().is_success() {
+                            if let Ok(body) = r.text().await {
+                                let (s, d) = weather::parse_open_meteo_ensemble(&body);
+                                samples.extend(s);
+                                daily = d;
+                            }
+                        }
+                    }
+                    if let Ok(r) = aq_r {
+                        if r.status().is_success() {
+                            if let Ok(body) = r.text().await {
+                                aq = weather::parse_open_meteo_aq(&body);
+                            }
+                        }
+                    }
+                    if let Ok(r) = mar_r {
+                        if r.status().is_success() {
+                            if let Ok(body) = r.text().await {
+                                let m = weather::parse_open_meteo_marine(&body);
+                                if marine.wave_height_m.is_none() {
+                                    marine.wave_height_m = m.wave_height_m;
+                                }
+                                if marine.wave_period_s.is_none() {
+                                    marine.wave_period_s = m.wave_period_s;
+                                }
+                                if marine.sea_surface_temp_c.is_none() {
+                                    marine.sea_surface_temp_c = m.sea_surface_temp_c;
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(r) = met_r {
+                        if r.status().is_success() {
+                            if let Ok(body) = r.text().await {
+                                if let Some(s) = weather::parse_met_norway(&body) {
+                                    samples.push(s);
+                                }
+                            }
+                        }
+                    }
+
+                    // Regional Local Provider: Bright Sky (German Weather Service DWD) for Central Europe
+                    if weather::in_central_europe(lat_deg, lon_deg) {
+                        if let Ok(r) = client.get(weather::brightsky_url(lat_deg, lon_deg)).send().await {
+                            if r.status().is_success() {
+                                if let Ok(body) = r.text().await {
+                                    if let Some(s) = weather::parse_brightsky_dwd(&body) {
+                                        samples.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let report = weather::aggregate_weather_samples(
+                        label, lat_deg, lon_deg, samples, aq, marine, daily,
+                    );
+                    if let Ok(mut g) = state.lock() {
+                        g.active_weather = Some(report);
+                    }
+                });
+            })
+            .ok();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut samples = local_samples;
+            let mut daily = Vec::new();
+            let mut aq = weather::AirQualitySnapshot::default();
+            let marine = buoy_marine.unwrap_or_default();
+
+            if let Ok(body) = wasm_fetch_text(&weather::met_norway_url(lat_deg, lon_deg), &[]).await {
+                if let Some(s) = weather::parse_met_norway(&body) {
+                    samples.push(s);
+                }
+            }
+            if let Ok(body) =
+                wasm_fetch_text(&weather::open_meteo_ensemble_url(lat_deg, lon_deg), &[]).await
+            {
+                let (s, d) = weather::parse_open_meteo_ensemble(&body);
+                samples.extend(s);
+                daily = d;
+            }
+            if let Ok(body) = wasm_fetch_text(&weather::open_meteo_aq_url(lat_deg, lon_deg), &[]).await {
+                aq = weather::parse_open_meteo_aq(&body);
+            }
+            let report = weather::aggregate_weather_samples(
+                label, lat_deg, lon_deg, samples, aq, marine, daily,
+            );
+            if let Ok(mut g) = state.lock() {
+                g.active_weather = Some(report);
+            }
+        });
+    }
+}
+
+/// On-demand tile-cached street & neighborhood reverse geocoder via Photon (OSM/Komoot).
+/// Only fires when `street_detail` is enabled and camera zooms below 250 km altitude,
+/// deduplicated per ~0.033° (~3.5 km) tile so upstream is never spammed.
+pub fn request_street_labels(
+    state: SharedTelemetry,
+    lat_deg: f64,
+    lon_deg: f64,
+    relay_url: Option<String>,
+) {
+    let tile = ((lat_deg * 30.0).round() as i32, (lon_deg * 30.0).round() as i32);
+    {
+        let Ok(mut g) = state.lock() else { return };
+        if g.last_street_tile == Some(tile) {
+            return;
+        }
+        g.last_street_tile = Some(tile);
+    }
+
+    let url = events::photon_reverse_url(lat_deg, lon_deg, relay_url.as_deref());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::Builder::new()
+            .name("terra-photon-streets".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    let Ok(client) = reqwest::Client::builder()
+                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
+                        .timeout(std::time::Duration::from_secs(7))
+                        .build()
+                    else {
+                        return;
+                    };
+                    if let Ok(resp) = client.get(&url).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                let labels = events::parse_photon_reverse_streets(&body);
+                                if let Ok(mut g) = state.lock() {
+                                    g.street_labels = labels;
+                                }
+                            }
+                        }
+                    }
+                });
+            })
+            .ok();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(body) = wasm_fetch_text(&url, &[]).await {
+                let labels = events::parse_photon_reverse_streets(&body);
+                if let Ok(mut g) = state.lock() {
+                    g.street_labels = labels;
+                }
+            }
+        });
+    }
 }

@@ -1,17 +1,76 @@
-//! Real-time maritime AIS vessel tracking:
-//! 1. Digitraffic Finland public real-time AIS API (zero API key, Baltic/North Sea container/cargo/tanker fleet)
-//! 2. AISStream.io global WebSocket AIS stream (free API key via --aisstream-key / AISSTREAM_API_KEY / Wallpaper Engine property)
-//! 3. Smooth WGS-84 geodesic dead-reckoning by SOG (knots) and COG (degrees)
+//! Real-time maritime AIS vessel tracking & classification:
+//! 1. Digitraffic Finland public real-time AIS locations + vessel static metadata (type, dimensions, draught, destination, IMO)
+//! 2. Open Waters AIS & AISStream.io global WebSocket streams (`PositionReport` + `ShipStaticData`)
+//! 3. Vessel class distinction (Military/Naval, Fishing, Passenger, Cargo, Tanker, Special) + MMSI Flag-State MID lookup
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::geodesy::dead_reckon;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShipCategory {
+    Military,
+    Fishing,
+    Passenger,
+    Cargo,
+    Tanker,
+    Special,
+    Other,
+}
+
+impl ShipCategory {
+    pub fn from_ais_type(code: u8) -> Self {
+        match code {
+            30 => Self::Fishing,
+            35 | 55 => Self::Military, // Military Ops (35) & Law Enforcement / Coast Guard (55)
+            60..=69 => Self::Passenger,
+            70..=79 => Self::Cargo,
+            80..=89 => Self::Tanker,
+            31..=34 | 36..=39 | 50..=54 | 56..=59 => Self::Special,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Military => "MILITARY / NAVAL",
+            Self::Fishing => "FISHING VESSEL",
+            Self::Passenger => "PASSENGER / FERRY",
+            Self::Cargo => "CARGO / CONTAINER",
+            Self::Tanker => "TANKER",
+            Self::Special => "SPECIAL / WORKBOAT",
+            Self::Other => "MERCHANT VESSEL",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ShipStaticMeta {
+    pub mmsi: u64,
+    pub name: String,
+    pub callsign: String,
+    pub imo: Option<u64>,
+    pub destination: String,
+    pub ship_type: u8,
+    pub draught_m: Option<f32>,
+    pub length_m: Option<u16>,
+    pub beam_m: Option<u16>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Ship {
     pub mmsi: u64,
     pub name: String,
+    pub callsign: String,
+    pub imo: Option<u64>,
+    pub destination: String,
+    pub ship_type: u8,
+    pub category: ShipCategory,
+    pub flag_country: &'static str,
+    pub draught_m: Option<f32>,
+    pub length_m: Option<u16>,
+    pub beam_m: Option<u16>,
     pub lat_deg: f64,
     pub lon_deg: f64,
     /// Speed over ground in knots
@@ -29,6 +88,82 @@ impl Ship {
         let dt_clamped = dt.clamp(0.0, 120.0);
         let speed_mps = self.sog_knots * 0.514_444;
         dead_reckon(self.lat_deg, self.lon_deg, speed_mps, self.cog_deg, dt_clamped)
+    }
+
+    pub fn apply_static_meta(&mut self, meta: &ShipStaticMeta) {
+        if !meta.name.is_empty() {
+            self.name = meta.name.clone();
+        }
+        if !meta.callsign.is_empty() {
+            self.callsign = meta.callsign.clone();
+        }
+        if meta.imo.is_some() {
+            self.imo = meta.imo;
+        }
+        if !meta.destination.is_empty() {
+            self.destination = meta.destination.clone();
+        }
+        if meta.ship_type > 0 {
+            self.ship_type = meta.ship_type;
+            self.category = ShipCategory::from_ais_type(meta.ship_type);
+        }
+        if meta.draught_m.is_some() {
+            self.draught_m = meta.draught_m;
+        }
+        if meta.length_m.is_some() {
+            self.length_m = meta.length_m;
+        }
+        if meta.beam_m.is_some() {
+            self.beam_m = meta.beam_m;
+        }
+        // Fallback: nav_status 7 = Engaged in fishing
+        if self.nav_status == 7 && self.category == ShipCategory::Other {
+            self.category = ShipCategory::Fishing;
+        }
+    }
+
+    pub fn nav_status_label(&self) -> &'static str {
+        match self.nav_status {
+            0 => "Underway (Engine)",
+            1 => "At Anchor",
+            2 => "Not Under Command",
+            3 => "Restricted Maneuverability",
+            4 => "Constrained by Draught",
+            5 => "Moored",
+            6 => "Aground",
+            7 => "Engaged in Fishing",
+            8 => "Underway (Sailing)",
+            11 | 12 => "Towing",
+            14 => "AIS-SART / Distress",
+            _ => "Status Undefined",
+        }
+    }
+}
+
+/// Resolve ITU Maritime Identification Digits (first 3 digits of 9-digit MMSI) to flag state.
+pub fn mmsi_flag_country(mmsi: u64) -> &'static str {
+    let mid = (mmsi / 1_000_000) as u32;
+    match mid {
+        201 => "Albania", 205 => "Belgium", 207 => "Bulgaria", 209 | 210 | 212 => "Cyprus",
+        211 | 218 => "Germany", 215 => "Malta", 219 | 220 => "Denmark", 224 | 225 => "Spain",
+        226..=228 => "France", 229 | 248 | 249 | 256 => "Malta", 230 => "Finland",
+        231 => "Faroe Islands", 232..=235 => "United Kingdom", 236 => "Gibraltar",
+        237 | 239..=241 => "Greece", 238 => "Croatia", 244..=246 => "Netherlands",
+        247 => "Italy", 250 => "Ireland", 251 => "Iceland", 255 => "Portugal (Madeira)",
+        257..=259 => "Norway", 261 => "Poland", 263 => "Portugal", 264 => "Romania",
+        265 | 266 => "Sweden", 269 => "Switzerland", 271 => "Turkey", 272 => "Ukraine",
+        273 => "Russia", 275 => "Latvia", 276 => "Estonia", 277 => "Lithuania",
+        304 | 305 => "Antigua & Barbuda", 306 => "Curacao", 308 | 309 | 311 => "Bahamas",
+        310 => "Bermuda", 312 => "Belize", 314 => "Barbados", 316 => "Canada",
+        319 => "Cayman Islands", 338 | 366..=369 => "United States", 345 => "Mexico",
+        351..=357 | 370..=374 => "Panama", 375..=377 => "St. Vincent & Grenadines",
+        412..=414 => "China", 416 => "Taiwan", 419 => "India", 422 => "Iran",
+        428 => "Israel", 431 | 432 => "Japan", 440 | 441 => "South Korea",
+        470 => "UAE", 477 => "Hong Kong", 503 => "Australia", 512 => "New Zealand",
+        525 => "Indonesia", 533 => "Malaysia", 538 => "Marshall Islands",
+        548 => "Philippines", 563..=566 => "Singapore", 567 => "Thailand",
+        574 => "Vietnam", 636 | 637 => "Liberia", 710 => "Brazil", 725 => "Chile",
+        _ => "International",
     }
 }
 
@@ -85,9 +220,24 @@ pub fn parse_digitraffic_ais(json: &str) -> Vec<Ship> {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u8;
 
+        let category = if nav_status == 7 {
+            ShipCategory::Fishing
+        } else {
+            ShipCategory::Other
+        };
+
         out.push(Ship {
             mmsi,
             name: format!("MMSI {mmsi}"),
+            callsign: String::new(),
+            imo: None,
+            destination: String::new(),
+            ship_type: 0,
+            category,
+            flag_country: mmsi_flag_country(mmsi),
+            draught_m: None,
+            length_m: None,
+            beam_m: None,
             lat_deg: lat,
             lon_deg: lon,
             sog_knots,
@@ -95,6 +245,63 @@ pub fn parse_digitraffic_ais(json: &str) -> Vec<Ship> {
             nav_status,
             updated_utc: now,
             source: "DIGITRAFFIC-AIS",
+        });
+    }
+    out
+}
+
+/// Parse Digitraffic Finland `/api/ais/v1/vessels` static metadata array.
+pub fn parse_digitraffic_vessels_meta(json: &str) -> Vec<ShipStaticMeta> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(arr) = root.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let Some(mmsi) = v.get("mmsi").and_then(|x| x.as_u64()).filter(|&m| m > 0) else {
+            continue;
+        };
+        let name = v
+            .get("name")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let callsign = v
+            .get("callSign")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let destination = v
+            .get("destination")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let imo = v.get("imo").and_then(|x| x.as_u64()).filter(|&n| n > 0);
+        let ship_type = v.get("shipType").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+        let draught_m = v
+            .get("draught")
+            .and_then(|x| x.as_f64())
+            .filter(|&d| d > 0.0)
+            .map(|d| (d / 10.0) as f32);
+        let ref_a = v.get("referencePointA").and_then(|x| x.as_u64()).unwrap_or(0);
+        let ref_b = v.get("referencePointB").and_then(|x| x.as_u64()).unwrap_or(0);
+        let ref_c = v.get("referencePointC").and_then(|x| x.as_u64()).unwrap_or(0);
+        let ref_d = v.get("referencePointD").and_then(|x| x.as_u64()).unwrap_or(0);
+        let length_m = (ref_a + ref_b > 0).then_some((ref_a + ref_b).min(500) as u16);
+        let beam_m = (ref_c + ref_d > 0).then_some((ref_c + ref_d).min(120) as u16);
+
+        out.push(ShipStaticMeta {
+            mmsi,
+            name,
+            callsign,
+            imo,
+            destination,
+            ship_type,
+            draught_m,
+            length_m,
+            beam_m,
         });
     }
     out
@@ -134,9 +341,24 @@ pub fn parse_aisstream_message(json: &str) -> Option<Ship> {
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u8;
 
+    let category = if nav_status == 7 {
+        ShipCategory::Fishing
+    } else {
+        ShipCategory::Other
+    };
+
     Some(Ship {
         mmsi,
         name,
+        callsign: String::new(),
+        imo: None,
+        destination: String::new(),
+        ship_type: 0,
+        category,
+        flag_country: mmsi_flag_country(mmsi),
+        draught_m: None,
+        length_m: None,
+        beam_m: None,
         lat_deg: lat,
         lon_deg: lon,
         sog_knots,
@@ -144,6 +366,55 @@ pub fn parse_aisstream_message(json: &str) -> Option<Ship> {
         nav_status,
         updated_utc: Utc::now(),
         source: "AISSTREAM-GLOBAL",
+    })
+}
+
+/// Parse AISStream.io `ShipStaticData` message for rich vessel classification & dimensions.
+pub fn parse_aisstream_static(json: &str) -> Option<ShipStaticMeta> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let meta = root.get("MetaData")?;
+    let mmsi = meta.get("MMSI").and_then(|v| v.as_u64())?;
+    let sd = root.get("Message")?.get("ShipStaticData")?;
+    let name = sd
+        .get("Name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let callsign = sd
+        .get("CallSign")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let destination = sd
+        .get("Destination")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let imo = sd.get("ImoNumber").and_then(|v| v.as_u64()).filter(|&n| n > 0);
+    let ship_type = sd.get("Type").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+    let draught_m = sd
+        .get("MaximumStaticDraught")
+        .and_then(|v| v.as_f64())
+        .filter(|&d| d > 0.0)
+        .map(|d| d as f32);
+    let dim = sd.get("Dimension");
+    let a = dim.and_then(|d| d.get("A")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let b = dim.and_then(|d| d.get("B")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let c = dim.and_then(|d| d.get("C")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let d = dim.and_then(|d| d.get("D")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let length_m = (a + b > 0).then_some((a + b).min(500) as u16);
+    let beam_m = (c + d > 0).then_some((c + d).min(120) as u16);
+
+    Some(ShipStaticMeta {
+        mmsi,
+        name,
+        callsign,
+        imo,
+        destination,
+        ship_type,
+        draught_m,
+        length_m,
+        beam_m,
     })
 }
 
@@ -155,11 +426,40 @@ pub fn digitraffic_url(relay_url: Option<&str>) -> String {
     }
 }
 
+pub fn digitraffic_vessels_url(relay_url: Option<&str>) -> String {
+    if let Some(relay) = relay_url {
+        format!("{}/api/ships/digitraffic-meta", relay.trim_end_matches('/'))
+    } else {
+        "https://meri.digitraffic.fi/api/ais/v1/vessels".to_string()
+    }
+}
+
 pub fn aisstream_subscription_json(api_key: &str) -> String {
     serde_json::json!({
         "APIKey": api_key,
         "BoundingBoxes": [[[-90.0, -180.0], [90.0, 180.0]]],
-        "FilterMessageTypes": ["PositionReport", "StandardClassBPositionReport"]
+        "FilterMessageTypes": ["PositionReport", "StandardClassBPositionReport", "ShipStaticData"]
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_digitraffic_meta_and_ship_categories() {
+        assert_eq!(ShipCategory::from_ais_type(30), ShipCategory::Fishing);
+        assert_eq!(ShipCategory::from_ais_type(35), ShipCategory::Military);
+        assert_eq!(ShipCategory::from_ais_type(80), ShipCategory::Tanker);
+        assert_eq!(mmsi_flag_country(230999000), "Finland");
+        assert_eq!(mmsi_flag_country(235001234), "United Kingdom");
+
+        let meta_json = r#"[{"mmsi":273458830,"name":"SGV-FLOT","callSign":"UBSB","destination":"RU KGD","draught":36,"imo":8033089,"shipType":30,"referencePointA":90,"referencePointB":29,"referencePointC":8,"referencePointD":5}]"#;
+        let metas = parse_digitraffic_vessels_meta(meta_json);
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].length_m, Some(119));
+        assert_eq!(metas[0].beam_m, Some(13));
+        assert_eq!(metas[0].draught_m, Some(3.6));
+    }
 }

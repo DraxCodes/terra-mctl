@@ -889,7 +889,17 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             ttl: TTL_DIGITRAFFIC,
             content_type: "application/json; charset=utf-8",
             extra_headers: vec![
-                ("Digitraffic-User", "TERRA-MCTL/0.1"),
+                ("Digitraffic-User", "TERRA-MCTL/0.2"),
+                ("Accept", "application/json"),
+            ],
+        }),
+        "/api/ships/digitraffic-meta" => Ok(UpstreamSpec {
+            cache_key: "ships:digitraffic-meta".into(),
+            url: "https://meri.digitraffic.fi/api/ais/v1/vessels".into(),
+            ttl: Duration::from_secs(600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![
+                ("Digitraffic-User", "TERRA-MCTL/0.2"),
                 ("Accept", "application/json"),
             ],
         }),
@@ -957,6 +967,13 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             content_type: "application/json; charset=utf-8",
             extra_headers: vec![("Accept", "application/json")],
         }),
+        "/api/weather/metar" => Ok(UpstreamSpec {
+            cache_key: "weather:metar".into(),
+            url: "https://aviationweather.gov/api/data/metar?ids=KJFK,KLAX,KORD,KATL,KDFW,KDEN,KSEA,KMIA,PANC,PHNL,CYYZ,CYVR,MMMX,SBGR,SCEL,SAEZ,SKBO,SPJC,EGLL,EGCC,LFPG,EDDF,EDDM,EHAM,LEMD,LIRF,LSZH,ESSA,ENGM,EFHK,EKCH,BIKF,EIDW,LPPT,LGAV,LTFM,EPWA,HECA,FAOR,DNMM,HKJK,GMMN,OMDB,OERK,OTHH,LLBG,VIDP,VABB,VOBL,WSSS,WMKK,VTBS,WIII,RPLL,VHHH,ZBAA,ZSPD,RCTP,RJTT,RJBB,RKSI,YSSY,YMML,YPPH,NZAA,NZCH,TJSJ,MROC,SVMI,FIMP,FACT,OAKB&format=json".into(),
+            ttl: TTL_NHC,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+        }),
         "/api/events/gdacs" => Ok(UpstreamSpec {
             cache_key: "events:gdacs".into(),
             url: "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?alertlevel=Green;Orange;Red&eventlist=TC;FL;VO;WF;DR".into(),
@@ -984,6 +1001,40 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             content_type: "application/json; charset=utf-8",
             extra_headers: vec![("Accept", "application/json")],
         }),
+        "/api/news/bbc" => Ok(UpstreamSpec {
+            cache_key: "news:bbc".into(),
+            url: "https://feeds.bbci.co.uk/news/world/rss.xml".into(),
+            ttl: TTL_EVENTS,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+        }),
+        "/api/news/aljazeera" => Ok(UpstreamSpec {
+            cache_key: "news:aljazeera".into(),
+            url: "https://www.aljazeera.com/xml/rss/all.xml".into(),
+            ttl: TTL_EVENTS,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+        }),
+        "/api/geo/streets" => {
+            let params = parse_query_params(query);
+            let lat: f64 = params
+                .get("lat")
+                .ok_or_else(|| (400, "Bad Request", "Missing 'lat'".into()))?
+                .parse()
+                .map_err(|_| (400, "Bad Request", "Invalid 'lat'".into()))?;
+            let lon: f64 = params
+                .get("lon")
+                .ok_or_else(|| (400, "Bad Request", "Missing 'lon'".into()))?
+                .parse()
+                .map_err(|_| (400, "Bad Request", "Invalid 'lon'".into()))?;
+            Ok(UpstreamSpec {
+                cache_key: format!("geo:streets:{lat:.2}:{lon:.2}"),
+                url: format!("https://photon.komoot.io/reverse?lon={lon:.4}&lat={lat:.4}&limit=10"),
+                ttl: Duration::from_secs(600),
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+            })
+        }
         "/api/events/firms" => {
             let params = parse_query_params(query);
             let key = params

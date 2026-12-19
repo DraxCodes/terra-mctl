@@ -25,7 +25,11 @@ use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 use crate::camera::PlanetCamera;
 use crate::config::{AppConfig, ProjectionMode, StyleTheme};
 use crate::feeds::satellites::ISS_NORAD_ID;
-use crate::feeds::{spawn_feeds, SelectedTarget, SharedTelemetry, TelemetryState};
+use crate::feeds::ships::ShipCategory;
+use crate::feeds::{
+    request_aggregated_weather, request_aircraft_enrichment, request_street_labels, spawn_feeds,
+    SelectedTarget, SharedTelemetry, TelemetryState,
+};
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
 use crate::renderer::PlanetRenderer;
@@ -184,6 +188,11 @@ impl TerraApp {
                     self.camera.fly_to(st.lat, st.lon, 0.0, 3_600.0);
                 }
             }
+            SelectedTarget::SubmarineCable(idx) => {
+                if let Some(c) = self.geo.cables.get(*idx) {
+                    self.camera.fly_to(c.anchor_lat, c.anchor_lon, 0.0, 5_200.0);
+                }
+            }
             SelectedTarget::Buoy(id) => {
                 if let Some(b) = tele.buoys.iter().find(|b| b.id == *id) {
                     self.camera.fly_to(b.lat_deg, b.lon_deg, 0.0, 3_200.0);
@@ -214,9 +223,24 @@ impl TerraApp {
                     self.camera.fly_to(w.lat_deg, w.lon_deg, 0.0, 2_600.0);
                 }
             }
+            SelectedTarget::WeatherStation(id) => {
+                if let Some(s) = tele.weather_stations.iter().find(|s| s.icao_id == *id) {
+                    self.camera.fly_to(s.lat_deg, s.lon_deg, 0.0, 2_800.0);
+                }
+            }
+            SelectedTarget::WeatherPoint => {
+                if let Some(w) = tele.active_weather.as_ref() {
+                    self.camera.fly_to(w.lat_deg, w.lon_deg, 0.0, 3_200.0);
+                }
+            }
             SelectedTarget::InternetOutage(id) => {
                 if let Some(o) = tele.internet_outages.iter().find(|o| o.id == *id) {
                     self.camera.fly_to(o.lat_deg, o.lon_deg, 0.0, 5_000.0);
+                }
+            }
+            SelectedTarget::GpsJam(hex) => {
+                if let Some(z) = tele.gps_jam_zones.iter().find(|z| z.hex_id == *hex) {
+                    self.camera.fly_to(z.lat_deg, z.lon_deg, 0.0, 3_200.0);
                 }
             }
             SelectedTarget::DsnDish(name) => {
@@ -227,6 +251,11 @@ impl TerraApp {
             SelectedTarget::OrbitalLaunch(id) => {
                 if let Some(l) = tele.launches.iter().find(|l| l.id == *id) {
                     self.camera.fly_to(l.lat_deg, l.lon_deg, 0.0, 3_600.0);
+                }
+            }
+            SelectedTarget::NewsItem(id) => {
+                if let Some(n) = tele.news_items.iter().find(|n| n.id == *id) {
+                    self.camera.fly_to(n.lat_deg, n.lon_deg, 0.0, 4_200.0);
                 }
             }
         }
@@ -247,10 +276,10 @@ impl TerraApp {
         let mut best_dist = 22.0_f32;
         let mut best_target: Option<SelectedTarget> = None;
 
-        // Priority 1: Satellites & ISS
+        // Priority 1: Satellites & ISS (filtered by active mission categories)
         if self.config.layers.satellites {
             for sat in &tele.satellites {
-                if !sat.valid {
+                if !sat.valid || !sat.category.is_enabled(&self.config.layers) {
                     continue;
                 }
                 let f = geodetic_to_flat_vec2(sat.lat_deg, sat.lon_deg);
@@ -319,6 +348,19 @@ impl TerraApp {
                 }
             }
         }
+        if self.config.layers.weather_stations {
+            for s in &tele.weather_stations {
+                let g = geodetic_to_world_vec3(s.lat_deg, s.lon_deg, 4_700.0);
+                let f = geodetic_to_flat_vec2(s.lat_deg, s.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::WeatherStation(s.icao_id.clone()));
+                    }
+                }
+            }
+        }
         if self.config.layers.internet_outages {
             for o in &tele.internet_outages {
                 let g = geodetic_to_world_vec3(o.lat_deg, o.lon_deg, 5_000.0);
@@ -328,6 +370,32 @@ impl TerraApp {
                     if d < best_dist {
                         best_dist = d;
                         best_target = Some(SelectedTarget::InternetOutage(o.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.gps_jamming {
+            for z in &tele.gps_jam_zones {
+                let g = geodetic_to_world_vec3(z.lat_deg, z.lon_deg, 4_400.0);
+                let f = geodetic_to_flat_vec2(z.lat_deg, z.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::GpsJam(z.hex_id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.news_events {
+            for item in &tele.news_items {
+                let g = geodetic_to_world_vec3(item.lat_deg, item.lon_deg, 4_850.0);
+                let f = geodetic_to_flat_vec2(item.lat_deg, item.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::NewsItem(item.id.clone()));
                     }
                 }
             }
@@ -387,9 +455,15 @@ impl TerraApp {
             }
         }
 
-        // Priority 4: Aircraft, Ships, Landing Stations / IXPs
-        if self.config.layers.aircraft {
+        // Priority 4: Aircraft (Civil + Military), Ships (Civil + Military + Fishing), Landing Stations / IXPs
+        if self.config.layers.aircraft || self.config.layers.military_aircraft {
             for ac in &tele.aircraft {
+                if ac.is_military && !self.config.layers.military_aircraft {
+                    continue;
+                }
+                if !ac.is_military && !self.config.layers.aircraft {
+                    continue;
+                }
                 let (lat, lon, alt) = ac.current_position(now);
                 let g = geodetic_to_world_vec3(lat, lon, alt.max(4_500.0));
                 let f = geodetic_to_flat_vec2(lat, lon);
@@ -402,8 +476,16 @@ impl TerraApp {
                 }
             }
         }
-        if self.config.layers.ships {
+        if self.config.layers.ships || self.config.layers.military_ships || self.config.layers.fishing_ships {
             for ship in tele.ships.values() {
+                let allowed = match ship.category {
+                    ShipCategory::Military => self.config.layers.military_ships,
+                    ShipCategory::Fishing => self.config.layers.fishing_ships,
+                    _ => self.config.layers.ships,
+                };
+                if !allowed {
+                    continue;
+                }
                 let (lat, lon) = ship.current_position(now);
                 let g = geodetic_to_world_vec3(lat, lon, 3_600.0);
                 let f = geodetic_to_flat_vec2(lat, lon);
@@ -429,10 +511,45 @@ impl TerraApp {
                 }
             }
         }
+        if self.config.layers.submarine_cables {
+            for (idx, cab) in self.geo.cables.iter().enumerate() {
+                let g = glam::Vec3::from_array(cab.pos_globe);
+                let f = glam::Vec2::from_array(cab.pos_flat);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::SubmarineCable(idx));
+                    }
+                }
+            }
+        }
 
+        let mut enrich_air: Option<(String, String)> = None;
+        let mut fetch_wx: Option<(String, f64, f64)> = None;
         if let Some(target) = best_target {
+            match target {
+                SelectedTarget::Aircraft(ref icao) => {
+                    if let Some(ac) = tele.aircraft.iter().find(|a| &a.icao24 == icao) {
+                        enrich_air = Some((ac.icao24.clone(), ac.callsign.clone()));
+                    }
+                }
+                SelectedTarget::WeatherStation(ref icao) => {
+                    if let Some(st) = tele.weather_stations.iter().find(|s| &s.icao_id == icao) {
+                        fetch_wx = Some((format!("{} ({})", st.name, st.icao_id), st.lat_deg, st.lon_deg));
+                    }
+                }
+                _ => {}
+            }
             tele.track_iss = false;
             tele.selected = Some(target);
+        }
+        drop(tele);
+        if let Some((icao, cs)) = enrich_air {
+            request_aircraft_enrichment(self.telemetry.clone(), icao, cs);
+        }
+        if let Some((lbl, lat, lon)) = fetch_wx {
+            request_aggregated_weather(self.telemetry.clone(), lbl, lat, lon);
         }
     }
 
@@ -522,7 +639,8 @@ impl TerraApp {
                     || self.config.layers.severe_weather
                     || self.config.layers.disasters
                     || self.config.layers.thermal_firms
-                    || self.config.layers.conflicts;
+                    || self.config.layers.conflicts
+                    || self.config.layers.news_events;
                 let next = !earth_on;
                 self.config.layers.earthquakes = next;
                 self.config.layers.lightning = next;
@@ -530,6 +648,7 @@ impl TerraApp {
                 self.config.layers.disasters = next;
                 self.config.layers.thermal_firms = next;
                 self.config.layers.conflicts = next;
+                self.config.layers.news_events = next;
             }
             KeyCode::F6 => self.config.layers.crt_fx = !self.config.layers.crt_fx,
             _ => {}
@@ -596,6 +715,16 @@ impl TerraApp {
             self.config.auto_rotate && !self.dragging && iss_track_pos.is_none(),
             self.config.auto_rotate_speed,
         );
+
+        // Progressive zoom-in street detail via tile-cached Photon reverse geocoder (< 250 km altitude)
+        if self.config.layers.street_detail && self.camera.altitude_km() < 250.0 {
+            request_street_labels(
+                self.telemetry.clone(),
+                self.camera.lat_deg,
+                self.camera.lon_deg,
+                self.config.relay_url.clone(),
+            );
+        }
 
         let Some(gpu) = self.gpu.as_mut() else {
             return;
@@ -737,6 +866,12 @@ impl TerraApp {
         }
         if hud_action.reconnect_feeds {
             spawn_feeds(self.telemetry.clone(), &self.config);
+        }
+        if let Some((lbl, lat, lon)) = hud_action.query_weather {
+            if let Ok(mut tele) = self.telemetry.lock() {
+                tele.selected = Some(SelectedTarget::WeatherPoint);
+            }
+            request_aggregated_weather(self.telemetry.clone(), lbl, lat, lon);
         }
     }
 }

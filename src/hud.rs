@@ -15,8 +15,10 @@ use egui::{
 
 use crate::camera::PlanetCamera;
 use crate::config::{AppConfig, LayerPreset, ProjectionMode, StyleTheme};
+use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::{HUBBLE_NORAD_ID, ISS_NORAD_ID, TIANGONG_NORAD_ID};
+use crate::feeds::ships::ShipCategory;
 use crate::feeds::{FeedMeta, FeedStatus, SelectedTarget, TelemetryState};
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{
@@ -32,6 +34,7 @@ pub struct HudAction {
     pub projection_changed: Option<ProjectionMode>,
     pub preset_applied: Option<LayerPreset>,
     pub reconnect_feeds: bool,
+    pub query_weather: Option<(String, f64, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -324,7 +327,7 @@ pub fn draw_hud(
     }
 
     // 6. Left 280pt Collapsible Categorized Layer Browser & Settings/API Keys
-    draw_left_layer_browser(ctx, config, telemetry, geo, &pal, now, hud_h, &mut action);
+    draw_left_layer_browser(ctx, config, camera, telemetry, geo, &pal, now, hud_h, &mut action);
 
     // 7. Right 300pt Contextual Target Inspector (auto-hidden when telemetry.selected is None)
     if telemetry.selected.is_some() {
@@ -436,6 +439,117 @@ fn draw_screen_callouts(
         let pt = Pos2::new(px.x / ppp, px.y / ppp);
         bounds.contains(pt).then_some(pt)
     };
+
+    // Priority 0: Progressive Non-Overlapping Cartographic Labels (Countries -> Cities -> Streets)
+    if config.layers.map_labels {
+        let alt_km = camera.altitude_km();
+        let mut label_rects: Vec<Rect> = Vec::with_capacity(64);
+        let country_col = Color32::from_rgba_unmultiplied(
+            pal.text_dim.r(),
+            pal.text_dim.g(),
+            pal.text_dim.b(),
+            175,
+        );
+        let city_col = Color32::from_rgba_unmultiplied(
+            pal.text.r(),
+            pal.text.g(),
+            pal.text.b(),
+            185,
+        );
+        let street_col = Color32::from_rgba_unmultiplied(
+            pal.accent_bright.r(),
+            pal.accent_bright.g(),
+            pal.accent_bright.b(),
+            215,
+        );
+
+        let mut draw_map_label = |pos_globe: glam::Vec3,
+                                  pos_flat: glam::Vec2,
+                                  text: &str,
+                                  font_sz: f32,
+                                  col: Color32,
+                                  draw_dot: bool| {
+            let Some(pt) = project_pt(pos_globe, pos_flat) else {
+                return;
+            };
+            let galley = painter.layout_no_wrap(text.to_string(), FontId::monospace(font_sz), col);
+            let sz = galley.size();
+            let rect = Rect::from_center_size(
+                Pos2::new(pt.x, pt.y - if draw_dot { 7.0 } else { 0.0 }),
+                sz,
+            );
+            if !bounds.contains_rect(rect) {
+                return;
+            }
+            if label_rects.iter().any(|r| r.expand(4.0_f32).intersects(rect)) {
+                return;
+            }
+            label_rects.push(rect);
+            if draw_dot {
+                painter.circle_filled(pt, 1.6_f32, col);
+            }
+            // Subtle dark halo for crisp contrast over sunlit continents & bright data lines
+            painter.galley(
+                rect.min + Vec2::new(1.0_f32, 1.0_f32),
+                painter.layout_no_wrap(
+                    text.to_string(),
+                    FontId::monospace(font_sz),
+                    Color32::from_rgba_unmultiplied(2, 6, 10, 195),
+                ),
+                Color32::from_rgba_unmultiplied(2, 6, 10, 195),
+            );
+            painter.galley(rect.min, galley, col);
+        };
+
+        // Countries (visible from orbit down to regional zoom)
+        if alt_km > 1_100.0 {
+            let country_sz = if alt_km > 10_000.0 { 9.0_f32 } else { 10.0_f32 };
+            for lbl in geo.map_labels.iter().filter(|l| l.tier == 0) {
+                draw_map_label(
+                    glam::Vec3::from_array(lbl.pos_globe),
+                    glam::Vec2::from_array(lbl.pos_flat),
+                    lbl.name,
+                    country_sz,
+                    country_col,
+                    false,
+                );
+            }
+        }
+        // Tier-1 World Megacities / Capitals (< 12,000 km)
+        if alt_km < 12_000.0 {
+            for lbl in geo.map_labels.iter().filter(|l| l.tier == 1) {
+                draw_map_label(
+                    glam::Vec3::from_array(lbl.pos_globe),
+                    glam::Vec2::from_array(lbl.pos_flat),
+                    lbl.name,
+                    8.5_f32,
+                    city_col,
+                    true,
+                );
+            }
+        }
+        // Tier-2 Regional Cities (< 5,500 km)
+        if alt_km < 5_500.0 {
+            for lbl in geo.map_labels.iter().filter(|l| l.tier == 2) {
+                draw_map_label(
+                    glam::Vec3::from_array(lbl.pos_globe),
+                    glam::Vec2::from_array(lbl.pos_flat),
+                    lbl.name,
+                    8.0_f32,
+                    city_col,
+                    true,
+                );
+            }
+        }
+        // Live OSM/Photon Street & Neighborhood Labels when Street Detail enabled (< 250 km)
+        if config.layers.street_detail && alt_km < 250.0 {
+            for st in &telemetry.street_labels {
+                let g = geodetic_to_world_vec3(st.lat_deg, st.lon_deg, 1_000.0);
+                let f = geodetic_to_flat_vec2(st.lat_deg, st.lon_deg);
+                draw_map_label(g, f, &st.name, 8.5_f32, street_col, true);
+            }
+        }
+    }
 
     // Priority 1: Always label ISS (ZARYA) (altitude km + velocity km/s)
     let selected_is_iss = telemetry.selected == Some(SelectedTarget::Satellite(ISS_NORAD_ID));
@@ -908,6 +1022,52 @@ fn draw_selected_target_callout<F>(
                 }
             }
         }
+        SelectedTarget::WeatherStation(id) => {
+            if let Some(s) = telemetry.weather_stations.iter().find(|s| &s.icao_id == id) {
+                let pos_globe = geodetic_to_world_vec3(s.lat_deg, s.lon_deg, 1_200.0_f64);
+                let pos_flat = geodetic_to_flat_vec2(s.lat_deg, s.lon_deg);
+                if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                    let temp = s.temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into());
+                    let sub = format!("{temp} · {} · METAR", s.flight_cat);
+                    draw_tactical_callout(
+                        painter,
+                        pt,
+                        8.0_f32,
+                        pal.info,
+                        &format!("WX // {}", s.icao_id),
+                        Some(&sub),
+                        true,
+                        true,
+                        pal,
+                        bounds,
+                        placed_labels,
+                    );
+                }
+            }
+        }
+        SelectedTarget::WeatherPoint => {
+            if let Some(w) = telemetry.active_weather.as_ref() {
+                let pos_globe = geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 1_200.0_f64);
+                let pos_flat = geodetic_to_flat_vec2(w.lat_deg, w.lon_deg);
+                if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                    let temp = w.temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "...".into());
+                    let sub = format!("{temp} · {} SRC · {}%", w.providers.len(), w.confidence_pct);
+                    draw_tactical_callout(
+                        painter,
+                        pt,
+                        8.5_f32,
+                        pal.info,
+                        &format!("WX // {}", truncate_label(&w.label, 18)),
+                        Some(&sub),
+                        true,
+                        true,
+                        pal,
+                        bounds,
+                        placed_labels,
+                    );
+                }
+            }
+        }
         SelectedTarget::InternetOutage(id) => {
             if let Some(out) = telemetry.internet_outages.iter().find(|o| &o.id == id) {
                 let pos_globe = geodetic_to_world_vec3(out.lat_deg, out.lon_deg, 1_200.0_f64);
@@ -915,6 +1075,29 @@ fn draw_selected_target_callout<F>(
                 if let Some(pt) = project_pt(pos_globe, pos_flat) {
                     let title = format!("IODA // {}", truncate_label(&out.entity_name, 16));
                     let sub = format!("{} {}", out.datasource.to_uppercase(), out.level.to_uppercase());
+                    draw_tactical_callout(
+                        painter,
+                        pt,
+                        8.5_f32,
+                        pal.err,
+                        &title,
+                        Some(&sub),
+                        true,
+                        true,
+                        pal,
+                        bounds,
+                        placed_labels,
+                    );
+                }
+            }
+        }
+        SelectedTarget::GpsJam(hex) => {
+            if let Some(z) = telemetry.gps_jam_zones.iter().find(|z| &z.hex_id == hex) {
+                let pos_globe = geodetic_to_world_vec3(z.lat_deg, z.lon_deg, 1_400.0_f64);
+                let pos_flat = geodetic_to_flat_vec2(z.lat_deg, z.lon_deg);
+                if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                    let title = format!("GNSS EW // {:.0}% JAM", z.bad_ratio * 100.0);
+                    let sub = format!("H3 {} · {} BAD / {} OK", truncate_label(&z.hex_id, 10), z.bad_count, z.good_count);
                     draw_tactical_callout(
                         painter,
                         pt,
@@ -967,6 +1150,55 @@ fn draw_selected_target_callout<F>(
                         pal.ok,
                         &truncate_label(&l.name, 24),
                         Some(&truncate_label(&sub, 28)),
+                        true,
+                        true,
+                        pal,
+                        bounds,
+                        placed_labels,
+                    );
+                }
+            }
+        }
+        SelectedTarget::SubmarineCable(idx) => {
+            if let Some(c) = geo.cables.get(*idx) {
+                let pos_globe = glam::Vec3::from_array(c.pos_globe);
+                let pos_flat = glam::Vec2::from_array(c.pos_flat);
+                if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                    let sub = format!(
+                        "{:.0} Tbps · {:.0} km · {} peers",
+                        c.capacity_tbps, c.length_km, c.redundancy_peers
+                    );
+                    draw_tactical_callout(
+                        painter,
+                        pt,
+                        8.0_f32,
+                        pal.net_col,
+                        &format!("CABLE // {}", truncate_label(&c.name, 20)),
+                        Some(&sub),
+                        true,
+                        true,
+                        pal,
+                        bounds,
+                        placed_labels,
+                    );
+                }
+            }
+        }
+        SelectedTarget::NewsItem(id) => {
+            if let Some(n) = telemetry.news_items.iter().find(|n| &n.id == id) {
+                let pos_globe = geodetic_to_world_vec3(n.lat_deg, n.lon_deg, 1_500.0_f64);
+                let pos_flat = geodetic_to_flat_vec2(n.lat_deg, n.lon_deg);
+                if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                    let col = if n.is_military_related { pal.err } else { pal.warn };
+                    let tag = if n.is_military_related { "MIL NEWS" } else { "WORLD" };
+                    let sub = format!("{} · {}", n.region_label, n.source);
+                    draw_tactical_callout(
+                        painter,
+                        pt,
+                        8.5_f32,
+                        col,
+                        &format!("{tag} // {}", truncate_label(&n.title, 22)),
+                        Some(&sub),
                         true,
                         true,
                         pal,
@@ -1268,6 +1500,33 @@ fn draw_top_bar(
                         action.projection_changed = Some(next);
                     }
 
+                    // Multi-Provider Weather Aggregator quick trigger for camera center
+                    let wx_pill = Button::new(
+                        RichText::new("LOCAL WX")
+                            .font(FontId::monospace(9.5_f32))
+                            .color(pal.info)
+                            .strong(),
+                    )
+                    .fill(pal.bg_deep)
+                    .stroke(Stroke::new(1.0_f32, pal.info))
+                    .corner_radius(CornerRadius::same(1))
+                    .min_size(Vec2::new(0.0_f32, 18.0_f32));
+                    if ui
+                        .add(wx_pill)
+                        .on_hover_text("Aggregate multi-provider weather (ECMWF, GFS, ICON, MET Norway, Local DWD/METAR/NDBC) at current view center")
+                        .clicked()
+                    {
+                        action.query_weather = Some((
+                            format!(
+                                "{} {}",
+                                format_lat_short(camera.lat_deg),
+                                format_lon_short(camera.lon_deg)
+                            ),
+                            camera.lat_deg,
+                            camera.lon_deg,
+                        ));
+                    }
+
                     draw_vsep(ui, pal);
 
                     // FPS
@@ -1411,6 +1670,7 @@ fn draw_top_bar(
 fn draw_left_layer_browser(
     ctx: &Context,
     config: &mut AppConfig,
+    camera: &PlanetCamera,
     telemetry: &mut TelemetryState,
     geo: &GeoDataset,
     pal: &HudPalette,
@@ -1595,6 +1855,18 @@ fn draw_left_layer_browser(
                                 }
                             });
 
+                            // Satellite Category Filter Chips (STN / SCI / MIL / WX / COM / GNSS / OBS)
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(3.0_f32, 3.0_f32);
+                                sat_cat_chip(ui, "STN", &mut config.layers.sat_stations, pal.iss_col, pal);
+                                sat_cat_chip(ui, "SCI", &mut config.layers.sat_science, pal.info, pal);
+                                sat_cat_chip(ui, "MIL", &mut config.layers.sat_military, pal.err, pal);
+                                sat_cat_chip(ui, "WX", &mut config.layers.sat_weather, pal.air_col, pal);
+                                sat_cat_chip(ui, "COM", &mut config.layers.sat_comms, pal.dsn_col, pal);
+                                sat_cat_chip(ui, "GNSS", &mut config.layers.sat_gnss, pal.warn, pal);
+                                sat_cat_chip(ui, "OBS", &mut config.layers.sat_earth_obs, pal.ok, pal);
+                            });
+
                             layer_simple_row(ui, "Orbits", &mut config.layers.orbits, None, pal);
                             layer_feed_row_meta(
                                 ui,
@@ -1660,14 +1932,32 @@ fn draw_left_layer_browser(
                         });
 
                         // ---- 2. AVIATION & SEA ----
+                        let mil_air_cnt = telemetry.aircraft.iter().filter(|a| a.is_military).count();
+                        let civil_air_cnt = telemetry.aircraft.len().saturating_sub(mil_air_cnt);
+                        let mil_ship_cnt = telemetry
+                            .ships
+                            .values()
+                            .filter(|s| s.category == ShipCategory::Military)
+                            .count();
+                        let fish_ship_cnt = telemetry
+                            .ships
+                            .values()
+                            .filter(|s| s.category == ShipCategory::Fishing)
+                            .count();
+                        let civil_ship_cnt = telemetry
+                            .ships
+                            .len()
+                            .saturating_sub(mil_ship_cnt + fish_ship_cnt);
+
                         let air_sea_hdr = format!(
-                            "AVIATION & SEA  [{} AIR · {} AIS]",
+                            "AVIATION & SEA  [{} AIR · {} MIL · {} AIS]",
                             telemetry.aircraft.len(),
+                            mil_air_cnt,
                             telemetry.ships.len()
                         );
                         CollapsingHeader::new(
                             RichText::new(air_sea_hdr)
-                                .font(FontId::monospace(9.5_f32))
+                                .font(FontId::monospace(10.0_f32))
                                 .color(pal.accent_bright)
                                 .strong(),
                         )
@@ -1677,20 +1967,47 @@ fn draw_left_layer_browser(
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
                             layer_feed_row_meta(
                                 ui,
-                                "ADS-B Aircraft",
+                                "Civil Aircraft",
                                 &mut config.layers.aircraft,
-                                &format_commas_u64(telemetry.aircraft.len() as u64),
+                                &format_commas_u64(civil_air_cnt as u64),
                                 &telemetry.air_meta,
                                 now,
                                 pal,
                             );
+                            layer_feed_row(
+                                ui,
+                                "Military Air",
+                                &mut config.layers.military_aircraft,
+                                &format_commas_u64(mil_air_cnt as u64),
+                                "MIL-ADSB",
+                                pal.err,
+                                pal,
+                            );
                             layer_feed_row_meta(
                                 ui,
-                                "AIS Ships",
+                                "Merchant Ships",
                                 &mut config.layers.ships,
-                                &format_commas_u64(telemetry.ships.len() as u64),
+                                &format_commas_u64(civil_ship_cnt as u64),
                                 &telemetry.ship_meta,
                                 now,
+                                pal,
+                            );
+                            layer_feed_row(
+                                ui,
+                                "Naval / Mil Ships",
+                                &mut config.layers.military_ships,
+                                &format_commas_u64(mil_ship_cnt as u64),
+                                "NAVAL",
+                                pal.err,
+                                pal,
+                            );
+                            layer_feed_row(
+                                ui,
+                                "Fishing Fleet",
+                                &mut config.layers.fishing_ships,
+                                &format_commas_u64(fish_ship_cnt as u64),
+                                "FISHING",
+                                pal.ok,
                                 pal,
                             );
                             layer_simple_row(
@@ -1801,6 +2118,32 @@ fn draw_left_layer_browser(
                                 now,
                                 pal,
                             );
+                            layer_feed_row_meta(
+                                ui,
+                                "Surface METAR",
+                                &mut config.layers.weather_stations,
+                                &format_commas_u64(telemetry.weather_stations.len() as u64),
+                                &telemetry.weather_stations_meta,
+                                now,
+                                pal,
+                            );
+                            if compact_toggle_btn(
+                                ui,
+                                "AGGREGATE VIEWPOINT WEATHER",
+                                false,
+                                244.0_f32,
+                                pal,
+                            ) {
+                                action.query_weather = Some((
+                                    format!(
+                                        "{} {}",
+                                        format_lat_short(camera.lat_deg),
+                                        format_lon_short(camera.lon_deg)
+                                    ),
+                                    camera.lat_deg,
+                                    camera.lon_deg,
+                                ));
+                            }
                         });
 
                         // ---- 5. DISASTERS & OSINT ----
@@ -1825,8 +2168,9 @@ fn draw_left_layer_browser(
                             .saturating_sub(firms_cnt + conflict_cnt);
 
                         let dis_hdr = format!(
-                            "DISASTERS & OSINT  [{} EVT]",
-                            telemetry.global_events.len()
+                            "DISASTERS & OSINT  [{} EVT · {} NEWS]",
+                            telemetry.global_events.len(),
+                            telemetry.news_items.len()
                         );
                         CollapsingHeader::new(
                             RichText::new(dis_hdr)
@@ -1844,6 +2188,15 @@ fn draw_left_layer_browser(
                                 &mut config.layers.disasters,
                                 &format_commas_u64(disaster_cnt as u64),
                                 &telemetry.events_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Geolocated News",
+                                &mut config.layers.news_events,
+                                &format_commas_u64(telemetry.news_items.len() as u64),
+                                &telemetry.news_meta,
                                 now,
                                 pal,
                             );
@@ -1961,6 +2314,9 @@ fn draw_left_layer_browser(
                                     ui.end_row();
                                     layer_chip(ui, "Day/Night", &mut config.layers.day_night, w, pal);
                                     layer_chip(ui, "CRT Post-FX", &mut config.layers.crt_fx, w, pal);
+                                    ui.end_row();
+                                    layer_chip(ui, "Map Labels", &mut config.layers.map_labels, w, pal);
+                                    layer_chip(ui, "Streets <250k", &mut config.layers.street_detail, w, pal);
                                     ui.end_row();
                                 });
 
@@ -2296,6 +2652,25 @@ fn draw_provenance_badge(ui: &mut Ui, text: &str, color: Color32) {
         });
 }
 
+fn sat_cat_chip(ui: &mut Ui, label: &str, enabled: &mut bool, tint: Color32, pal: &HudPalette) {
+    let btn = Button::new(
+        RichText::new(label)
+            .font(FontId::monospace(8.5_f32))
+            .color(if *enabled { tint } else { pal.text_dim })
+            .strong(),
+    )
+    .fill(if *enabled { pal.bg_active } else { pal.bg_deep })
+    .stroke(Stroke::new(
+        1.0_f32,
+        if *enabled { tint } else { pal.border_dim },
+    ))
+    .corner_radius(CornerRadius::same(1))
+    .min_size(Vec2::new(31.0_f32, 16.0_f32));
+    if ui.add(btn).clicked() {
+        *enabled = !*enabled;
+    }
+}
+
 fn layer_chip(ui: &mut Ui, label: &str, enabled: &mut bool, width: f32, pal: &HudPalette) {
     let prefix = if *enabled { "■ " } else { "□ " };
     let text_col = if *enabled {
@@ -2460,15 +2835,20 @@ fn target_kind_header(sel: &SelectedTarget) -> &'static str {
         SelectedTarget::Aircraft(_) => "TGT // ADS-B AIRCRAFT",
         SelectedTarget::Ship(_) => "TGT // MARITIME AIS VESSEL",
         SelectedTarget::Station(_) => "TGT // NETWORK NODE",
+        SelectedTarget::SubmarineCable(_) => "TGT // SUBSEA FIBER CABLE",
         SelectedTarget::Buoy(_) => "TGT // OCEAN BUOY",
         SelectedTarget::ArgoFloat(_) => "TGT // ARGO ROBOTIC FLOAT",
         SelectedTarget::Glider(_) => "TGT // UNDERWATER GLIDER",
         SelectedTarget::Earthquake(_) => "TGT // SEISMIC EVENT",
         SelectedTarget::GlobalEvent(_) => "TGT // GLOBAL HAZARD",
         SelectedTarget::WeatherWarning(_) => "TGT // SEVERE WEATHER",
+        SelectedTarget::WeatherStation(_) => "TGT // MULTI-SRC WEATHER",
+        SelectedTarget::WeatherPoint => "TGT // CONSENSUS WEATHER",
         SelectedTarget::InternetOutage(_) => "TGT // INTERNET OUTAGE",
+        SelectedTarget::GpsJam(_) => "TGT // GNSS EW JAMMING",
         SelectedTarget::DsnDish(_) => "TGT // NASA DSN LINK",
         SelectedTarget::OrbitalLaunch(_) => "TGT // ORBITAL LAUNCH",
+        SelectedTarget::NewsItem(_) => "TGT // GEOLOCATED NEWS",
     }
 }
 
@@ -2525,36 +2905,89 @@ fn draw_target_details(
             }
         }
         SelectedTarget::Aircraft(icao) => {
-            let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == icao) else {
+            let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == icao).cloned() else {
                 draw_missing_target(ui, pal);
                 return;
             };
+            let enr = telemetry.aircraft_enrichment.get(&ac.icao24).cloned();
             let (lat, lon, alt_m) = ac.current_position(now);
             let callsign = if ac.callsign.is_empty() {
                 ac.icao24.as_str()
             } else {
                 ac.callsign.as_str()
             };
-            draw_inspector_title(
-                ui,
-                callsign,
-                if ac.on_ground { "GROUND" } else { "AIRBORNE" },
-                pal.air_col,
-                pal,
-            );
+            let badge = if ac.is_military {
+                "MILITARY"
+            } else if ac.on_ground {
+                "GROUND"
+            } else {
+                "AIRBORNE"
+            };
+            let badge_col = if ac.is_military { pal.err } else { pal.air_col };
+            draw_inspector_title(ui, callsign, badge, badge_col, pal);
+
+            let icao_type = enr
+                .as_ref()
+                .filter(|e| !e.icao_type.is_empty())
+                .map(|e| e.icao_type.as_str())
+                .unwrap_or(ac.aircraft_type.as_str());
+            let spec = lookup_aircraft_spec(icao_type);
+            let reg = enr
+                .as_ref()
+                .filter(|e| !e.registration.is_empty())
+                .map(|e| e.registration.as_str())
+                .unwrap_or(ac.registration.as_str());
+            let owner = enr
+                .as_ref()
+                .filter(|e| !e.owner_operator.is_empty())
+                .map(|e| e.owner_operator.as_str())
+                .unwrap_or(ac.origin_country.as_str());
+            let model_display = enr
+                .as_ref()
+                .filter(|e| !e.model.is_empty())
+                .map(|e| {
+                    if e.manufacturer.is_empty() {
+                        e.model.clone()
+                    } else {
+                        format!("{} {}", e.manufacturer, e.model)
+                    }
+                })
+                .or_else(|| spec.map(|s| s.model.to_string()))
+                .unwrap_or_else(|| {
+                    if icao_type.is_empty() {
+                        "Unknown".to_string()
+                    } else {
+                        icao_type.to_string()
+                    }
+                });
+
             let alt_ft = (alt_m * 3.280_84_f64).round() as i64;
             let spd_kt = ac.velocity_mps / 0.514_444_f64;
             let vs_fpm = (ac.vertical_rate_mps * 196.850_39_f64).round() as i64;
             draw_kv_box(ui, pal, |ui| {
                 kv_row(ui, "CALLSIGN", callsign, pal.accent_bright, pal);
                 kv_row(ui, "ICAO24", &ac.icao24, pal.text, pal);
-                kv_row(
-                    ui,
-                    "TYPE/CNTRY",
-                    if ac.origin_country.is_empty() { "N/A" } else { &ac.origin_country },
-                    pal.text,
-                    pal,
-                );
+                if !reg.is_empty() {
+                    kv_row(ui, "REG", reg, pal.accent_bright, pal);
+                }
+                kv_row(ui, "AIRCRAFT", &truncate_label(&model_display, 24), pal.text, pal);
+                if !icao_type.is_empty() {
+                    kv_row(ui, "ICAO TYPE", icao_type, pal.info, pal);
+                }
+                if let Some(sp) = spec {
+                    kv_row(ui, "ROLE", &truncate_label(sp.role, 24), badge_col, pal);
+                    kv_row(ui, "CAPACITY", sp.pax_estimate, pal.ok, pal);
+                }
+                if !owner.is_empty() {
+                    kv_row(ui, "OPERATOR", &truncate_label(owner, 24), pal.text, pal);
+                }
+                if let Some(ref e) = enr {
+                    if !e.route_str.is_empty() {
+                        kv_row(ui, "ROUTE", &e.route_str, pal.iss_col, pal);
+                    } else if e.loading {
+                        kv_row(ui, "ENRICH", "QUERYING HEXDB...", pal.text_dim, pal);
+                    }
+                }
                 kv_row(ui, "LATITUDE", &format_lat_deg(lat), pal.text, pal);
                 kv_row(ui, "LONGITUDE", &format_lon_deg(lon), pal.text, pal);
                 kv_row(
@@ -2569,7 +3002,7 @@ fn draw_target_details(
                 kv_row(
                     ui,
                     "VERT SPEED",
-                    &format!("{:+} fpm ({:+.1} m/s)", vs_fpm, ac.vertical_rate_mps),
+                    &format!("{:+} fpm", vs_fpm),
                     if vs_fpm > 150 {
                         pal.ok
                     } else if vs_fpm < -150 {
@@ -2590,8 +3023,25 @@ fn draw_target_details(
                     },
                     pal,
                 );
+                kv_row(
+                    ui,
+                    "FLIGHT PATH",
+                    &format!("{} live pts + track", ac.trail.len()),
+                    pal.info,
+                    pal,
+                );
                 kv_row(ui, "SOURCE", ac.source, pal.info, pal);
             });
+            if let Some(ref e) = enr {
+                if !e.origin_name.is_empty() || !e.dest_name.is_empty() {
+                    let route_detail = format!(
+                        "FROM: {}\nTO:   {}",
+                        if e.origin_name.is_empty() { &e.origin_icao } else { &e.origin_name },
+                        if e.dest_name.is_empty() { &e.dest_icao } else { &e.dest_name },
+                    );
+                    draw_summary_box(ui, "PUBLIC ROUTE", &route_detail, pal);
+                }
+            }
         }
         SelectedTarget::Ship(mmsi) => {
             let Some(ship) = telemetry.ships.get(mmsi).cloned() else {
@@ -2599,10 +3049,33 @@ fn draw_target_details(
                 return;
             };
             let (lat, lon) = ship.current_position(now);
-            draw_inspector_title(ui, &ship.name, "AIS VESSEL", pal.ship_col, pal);
+            let cat_col = match ship.category {
+                ShipCategory::Military => pal.err,
+                ShipCategory::Fishing => pal.ok,
+                _ => pal.ship_col,
+            };
+            draw_inspector_title(ui, &ship.name, ship.category.label(), cat_col, pal);
             draw_kv_box(ui, pal, |ui| {
                 kv_row(ui, "NAME", &truncate_label(&ship.name, 22), pal.accent_bright, pal);
+                kv_row(ui, "CLASS", ship.category.label(), cat_col, pal);
+                kv_row(ui, "FLAG STATE", ship.flag_country, pal.info, pal);
                 kv_row(ui, "MMSI", &ship.mmsi.to_string(), pal.text, pal);
+                if let Some(imo) = ship.imo {
+                    kv_row(ui, "IMO", &imo.to_string(), pal.text, pal);
+                }
+                if !ship.callsign.is_empty() {
+                    kv_row(ui, "CALLSIGN", &ship.callsign, pal.text, pal);
+                }
+                if !ship.destination.is_empty() {
+                    kv_row(ui, "DEST", &truncate_label(&ship.destination, 22), pal.iss_col, pal);
+                }
+                if let (Some(l), Some(b)) = (ship.length_m, ship.beam_m) {
+                    kv_row(ui, "DIMENSIONS", &format!("{l}m × {b}m"), pal.text, pal);
+                }
+                if let Some(dr) = ship.draught_m {
+                    kv_row(ui, "DRAUGHT", &format!("{dr:.1} m"), pal.text, pal);
+                }
+                kv_row(ui, "NAV STATUS", ship.nav_status_label(), pal.text, pal);
                 kv_row(ui, "LATITUDE", &format_lat_deg(lat), pal.text, pal);
                 kv_row(ui, "LONGITUDE", &format_lon_deg(lon), pal.text, pal);
                 kv_row(ui, "SOG", &format!("{:.1} kt", ship.sog_knots), pal.accent_bright, pal);
@@ -2628,6 +3101,107 @@ fn draw_target_details(
                 kv_row(ui, "LONGITUDE", &format_lon_deg(st.lon), pal.text, pal);
                 kv_row(ui, "CATALOG", "TELEGEOGRAPHY v3", pal.text_dim, pal);
             });
+
+            // Show nearby submarine cables (clickable to inspect design capacity & redundancy!)
+            let mut nearby: Vec<(usize, f64)> = geo
+                .cables
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| {
+                    let dlat = c.anchor_lat - st.lat;
+                    let dlon = (c.anchor_lon - st.lon) * st.lat.to_radians().cos().abs().max(0.2);
+                    (ci, dlat * dlat + dlon * dlon)
+                })
+                .filter(|&(_, d2)| d2 < 225.0)
+                .collect();
+            nearby.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            nearby.truncate(5);
+            if !nearby.is_empty() {
+                draw_kv_box(ui, pal, |ui| {
+                    ui.label(
+                        RichText::new("NEARBY SUBSEA CABLES (CLICK)")
+                            .font(FontId::monospace(8.5_f32))
+                            .color(pal.text_dim),
+                    );
+                    for (ci, _) in nearby {
+                        let cab = &geo.cables[ci];
+                        let label = format!(
+                            "{}  ({:.0} Tbps)",
+                            truncate_label(&cab.name, 19),
+                            cab.capacity_tbps
+                        );
+                        if compact_toggle_btn(ui, &label, false, 260.0_f32, pal) {
+                            telemetry.selected = Some(SelectedTarget::SubmarineCable(ci));
+                            action.fly_to = Some(SelectedTarget::SubmarineCable(ci));
+                        }
+                    }
+                });
+            }
+        }
+        SelectedTarget::SubmarineCable(idx) => {
+            let Some(c) = geo.cables.get(*idx) else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let cap_badge = if c.is_capacity_known {
+                "VERIFIED SPEC"
+            } else {
+                "ESTIMATED"
+            };
+            let cap_col = if c.is_capacity_known { pal.ok } else { pal.net_col };
+            draw_inspector_title(ui, &c.name, cap_badge, cap_col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "SYSTEM", &truncate_label(&c.name, 22), pal.accent_bright, pal);
+                kv_row(
+                    ui,
+                    "CAPACITY",
+                    &format!("{:.0} Tbps", c.capacity_tbps),
+                    pal.accent_bright,
+                    pal,
+                );
+                kv_row(
+                    ui,
+                    "EST. LOAD",
+                    &format!("~{:.0} Tbps (peak ~45%)", c.capacity_tbps * 0.45),
+                    pal.info,
+                    pal,
+                );
+                kv_row(ui, "FIBER PAIRS", &format!("{} pairs", c.fiber_pairs), pal.text, pal);
+                kv_row(
+                    ui,
+                    "ROUTE LEN",
+                    &format!("{} km", format_commas_u64(c.length_km.round() as u64)),
+                    pal.text,
+                    pal,
+                );
+                kv_row(
+                    ui,
+                    "REDUNDANCY",
+                    &format!("{} corridor peers", c.redundancy_peers),
+                    if c.redundancy_peers >= 4 {
+                        pal.ok
+                    } else if c.redundancy_peers >= 2 {
+                        pal.warn
+                    } else {
+                        pal.err
+                    },
+                    pal,
+                );
+                if c.rfs_year > 0 {
+                    kv_row(ui, "RFS YEAR", &c.rfs_year.to_string(), pal.text, pal);
+                }
+                kv_row(ui, "OWNERS", &truncate_label(c.owners, 22), pal.text, pal);
+                kv_row(ui, "ANCHOR LAT", &format_lat_deg(c.anchor_lat), pal.text_dim, pal);
+                kv_row(ui, "ANCHOR LON", &format_lon_deg(c.anchor_lon), pal.text_dim, pal);
+            });
+            let resilience = if c.redundancy_peers >= 6 {
+                "HIGH RESILIENCE: Dense multi-cable corridor with automatic BGP/DWDM rerouting."
+            } else if c.redundancy_peers >= 2 {
+                "MODERATE RESILIENCE: Limited parallel subsea fallback paths in corridor."
+            } else {
+                "SINGLE-CORRIDOR CHOKEPOINT: Cut here risks significant regional latency/outage."
+            };
+            draw_summary_box(ui, "FALLBACK & RESILIENCE", resilience, pal);
         }
         SelectedTarget::Buoy(id) => {
             let Some(b) = telemetry.buoys.iter().find(|b| &b.id == id).cloned() else {
@@ -2868,6 +3442,33 @@ fn draw_target_details(
             }
             draw_http_hyperlink(ui, "OPEN NOAA NWS ALERT ↗", &w.url, pal);
         }
+        SelectedTarget::WeatherStation(id) => {
+            let st = telemetry.weather_stations.iter().find(|s| &s.icao_id == id).cloned();
+            let agg = telemetry.active_weather.clone();
+            if let Some(ref w) = agg {
+                draw_aggregated_weather_panel(ui, w, st.as_ref(), pal);
+            } else if let Some(ref s) = st {
+                draw_inspector_title(ui, &format!("{} ({})", s.name, s.icao_id), &s.flight_cat, pal.info, pal);
+                draw_kv_box(ui, pal, |ui| {
+                    kv_row(ui, "TEMP", &opt_fmt(s.temp_c, |v| format!("{v:.1} °C")), pal.accent_bright, pal);
+                    kv_row(ui, "DEWPOINT", &opt_fmt(s.dewpoint_c, |v| format!("{v:.1} °C")), pal.text, pal);
+                    kv_row(ui, "PRESSURE", &opt_fmt(s.pressure_hpa, |v| format!("{v:.1} hPa")), pal.text, pal);
+                    kv_row(ui, "VISIBILITY", &opt_fmt(s.visibility_km, |v| format!("{v:.1} km")), pal.text, pal);
+                });
+                if !s.raw_metar.is_empty() {
+                    draw_summary_box(ui, "RAW METAR", &s.raw_metar, pal);
+                }
+            } else {
+                draw_missing_target(ui, pal);
+            }
+        }
+        SelectedTarget::WeatherPoint => {
+            if let Some(w) = telemetry.active_weather.clone() {
+                draw_aggregated_weather_panel(ui, &w, None, pal);
+            } else {
+                draw_missing_target(ui, pal);
+            }
+        }
         SelectedTarget::InternetOutage(id) => {
             let Some(out) = telemetry.internet_outages.iter().find(|o| &o.id == id).cloned() else {
                 draw_missing_target(ui, pal);
@@ -2907,6 +3508,37 @@ fn draw_target_details(
                     pal,
                 );
             });
+        }
+        SelectedTarget::GpsJam(hex) => {
+            let Some(z) = telemetry.gps_jam_zones.iter().find(|z| &z.hex_id == hex).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let pct = z.bad_ratio * 100.0;
+            let (sev, sev_col) = if pct >= 50.0 {
+                ("HIGH JAMMING", pal.err)
+            } else if pct >= 20.0 {
+                ("MODERATE EW", pal.warn)
+            } else {
+                ("ELEVATED RF", pal.info)
+            };
+            draw_inspector_title(ui, &format!("H3 CELL {}", z.hex_id), sev, sev_col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "INTERFERENCE", &format!("{pct:.1}% DEGRADED"), sev_col, pal);
+                kv_row(ui, "AFFECTED AC", &z.bad_count.to_string(), pal.err, pal);
+                kv_row(ui, "CLEAN AC", &z.good_count.to_string(), pal.ok, pal);
+                kv_row(ui, "H3 RES-4 HEX", &z.hex_id, pal.text, pal);
+                kv_row(ui, "LATITUDE", &format_lat_deg(z.lat_deg), pal.text, pal);
+                kv_row(ui, "LONGITUDE", &format_lon_deg(z.lon_deg), pal.text, pal);
+                kv_row(ui, "DATASET", &telemetry.gpsjam_meta.source, pal.info, pal);
+            });
+            draw_summary_box(
+                ui,
+                "ASSESSMENT",
+                "GNSS navigation accuracy (NACp) degradation reported by airborne ADS-B transponders traversing this H3 hexagon — indicative of active RF jamming or spoofing.",
+                pal,
+            );
+            draw_http_hyperlink(ui, "OPEN GPSJAM.ORG ↗", "https://gpsjam.org/", pal);
         }
         SelectedTarget::DsnDish(dish_name) => {
             let Some(d) = telemetry
@@ -3012,6 +3644,201 @@ fn draw_target_details(
                 draw_summary_box(ui, "MISSION BRIEF", &l.mission_desc, pal);
             }
             draw_http_hyperlink(ui, "OPEN LAUNCH PAD INFO ↗", &l.url, pal);
+        }
+        SelectedTarget::NewsItem(id) => {
+            let Some(n) = telemetry.news_items.iter().find(|n| &n.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let badge = if n.is_military_related {
+                "MILITARY / DEFENSE"
+            } else {
+                "WORLD NEWS"
+            };
+            let badge_col = if n.is_military_related { pal.err } else { pal.warn };
+            draw_inspector_title(ui, &truncate_label(&n.title, 34), badge, badge_col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "REGION", &n.region_label, pal.accent_bright, pal);
+                kv_row(ui, "SOURCE", &n.source, pal.info, pal);
+                kv_row(
+                    ui,
+                    "PUBLISHED",
+                    &n.time_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
+                    pal.text,
+                    pal,
+                );
+                kv_row(ui, "LATITUDE", &format_lat_deg(n.lat_deg), pal.text_dim, pal);
+                kv_row(ui, "LONGITUDE", &format_lon_deg(n.lon_deg), pal.text_dim, pal);
+            });
+            if !n.summary.is_empty() {
+                draw_summary_box(ui, "DISPATCH SUMMARY", &n.summary, pal);
+            }
+            draw_http_hyperlink(ui, "READ FULL REPORT ↗", &n.url, pal);
+        }
+    }
+}
+
+fn draw_aggregated_weather_panel(
+    ui: &mut Ui,
+    w: &crate::feeds::weather::AggregatedWeather,
+    metar_st: Option<&crate::feeds::weather::WeatherStation>,
+    pal: &HudPalette,
+) {
+    let badge = if w.loading {
+        "SYNCING...".to_string()
+    } else {
+        format!("{}% CONF · {} SRC", w.confidence_pct, w.providers.len())
+    };
+    let badge_col = if w.loading {
+        pal.info
+    } else if w.confidence_pct >= 80 {
+        pal.ok
+    } else if w.confidence_pct >= 60 {
+        pal.warn
+    } else {
+        pal.err
+    };
+    draw_inspector_title(ui, &w.label, &badge, badge_col, pal);
+
+    draw_kv_box(ui, pal, |ui| {
+        kv_row(ui, "CONDITION", &truncate_label(&w.condition, 24), pal.accent_bright, pal);
+        let temp_str = match (w.temp_c, w.temp_spread_c) {
+            (Some(c), Some(sp)) => format!("{c:.1}°C ({:.0}°F) ±{sp:.1}°", c * 1.8 + 32.0),
+            (Some(c), None) => format!("{c:.1}°C ({:.0}°F)", c * 1.8 + 32.0),
+            _ => "N/A".to_string(),
+        };
+        kv_row(ui, "TEMP", &temp_str, pal.accent_bright, pal);
+        if let Some(fl) = w.feels_like_c {
+            kv_row(ui, "FEELS LIKE", &format!("{fl:.1}°C ({:.0}°F)", fl * 1.8 + 32.0), pal.text, pal);
+        }
+        if let Some(dp) = w.dewpoint_c {
+            kv_row(ui, "DEWPOINT", &format!("{dp:.1}°C"), pal.text, pal);
+        }
+        if let Some(rh) = w.humidity_pct {
+            kv_row(ui, "HUMIDITY", &format!("{rh:.0}%"), pal.info, pal);
+        }
+        if let Some(p) = w.pressure_hpa {
+            kv_row(ui, "PRESSURE", &format!("{p:.1} hPa"), pal.text, pal);
+        }
+        if let Some(ws) = w.wind_speed_mps {
+            let kt = ws / 0.514_444;
+            let dir = w.wind_dir_deg.map(|d| format!("{d:03.0}°")).unwrap_or_else(|| "VRB".into());
+            let gust = w
+                .wind_gust_mps
+                .map(|g| format!(" G{:.0}", g / 0.514_444))
+                .unwrap_or_default();
+            kv_row(ui, "WIND", &format!("{kt:.0}{gust} kt @ {dir}"), pal.text, pal);
+        }
+        if let Some(cl) = w.cloud_cover_pct {
+            kv_row(ui, "CLOUDS", &format!("{cl:.0}%"), pal.text, pal);
+        }
+        if let Some(pr) = w.precip_mm_h {
+            kv_row(
+                ui,
+                "PRECIP",
+                &format!("{pr:.2} mm/h"),
+                if pr > 0.2 { pal.warn } else { pal.text },
+                pal,
+            );
+        }
+        if let Some(vis) = w.visibility_km {
+            kv_row(ui, "VISIBILITY", &format!("{vis:.1} km"), pal.text, pal);
+        }
+        kv_row(ui, "COORDS", &format!("{} {}", format_lat_short(w.lat_deg), format_lon_short(w.lon_deg)), pal.text_dim, pal);
+    });
+
+    // Air Quality & UV Index
+    let aq = &w.air_quality;
+    if aq.us_aqi.is_some() || aq.pm2_5.is_some() || aq.uv_index.is_some() {
+        draw_kv_box(ui, pal, |ui| {
+            ui.label(
+                RichText::new("AIR QUALITY & UV (OPEN-METEO)")
+                    .font(FontId::monospace(8.5_f32))
+                    .color(pal.text_dim),
+            );
+            if let Some(aqi) = aq.us_aqi {
+                let col = if aqi >= 150 { pal.err } else if aqi >= 100 { pal.warn } else { pal.ok };
+                kv_row(ui, "US / EU AQI", &format!("{aqi} / {}", aq.eu_aqi.map(|v| v.to_string()).unwrap_or_else(|| "--".into())), col, pal);
+            }
+            if let Some(pm25) = aq.pm2_5 {
+                let pm10_s = aq.pm10.map(|v| format!(" · PM10 {v:.0}")).unwrap_or_default();
+                kv_row(ui, "PARTICULATES", &format!("PM2.5 {pm25:.1}{pm10_s} µg/m³"), pal.text, pal);
+            }
+            if let Some(uv) = aq.uv_index {
+                let uv_col = if uv >= 8.0 { pal.err } else if uv >= 6.0 { pal.warn } else { pal.info };
+                kv_row(ui, "UV INDEX", &format!("{uv:.1}"), uv_col, pal);
+            }
+        });
+    }
+
+    // Marine / Coastal Conditions
+    let mar = &w.marine;
+    if mar.wave_height_m.is_some() || mar.sea_surface_temp_c.is_some() {
+        draw_kv_box(ui, pal, |ui| {
+            ui.label(
+                RichText::new("MARINE & COASTAL")
+                    .font(FontId::monospace(8.5_f32))
+                    .color(pal.text_dim),
+            );
+            if let Some(wh) = mar.wave_height_m {
+                let per = mar.wave_period_s.map(|p| format!(" @ {p:.1}s")).unwrap_or_default();
+                kv_row(ui, "SIGNIF WAVE", &format!("{wh:.2} m{per}"), pal.ocean_col, pal);
+            }
+            if let Some(sst) = mar.sea_surface_temp_c {
+                kv_row(ui, "SEA TEMP", &format!("{sst:.1}°C"), pal.info, pal);
+            }
+        });
+    }
+
+    // Contributing Provider Comparison Table
+    if !w.providers.is_empty() {
+        draw_kv_box(ui, pal, |ui| {
+            ui.label(
+                RichText::new("PROVIDER CONSENSUS BREAKDOWN")
+                    .font(FontId::monospace(8.5_f32))
+                    .color(pal.text_dim),
+            );
+            for p in &w.providers {
+                let t = p.temp_c.map(|v| format!("{v:.1}°C")).unwrap_or_else(|| "--".into());
+                let wind = p
+                    .wind_speed_mps
+                    .map(|v| format!(" {:.0}kt", v / 0.514_444))
+                    .unwrap_or_default();
+                let col = if p.is_local_obs { pal.ok } else { pal.text };
+                kv_row(ui, &truncate_label(&p.provider, 20), &format!("{t}{wind}"), col, pal);
+            }
+        });
+    }
+
+    // 5-Day Forecast
+    if !w.daily_forecast.is_empty() {
+        draw_kv_box(ui, pal, |ui| {
+            ui.label(
+                RichText::new("5-DAY FORECAST (UTC)")
+                    .font(FontId::monospace(8.5_f32))
+                    .color(pal.text_dim),
+            );
+            for d in &w.daily_forecast {
+                let short_date = d.date.get(5..10).unwrap_or(&d.date);
+                let rain = if d.precip_mm > 0.1 {
+                    format!(" {:.1}mm", d.precip_mm)
+                } else {
+                    String::new()
+                };
+                kv_row(
+                    ui,
+                    &format!("{short_date} {}", truncate_label(&d.condition, 11)),
+                    &format!("{:.0}..{:.0}°C{rain}", d.temp_min_c, d.temp_max_c),
+                    pal.text,
+                    pal,
+                );
+            }
+        });
+    }
+
+    if let Some(st) = metar_st {
+        if !st.raw_metar.is_empty() {
+            draw_summary_box(ui, "RAW METAR", &st.raw_metar, pal);
         }
     }
 }
@@ -3410,7 +4237,8 @@ fn draw_bottom_fkey_bar(
                     || config.layers.severe_weather
                     || config.layers.disasters
                     || config.layers.thermal_firms
-                    || config.layers.conflicts;
+                    || config.layers.conflicts
+                    || config.layers.news_events;
                 if fkey_pill(ui, "[F5]", "EARTH", earth_on, pal) {
                     let next = !earth_on;
                     config.layers.earthquakes = next;
@@ -3419,6 +4247,7 @@ fn draw_bottom_fkey_bar(
                     config.layers.disasters = next;
                     config.layers.thermal_firms = next;
                     config.layers.conflicts = next;
+                    config.layers.news_events = next;
                 }
 
                 if fkey_pill(ui, "[F6]", "CRT", config.layers.crt_fx, pal) {

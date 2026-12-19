@@ -20,6 +20,11 @@
 //  18 = NASA Deep Space Network Ground Complex (dish reticle #52E4FF)
 //  19 = Orbital Rocket Launch Pad (upward rocket chevron + pulsing pad ring #6CFFBA)
 //  20 = NOAA Tsunami Bulletin (triple wave crest + pulsing oceanic ring #38F0FF)
+//  21 = Military Aircraft (crimson-amber delta-wing tactical silhouette #FF5E42)
+//  22 = Military / Naval Vessel (warship hull + tactical radar halo #FF5A4E)
+//  23 = Fishing Vessel (emerald-lime trawler hull #4EFF9A)
+//  24 = Live Surface Weather Station (METAR circle + flight category color)
+//  25 = Geolocated News / Military Dispatch (broadcast diamond: gold #FFD86B or crimson #FF6E54)
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -158,14 +163,21 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_col = hex_rgb(57.0, 238.0, 208.0) * 0.74;
         if (theme == 1) { fill_col = hex_rgb(255.0, 162.0, 72.0) * 0.75; }
     } else if (in.kind == 2u) {
-        // Satellite: central body + horizontal solar bars (dimmed 30% so stars & ISS shine!)
+        // Satellite: central body + horizontal solar bars, color-coded by mission category (param1)
         let body = abs(p.x) + abs(p.y) - 0.30;
         let wings = max(abs(p.y) - 0.12, max(abs(p.x) - 0.82, 0.28 - abs(p.x)));
         let d_sat = min(body, wings);
-        fill_mask = smoothstep(0.06, -0.03, d_sat) * 0.72;
-        outline_mask = smoothstep(0.20, 0.06, d_sat) * 0.70;
-        fill_col = hex_rgb(156.0, 238.0, 205.0) * 0.62;
-        if (theme >= 3) { fill_col = hex_rgb(192.0, 222.0, 252.0) * 0.62; }
+        fill_mask = smoothstep(0.06, -0.03, d_sat) * 0.78;
+        outline_mask = smoothstep(0.20, 0.06, d_sat) * 0.72;
+        let cat = i32(in.param1 + 0.5);
+        fill_col = hex_rgb(156.0, 238.0, 205.0) * 0.68;
+        if (cat == 2)      { fill_col = hex_rgb(76.0, 236.0, 255.0) * 0.85; } // Science (cyan)
+        else if (cat == 3) { fill_col = hex_rgb(255.0, 96.0, 82.0) * 0.96; }  // Military (crimson)
+        else if (cat == 4) { fill_col = hex_rgb(122.0, 198.0, 255.0) * 0.82; } // Weather (sky)
+        else if (cat == 5) { fill_col = hex_rgb(186.0, 148.0, 255.0) * 0.82; } // Comms (violet)
+        else if (cat == 6) { fill_col = hex_rgb(255.0, 214.0, 108.0) * 0.82; } // GNSS (gold)
+        else if (cat == 7) { fill_col = hex_rgb(92.0, 244.0, 162.0) * 0.82; }  // Earth Obs (mint)
+        else if (theme >= 3) { fill_col = hex_rgb(192.0, 222.0, 252.0) * 0.68; }
     } else if (in.kind == 3u) {
         // ISS / Priority Station: double solar-array truss silhouette + pulsing target ring
         let pulse = 0.85 + 0.15 * sin(time * 3.8);
@@ -399,7 +411,7 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.06, -0.03, d);
         outline_mask = smoothstep(0.19, 0.06, d);
         fill_col = hex_rgb(108.0, 255.0, 186.0) * 1.25 * pulse;
-    } else {
+    } else if (in.kind == 20u) {
         // NOAA Tsunami Bulletin: pulsing double wave crest + warning ring (#38F0FF)
         let phase = fract(time * 0.45);
         let wave_ring = smoothstep(0.06, 0.015, abs(r - (0.25 + phase * 0.68))) * (1.0 - phase);
@@ -410,6 +422,65 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = clamp(max(crest_m, wave_ring), 0.0, 1.0);
         outline_mask = smoothstep(0.18, 0.06, crests) * 0.7;
         fill_col = select(hex_rgb(56.0, 240.0, 255.0) * 1.25, hex_rgb(255.0, 104.0, 96.0) * 1.45, in.param1 > 0.5);
+    } else if (in.kind == 21u) {
+        // Military Aircraft: crisp delta-wing fighter/tactical silhouette + sharp crimson-amber glow (#FF5E42)
+        let rp = rot2d(p, in.param0);
+        let delta = max(max(rp.y - (0.82 - abs(rp.x) * 1.42), -0.52 - rp.y), abs(rp.x) - 0.72);
+        let tail_notch = max(abs(rp.x) - 0.16, rp.y + 0.34);
+        let d_mil = max(delta, -tail_notch);
+        let halo = abs(r - 0.88) - 0.05;
+        let d = min(d_mil, halo);
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.22, 0.06, d_mil);
+        fill_col = hex_rgb(255.0, 94.0, 66.0) * 1.18;
+    } else if (in.kind == 22u) {
+        // Military / Naval Vessel: angular warship hull + tactical radar halo (#FF5A4E)
+        let rp = rot2d(p, in.param0);
+        let bow = rp.y - (0.82 - abs(rp.x) * 1.75);
+        let stern = -0.62 - rp.y;
+        let beam = abs(rp.x) - 0.36;
+        let d_hull = max(max(bow, stern), beam);
+        let ring = abs(r - 0.86) - 0.055;
+        let d = min(d_hull, ring);
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.22, 0.06, d_hull);
+        fill_col = hex_rgb(255.0, 90.0, 78.0) * 1.15;
+    } else if (in.kind == 23u) {
+        // Fishing Vessel: compact trawler hull + vivid emerald-lime marker (#4EFF9A)
+        let rp = rot2d(p, in.param0);
+        let bow = rp.y - (0.72 - abs(rp.x) * 1.35);
+        let stern = -0.52 - rp.y;
+        let beam = abs(rp.x) - 0.44;
+        let d_hull = max(max(bow, stern), beam);
+        fill_mask = smoothstep(0.06, -0.04, d_hull);
+        outline_mask = smoothstep(0.24, 0.06, d_hull);
+        fill_col = hex_rgb(78.0, 255.0, 154.0) * 0.94;
+    } else if (in.kind == 24u) {
+        // Live Surface Weather Station (METAR): hollow ring + center barometer dot
+        // param1: 0=VFR (emerald), 1=MVFR (sky), 2=IFR (amber), 3=LIFR (magenta)
+        let ring = abs(r - 0.62) - 0.12;
+        let core = r - 0.22;
+        let d = min(ring, core);
+        fill_mask = smoothstep(0.07, -0.03, d) * 0.88;
+        outline_mask = smoothstep(0.22, 0.07, d) * 0.65;
+        let cat = i32(in.param1 + 0.5);
+        fill_col = hex_rgb(88.0, 242.0, 154.0) * 0.85;
+        if (cat == 1)      { fill_col = hex_rgb(104.0, 200.0, 255.0) * 0.92; }
+        else if (cat == 2) { fill_col = hex_rgb(255.0, 184.0, 74.0) * 1.05; }
+        else if (cat >= 3) { fill_col = hex_rgb(255.0, 92.0, 200.0) * 1.15; }
+    } else {
+        // kind == 25u: Geolocated News / Military Dispatch (broadcast diamond + inner pulse)
+        let pulse = 0.86 + 0.14 * sin(time * 2.8);
+        let diam = abs((abs(p.x) + abs(p.y)) - 0.66) - 0.10;
+        let inner = (abs(p.x) + abs(p.y)) - 0.28;
+        let d = min(diam, inner);
+        fill_mask = smoothstep(0.07, -0.03, d) * 0.94;
+        outline_mask = smoothstep(0.22, 0.07, d) * 0.72;
+        fill_col = select(
+            hex_rgb(255.0, 216.0, 107.0) * 1.02 * pulse,
+            hex_rgb(255.0, 110.0, 84.0) * 1.24 * pulse,
+            in.param1 > 0.5
+        );
     }
 
     let alpha = clamp(max(fill_mask, outline_mask * 0.72), 0.0, 1.0);

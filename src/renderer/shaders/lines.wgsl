@@ -130,17 +130,21 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         else if (theme == 4) { col = hex_rgb(76.0, 224.0, 206.0) * 0.50; alpha = 0.22 * dash; }
         else                 { col = hex_rgb(92.0, 238.0, 208.0) * 0.50; alpha = 0.24 * dash; }
     } else if (in.kind == 5u) {
-        // TeleGeography Submarine Cables — restrained 20% body + ~10% concurrent optical pulses (Astra Phase 2!)
-        let active_slot = fract(in.seed * 11.73 + floor(time * 0.08) * 0.17);
-        let pulse_active = smoothstep(0.86, 0.92, active_slot);
+        // TeleGeography Submarine Cables — capacity-weighted optical throughput (in.seed = 0.12..1.0 normalized Tbps!)
+        let cap_w = clamp(in.seed, 0.12, 1.0);
+        let speed_scale = 0.55 + cap_w * 0.95;
+        let active_slot = fract(cap_w * 13.37 + floor(time * (0.07 + 0.08 * cap_w)) * 0.19);
+        // High-capacity 150-400 Tbps trunks pulse much more frequently than low-capacity spurs
+        let active_thresh = mix(0.88, 0.42, cap_w);
+        let pulse_active = smoothstep(active_thresh, min(active_thresh + 0.08, 0.98), active_slot);
 
-        let q_fwd = fract(in.phase * 0.65 - time * 0.22 * pulse_speed + in.seed * 5.13);
+        let q_fwd = fract(in.phase * (0.50 + 0.45 * cap_w) - time * 0.22 * speed_scale * pulse_speed + cap_w * 5.13);
         let d_fwd = min(q_fwd, 1.0 - q_fwd);
-        let p_fwd = exp(-1200.0 * d_fwd * d_fwd);
+        let p_fwd = exp(-1000.0 * d_fwd * d_fwd);
 
-        let q_rev = fract(-in.phase * 0.55 - time * 0.16 * pulse_speed + in.seed * 2.89);
+        let q_rev = fract(-in.phase * (0.45 + 0.35 * cap_w) - time * 0.16 * speed_scale * pulse_speed + cap_w * 2.89);
         let d_rev = min(q_rev, 1.0 - q_rev);
-        let p_rev = exp(-1400.0 * d_rev * d_rev) * 0.35;
+        let p_rev = exp(-1200.0 * d_rev * d_rev) * (0.30 + 0.35 * cap_w);
 
         let packet = clamp((p_fwd + p_rev) * pulse_active, 0.0, 1.0);
 
@@ -163,8 +167,8 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
             head_c = hex_rgb(255.0, 224.0, 255.0);
         }
 
-        col = base_c * 0.30 + head_c * packet * 1.10;
-        alpha = clamp(0.20 + 0.72 * packet, 0.0, 1.0);
+        col = base_c * (0.22 + 0.26 * cap_w) + head_c * packet * (0.85 + 0.55 * cap_w);
+        alpha = clamp(0.16 + 0.16 * cap_w + 0.70 * packet, 0.0, 1.0);
     } else if (in.kind == 6u) {
         // Secondary satellite orbits (quiet)
         let fade = smoothstep(0.0, 0.15, in.phase) * (1.0 - smoothstep(0.82, 1.0, in.phase));
