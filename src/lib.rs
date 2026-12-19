@@ -10,6 +10,7 @@ pub mod geodesy;
 pub mod hud;
 pub mod renderer;
 pub mod wallpaper;
+pub mod wireframe;
 
 use std::sync::Arc;
 
