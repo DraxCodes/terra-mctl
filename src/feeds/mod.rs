@@ -221,9 +221,14 @@ pub struct TelemetryState {
     pub radar_anim_accum: f32,
     pub regional_weather: Vec<RegionalWeatherPoint>,
     pub regional_weather_key: Option<(u8, i32, i32)>,
+    pub regional_weather_cache: HashMap<(u8, i32, i32), (DateTime<Utc>, Vec<RegionalWeatherPoint>)>,
+    pub regional_weather_gen: u64,
+    pub pinpoint_weather_gen: u64,
     pub local_radar_key: Option<(u32, u32, u32, i64)>,
     pub pinpoint_weather_key: Option<(i32, i32)>,
     pub metar_bbox_key: Option<(i32, i32, u8)>,
+    pub viewport_aircraft_key: Option<(i32, i32)>,
+    pub viewport_aircraft_ts: Option<DateTime<Utc>>,
     /// Shared Open-Meteo 429 cooldown deadline so zoom-in callers never hammer a rate-limited IP
     #[cfg(not(target_arch = "wasm32"))]
     pub open_meteo_cooldown_until: Option<std::time::Instant>,
@@ -391,9 +396,14 @@ impl TelemetryState {
             radar_anim_accum: 0.0,
             regional_weather: Vec::new(),
             regional_weather_key: None,
+            regional_weather_cache: HashMap::new(),
+            regional_weather_gen: 0,
+            pinpoint_weather_gen: 0,
             local_radar_key: None,
             pinpoint_weather_key: None,
             metar_bbox_key: None,
+            viewport_aircraft_key: None,
+            viewport_aircraft_ts: None,
             #[cfg(not(target_arch = "wasm32"))]
             open_meteo_cooldown_until: None,
             global_events: Vec::new(),
@@ -1128,17 +1138,23 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 4. Aircraft ADS-B (OpenSky 45s polite + 5-min 429 cooldown, ADSB.lol 20s multi-hub)
+    // 4. Aircraft ADS-B (OpenSky 45s polite + 5-min 429 cooldown, 20 global hubs incl. Scotland/Norway/Sweden + per-hub adsb.fi fallback)
     {
         let client = client.clone();
         let state = state.clone();
         let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
-            // 16 globally balanced ADS-B hubs covering EVERY inhabited continent & major air corridor
+            // 20 globally balanced ADS-B hubs covering EVERY inhabited continent, Scotland, Norway, Sweden & major air corridors
             let hubs: &[(f64, f64)] = &[
                 (50.85, 2.80),    // Western Europe (London/Paris/AMS/FRA)
+                (56.40, -4.10),   // Scotland & Northern UK (EDI/GLA/ABZ/INV/BFS)
+                (60.45, 5.80),    // Western Norway & North Sea (BGO/SVG/OSL/TRD)
+                (59.65, 17.92),   // Sweden / Finland / Baltic (ARN/HEL/GOT)
+                (55.80, 10.50),   // Denmark / Skagerrak / N. Germany (CPH/HAM/BLL)
+                (67.30, 15.50),   // Northern Norway / Lapland (BOO/TOS/KRN/RVN)
                 (47.80, 12.20),   // Central Europe (Munich/Zurich/Milan/Vienna)
+                (40.47, -3.57),   // Iberia / W. Med (MAD/BCN/LIS)
                 (40.64, -73.78),  // US East Coast (NYC/BOS/DC)
                 (33.94, -118.40), // US West Coast (LAX/SFO/LAS)
                 (41.98, -87.90),  // US Midwest / Canada (ORD/YYZ)
@@ -1151,8 +1167,6 @@ async fn native_feed_supervisor(
                 (-26.14, 28.25),  // Southern Africa (JNB)
                 (30.12, 31.41),   // North Africa / East Med (CAI/TLV/IST)
                 (19.09, 72.87),   // India / South Asia (BOM/DEL)
-                (40.47, -3.57),   // Iberia / W. Med (MAD/BCN/LIS)
-                (59.65, 17.92),   // Nordics / Baltic (ARN/HEL/CPH)
             ];
             let mut hub_idx = 0usize;
             let mut opensky_cooldown_until = std::time::Instant::now();
@@ -1161,13 +1175,13 @@ async fn native_feed_supervisor(
             while is_active_gen(&gen_arc, my_gen) {
                 let mut combined: HashMap<String, Aircraft> = HashMap::new();
                 let mut source_label = String::new();
-                let mut got_opensky = false;
                 let now_inst = std::time::Instant::now();
 
                 let should_poll_opensky = now_inst >= opensky_cooldown_until
                     && last_opensky_fetch.map_or(true, |t| t.elapsed().as_secs() >= 45);
 
-                // Query OpenSky (12s timeout for global payload) AND ADSB.lol military + 4 rotating global hubs IN PARALLEL!
+                // Query OpenSky AND ADSB.lol military + 4 rotating global hubs IN PARALLEL,
+                // tracking which hubs failed/429'd so opendata.adsb.fi covers EVERY missed hub!
                 let batch_hubs = [
                     hubs[hub_idx % hubs.len()],
                     hubs[(hub_idx + 1) % hubs.len()],
@@ -1196,31 +1210,34 @@ async fn native_feed_supervisor(
                     last_opensky_fetch = Some(now_inst);
                 }
 
-                let mut adsb_reqs = vec![
-                    (aircraft::adsblol_mil_url(relay.as_deref()), "ADSB.LOL-MIL"),
-                    (aircraft::adsblol_ladd_url(relay.as_deref()), "ADSB.LOL"),
+                let mut adsb_reqs: Vec<(String, &'static str, Option<(f64, f64)>)> = vec![
+                    (aircraft::adsblol_mil_url(relay.as_deref()), "ADSB.LOL-MIL", None),
+                    (aircraft::adsblol_ladd_url(relay.as_deref()), "ADSB.LOL", None),
                 ];
                 for &(hlat, hlon) in &batch_hubs {
                     adsb_reqs.push((
                         aircraft::adsblol_point_url(hlat, hlon, 250, relay.as_deref()),
                         "ADSB.LOL",
+                        Some((hlat, hlon)),
                     ));
                 }
-                let adsb_fut = futures_util::future::join_all(adsb_reqs.into_iter().map(|(u, tag)| {
-                    let c = client.clone();
-                    async move {
-                        let body = match c
-                            .get(&u)
-                            .timeout(std::time::Duration::from_secs(6))
-                            .send()
-                            .await
-                        {
-                            Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
-                            _ => None,
-                        };
-                        (tag, body)
-                    }
-                }));
+                let adsb_fut = futures_util::future::join_all(adsb_reqs.into_iter().map(
+                    |(u, tag, hub_coord)| {
+                        let c = client.clone();
+                        async move {
+                            let body = match c
+                                .get(&u)
+                                .timeout(std::time::Duration::from_secs(6))
+                                .send()
+                                .await
+                            {
+                                Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
+                                _ => None,
+                            };
+                            (tag, hub_coord, body)
+                        }
+                    },
+                ));
 
                 let ((opensky_body, opensky_429), adsb_results) =
                     tokio::join!(opensky_fut, adsb_fut);
@@ -1229,13 +1246,12 @@ async fn native_feed_supervisor(
                     opensky_cooldown_until = now_inst + std::time::Duration::from_secs(300);
                     if let Ok(mut g) = state.lock() {
                         g.air_meta.last_error =
-                            Some("OpenSky HTTP 429; using global ADSB.lol hubs for 5m".to_string());
+                            Some("OpenSky HTTP 429; using global ADSB.lol+ADSB.fi hubs for 5m".to_string());
                     }
                 }
                 if let Some(body) = opensky_body {
                     let parsed = aircraft::parse_opensky_states(&body);
                     if !parsed.is_empty() {
-                        got_opensky = true;
                         source_label = "OPENSKY".to_string();
                         for ac in parsed {
                             combined.insert(ac.icao24.clone(), ac);
@@ -1243,9 +1259,13 @@ async fn native_feed_supervisor(
                     }
                 }
 
-                for (tag, body_opt) in adsb_results {
+                let mut missed_hubs: Vec<(f64, f64)> = Vec::new();
+                for (tag, hub_coord, body_opt) in adsb_results {
+                    let mut parsed_any = false;
                     if let Some(body) = body_opt {
-                        for ac in aircraft::parse_adsblol_v2(&body, tag) {
+                        let parsed = aircraft::parse_adsblol_v2(&body, tag);
+                        parsed_any = !parsed.is_empty();
+                        for ac in parsed {
                             // Always prefer richer ADSB.lol military/type metadata over bare OpenSky entry
                             if let Some(existing) = combined.get_mut(&ac.icao24) {
                                 if ac.is_military {
@@ -1266,38 +1286,46 @@ async fn native_feed_supervisor(
                                 combined.insert(ac.icao24.clone(), ac);
                             }
                         }
-                        if source_label.is_empty() {
-                            source_label = "ADSB.LOL".to_string();
-                        } else if !source_label.contains("ADSB.LOL") {
-                            source_label.push_str("+ADSB.LOL");
+                        if parsed_any {
+                            if source_label.is_empty() {
+                                source_label = "ADSB.LOL".to_string();
+                            } else if !source_label.contains("ADSB.LOL") {
+                                source_label.push_str("+ADSB.LOL");
+                            }
+                        }
+                    }
+                    if !parsed_any {
+                        if let Some(hc) = hub_coord {
+                            missed_hubs.push(hc);
                         }
                     }
                 }
 
-                // Polite fallback to opendata.adsb.fi (1 req/sec spacing) whenever civil count is sparse (< 30)
-                let civil_count = combined.values().filter(|a| !a.is_military).count();
-                if civil_count < 30 {
-                    let fi_urls = [
-                        (aircraft::adsbfi_mil_url().to_string(), "ADSB.FI-MIL"),
-                        (aircraft::adsbfi_point_url(batch_hubs[0].0, batch_hubs[0].1, 250), "ADSB.FI"),
-                        (aircraft::adsbfi_point_url(batch_hubs[1].0, batch_hubs[1].1, 250), "ADSB.FI"),
-                    ];
-                    for (fi_idx, (u, tag)) in fi_urls.iter().enumerate() {
+                // Per-hub polite fallback to opendata.adsb.fi (1.05s spacing) for EVERY hub that ADSB.lol 429'd/missed!
+                if !missed_hubs.is_empty() {
+                    for (fi_idx, (hlat, hlon)) in missed_hubs.into_iter().take(4).enumerate() {
                         if fi_idx > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(1080)).await;
                         }
+                        let u = aircraft::adsbfi_point_url(hlat, hlon, 250);
                         if let Ok(resp) = client
-                            .get(u)
+                            .get(&u)
                             .timeout(std::time::Duration::from_secs(6))
                             .send()
                             .await
                         {
                             if resp.status().is_success() {
                                 if let Ok(body) = resp.text().await {
-                                    for ac in aircraft::parse_adsblol_v2(&body, tag) {
+                                    for ac in aircraft::parse_adsblol_v2(&body, "ADSB.FI") {
                                         if let Some(existing) = combined.get_mut(&ac.icao24) {
                                             if ac.is_military {
                                                 existing.is_military = true;
+                                            }
+                                            if existing.aircraft_type.is_empty() && !ac.aircraft_type.is_empty() {
+                                                existing.aircraft_type = ac.aircraft_type.clone();
+                                            }
+                                            if existing.registration.is_empty() && !ac.registration.is_empty() {
+                                                existing.registration = ac.registration.clone();
                                             }
                                         } else {
                                             combined.insert(ac.icao24.clone(), ac);
@@ -1316,12 +1344,13 @@ async fn native_feed_supervisor(
 
                 if let Ok(mut g) = state.lock() {
                     if !combined.is_empty() {
-                        // 210s retention keeps all 16 global hubs populated smoothly across full rotation!
-                        let cutoff = Utc::now() - chrono::Duration::seconds(210);
+                        // 240s retention ALWAYS preserves fresh regional/viewport tracks across full 20-hub rotation
+                        // even when OpenSky returns a sparse snapshot!
+                        let cutoff = Utc::now() - chrono::Duration::seconds(240);
                         for old in g.aircraft.drain(..) {
                             if let Some(new_ac) = combined.get_mut(&old.icao24) {
                                 new_ac.carry_trail_from(&old);
-                            } else if !got_opensky && old.updated_utc > cutoff {
+                            } else if old.updated_utc > cutoff {
                                 combined.insert(old.icao24.clone(), old);
                             }
                         }
@@ -1329,7 +1358,7 @@ async fn native_feed_supervisor(
                         g.air_meta.mark_live(source_label);
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(18)).await;
             }
         });
     }
@@ -1808,7 +1837,16 @@ async fn native_feed_supervisor(
                                 let stations = weather::parse_avwx_metars(&body);
                                 if !stations.is_empty() {
                                     if let Ok(mut g) = state.lock() {
-                                        g.weather_stations = stations;
+                                        // Merge global METARs by ICAO ID so zoom-discovered bbox METARs are preserved!
+                                        let mut by_id: HashMap<String, WeatherStation> = g
+                                            .weather_stations
+                                            .drain(..)
+                                            .map(|s| (s.icao_id.clone(), s))
+                                            .collect();
+                                        for s in stations {
+                                            by_id.insert(s.icao_id.clone(), s);
+                                        }
+                                        g.weather_stations = by_id.into_values().collect();
                                         g.weather_stations_meta.mark_live("AVWX-METAR");
                                     }
                                 }
@@ -3842,6 +3880,35 @@ pub fn request_aircraft_enrichment(state: SharedTelemetry, icao24: String, calls
     }
 }
 
+/// Shared native Tokio runtime for on-demand zoom/pan telemetry tasks (zero per-pan OS thread churn!).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn shared_bg_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("terra-bg")
+            .enable_all()
+            .build()
+            .expect("failed to build shared terra-bg tokio runtime")
+    })
+}
+
+/// Shared native HTTP client with connection pooling + gzip for all on-demand zoom/tile/dossier queries.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
+            .timeout(std::time::Duration::from_secs(10))
+            .gzip(true)
+            .pool_max_idle_per_host(12)
+            .build()
+            .expect("failed to build shared HTTP client")
+    })
+}
+
 /// On-demand Multi-Provider Aggregated Global & Local Weather query for any `(lat, lon)`.
 /// Queries Open-Meteo (ECMWF + NOAA GFS + DWD ICON + 5-day forecast + Air Quality + Marine),
 /// MET Norway, Bright Sky DWD (in Europe), plus blends nearest live METAR station & NOAA NDBC buoy!
@@ -3855,12 +3922,31 @@ pub fn request_aggregated_weather(
     // Capture nearby live ground-truth METAR station & NDBC ocean buoy already in memory (< ~120 km)
     let mut local_samples: Vec<weather::ProviderSample> = Vec::new();
     let mut buoy_marine: Option<weather::MarineWeatherSnapshot> = None;
-    {
+    let (my_pin_gen, om_in_cooldown) = {
         let Ok(mut g) = state.lock() else { return };
-        let placeholder = AggregatedWeather::loading_placeholder(label.clone(), lat_deg, lon_deg);
+        g.pinpoint_weather_gen = g.pinpoint_weather_gen.wrapping_add(1);
+        let pgen = g.pinpoint_weather_gen;
+        #[cfg(not(target_arch = "wasm32"))]
+        let in_cd = g
+            .open_meteo_cooldown_until
+            .is_some_and(|until| std::time::Instant::now() < until);
+        #[cfg(target_arch = "wasm32")]
+        let in_cd = false;
+
         match slot {
-            WeatherTargetSlot::Selected => g.selected_weather = Some(placeholder),
-            WeatherTargetSlot::Pinpoint => g.pinpoint_weather = Some(placeholder),
+            WeatherTargetSlot::Selected => {
+                let placeholder =
+                    AggregatedWeather::loading_placeholder(label.clone(), lat_deg, lon_deg);
+                g.selected_weather = Some(placeholder);
+            }
+            WeatherTargetSlot::Pinpoint => {
+                // Retain previous pinpoint reading smoothly while refreshing (zero blank Loading flash!)
+                if g.pinpoint_weather.is_none() {
+                    let placeholder =
+                        AggregatedWeather::loading_placeholder(label.clone(), lat_deg, lon_deg);
+                    g.pinpoint_weather = Some(placeholder);
+                }
+            }
         }
 
         let deg_dist_sq = |a_lat: f64, a_lon: f64| -> f64 {
@@ -3941,43 +4027,71 @@ pub fn request_aggregated_weather(
                 });
             }
         }
-    }
+        (pgen, in_cd)
+    };
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::Builder::new()
-            .name("terra-weather-agg".into())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(async move {
-                    let Ok(client) = reqwest::Client::builder()
-                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
-                        .timeout(std::time::Duration::from_secs(9))
-                        .gzip(true)
-                        .build()
-                    else {
-                        return;
-                    };
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
 
-                    let mut samples = local_samples;
-                    let mut daily = Vec::new();
-                    let mut aq = weather::AirQualitySnapshot::default();
-                    let mut marine = buoy_marine.unwrap_or_default();
+            let mut samples = local_samples;
+            let mut daily = Vec::new();
+            let mut aq = weather::AirQualitySnapshot::default();
+            let mut marine = buoy_marine.unwrap_or_default();
 
-                    let om_fut = client.get(weather::open_meteo_ensemble_url(lat_deg, lon_deg)).send();
-                    let aq_fut = client.get(weather::open_meteo_aq_url(lat_deg, lon_deg)).send();
-                    let mar_fut = client.get(weather::open_meteo_marine_url(lat_deg, lon_deg)).send();
-                    let met_fut = client.get(weather::met_norway_url(lat_deg, lon_deg)).send();
+            let om_fut = async {
+                if om_in_cooldown {
+                    None
+                } else {
+                    client
+                        .get(weather::open_meteo_ensemble_url(lat_deg, lon_deg))
+                        .send()
+                        .await
+                        .ok()
+                }
+            };
+            let aq_fut = async {
+                if om_in_cooldown {
+                    None
+                } else {
+                    client
+                        .get(weather::open_meteo_aq_url(lat_deg, lon_deg))
+                        .send()
+                        .await
+                        .ok()
+                }
+            };
+            let mar_fut = async {
+                if om_in_cooldown {
+                    None
+                } else {
+                    client
+                        .get(weather::open_meteo_marine_url(lat_deg, lon_deg))
+                        .send()
+                        .await
+                        .ok()
+                }
+            };
+            let met_fut = client.get(weather::met_norway_url(lat_deg, lon_deg)).send();
 
-                    let (om_r, aq_r, mar_r, met_r) = tokio::join!(om_fut, aq_fut, mar_fut, met_fut);
+            let (om_r, aq_r, mar_r, met_r) = tokio::join!(om_fut, aq_fut, mar_fut, met_fut);
 
-                    if let Ok(r) = om_r {
-                        if r.status().is_success() {
+            if let Some(r) = om_r {
+                if r.status().as_u16() == 429 {
+                    let retry_secs = r
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(300)
+                        .clamp(60, 1_800);
+                    if let Ok(mut g) = state.lock() {
+                        g.open_meteo_cooldown_until = Some(
+                            std::time::Instant::now() + std::time::Duration::from_secs(retry_secs),
+                        );
+                    }
+                } else if r.status().is_success() {
                             if let Ok(body) = r.text().await {
                                 let (s, d) = weather::parse_open_meteo_ensemble(&body);
                                 samples.extend(s);
@@ -3985,14 +4099,14 @@ pub fn request_aggregated_weather(
                             }
                         }
                     }
-                    if let Ok(r) = aq_r {
+                    if let Some(r) = aq_r {
                         if r.status().is_success() {
                             if let Ok(body) = r.text().await {
                                 aq = weather::parse_open_meteo_aq(&body);
                             }
                         }
                     }
-                    if let Ok(r) = mar_r {
+                    if let Some(r) = mar_r {
                         if r.status().is_success() {
                             if let Ok(body) = r.text().await {
                                 let m = weather::parse_open_meteo_marine(&body);
@@ -4037,16 +4151,19 @@ pub fn request_aggregated_weather(
                     if let Ok(mut g) = state.lock() {
                         match slot {
                             WeatherTargetSlot::Selected => g.selected_weather = Some(report),
-                            WeatherTargetSlot::Pinpoint => g.pinpoint_weather = Some(report),
+                            WeatherTargetSlot::Pinpoint => {
+                                if g.pinpoint_weather_gen == my_pin_gen {
+                                    g.pinpoint_weather = Some(report);
+                                }
+                            }
                         }
                     }
-                });
-            })
-            .ok();
+        });
     }
 
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = (my_pin_gen, om_in_cooldown);
         wasm_bindgen_futures::spawn_local(async move {
             let mut samples = local_samples;
             let mut daily = Vec::new();
@@ -4414,7 +4531,7 @@ pub fn request_regional_weather(
 
     let tier: u8 = if alt_km < 1_200.0 { 2 } else { 1 };
     let grid_scale = if tier == 2 {
-        if alt_km < 220.0 { 4.0 } else { 1.5 }
+        if alt_km < 220.0 { 2.0 } else { 1.0 }
     } else {
         0.35
     };
@@ -4424,7 +4541,7 @@ pub fn request_regional_weather(
         (lon_deg * grid_scale).round() as i32,
     );
 
-    let (need_regional, _om_in_cooldown) = {
+    let (need_regional, _om_in_cooldown, my_reg_gen) = {
         let Ok(mut g) = state.lock() else { return };
         #[cfg(not(target_arch = "wasm32"))]
         let in_cd = g
@@ -4434,32 +4551,52 @@ pub fn request_regional_weather(
         let in_cd = false;
 
         if g.regional_weather_key == Some(key) {
-            (false, in_cd)
+            (false, in_cd, g.regional_weather_gen)
         } else {
-            // Immediately seed fallback badges from live METARs + global grid so scrolling in NEVER blanks!
-            let fallback = weather::synthesize_regional_badges_fallback(
-                lat_deg,
-                lon_deg,
-                alt_km,
-                &g.weather_stations,
-                &g.global_weather,
-            );
-            if !fallback.is_empty() {
-                g.regional_weather = fallback;
-            }
-            if !in_cd {
-                g.regional_weather_key = Some(key);
-                (true, false)
+            g.regional_weather_key = Some(key);
+            g.regional_weather_gen = g.regional_weather_gen.wrapping_add(1);
+            let rgen = g.regional_weather_gen;
+
+            // Instant hit from 15-minute spatial LRU cache (zero flicker & zero network wait!)
+            let now_utc = Utc::now();
+            if let Some((ts, cached)) = g.regional_weather_cache.get(&key) {
+                if (now_utc - *ts).num_seconds() < 900 && !cached.is_empty() {
+                    g.regional_weather = cached.clone();
+                    (false, in_cd, rgen)
+                } else {
+                    let fallback = weather::synthesize_regional_badges_fallback(
+                        lat_deg,
+                        lon_deg,
+                        alt_km,
+                        &g.weather_stations,
+                        &g.global_weather,
+                    );
+                    if !fallback.is_empty() {
+                        g.regional_weather = fallback;
+                    }
+                    (!in_cd, in_cd, rgen)
+                }
             } else {
-                (false, true)
+                // Immediately seed smooth badges from live METARs + global grid so scrolling in NEVER blanks!
+                let fallback = weather::synthesize_regional_badges_fallback(
+                    lat_deg,
+                    lon_deg,
+                    alt_km,
+                    &g.weather_stations,
+                    &g.global_weather,
+                );
+                if !fallback.is_empty() {
+                    g.regional_weather = fallback;
+                }
+                (!in_cd, in_cd, rgen)
             }
         }
     };
 
     // Tier 3: Pinpoint best-aggregation right at camera crosshair when zoomed all the way in (< 320 km)
-    // Note: MET Norway + METAR + Bright Sky still work even when Open-Meteo is in cooldown!
+    // Coarser 0.125° (~14 km) cell prevents spamming 5 requests on tiny pans!
     let need_pinpoint = if alt_km < 320.0 {
-        let pkey = ((lat_deg * 20.0).round() as i32, (lon_deg * 20.0).round() as i32);
+        let pkey = ((lat_deg * 8.0).round() as i32, (lon_deg * 8.0).round() as i32);
         if let Ok(mut g) = state.lock() {
             if g.pinpoint_weather_key == Some(pkey) {
                 false
@@ -4483,141 +4620,114 @@ pub fn request_regional_weather(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let st_clone = state.clone();
-        std::thread::Builder::new()
-            .name("terra-regional-wx".into())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(async move {
-                    let Ok(client) = reqwest::Client::builder()
-                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
-                        .timeout(std::time::Duration::from_secs(9))
-                        .gzip(true)
-                        .build()
-                    else {
-                        return;
-                    };
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
 
-                    let mut targets: Vec<(String, f64, f64)> = Vec::new();
-                    let mut center_place_name: Option<String> = None;
+            // Run Open-Meteo batch for visible cities IN PARALLEL with Photon reverse geocode (kills 2.5s serial stall!)
+            let photon_fut = async {
+                if tier != 2 {
+                    return None;
+                }
+                let url = events::photon_reverse_url(lat_deg, lon_deg, relay_url.as_deref());
+                match client
+                    .get(&url)
+                    .timeout(std::time::Duration::from_millis(2000))
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r.text().await.ok(),
+                    _ => None,
+                }
+            };
 
-                    if tier == 2 {
-                        // Polite 1-probe Photon center lookup (avoids spamming 5 concurrent requests to Photon)
-                        let url = events::photon_reverse_url(lat_deg, lon_deg, relay_url.as_deref());
-                        if let Ok(r) = client
-                            .get(&url)
-                            .timeout(std::time::Duration::from_millis(2500))
-                            .send()
-                            .await
-                        {
-                            if r.status().is_success() {
-                                if let Ok(body) = r.text().await {
-                                    let places = weather::parse_photon_local_places(&body);
-                                    if let Some((first_name, _, _)) = places.first() {
-                                        center_place_name = Some(first_name.clone());
-                                    }
-                                    for (name, la, lo) in places.into_iter().take(6) {
-                                        if !targets
-                                            .iter()
-                                            .any(|(n, _, _)| n.eq_ignore_ascii_case(&name))
-                                        {
-                                            targets.push((name, la, lo));
-                                        }
-                                    }
-                                }
-                            }
+            let om_fut = async {
+                if !need_regional || _om_in_cooldown || visible_cities.is_empty() {
+                    return (None, None, false, 300u64);
+                }
+                let wx_f = client.get(weather::open_meteo_batch_url(&visible_cities)).send();
+                let aq_f = client.get(weather::open_meteo_aq_batch_url(&visible_cities)).send();
+                let (wx_r, aq_r) = tokio::join!(wx_f, aq_f);
+                match wx_r {
+                    Ok(r) if r.status().is_success() => {
+                        let wx_txt = r.text().await.ok();
+                        let aq_txt = match aq_r {
+                            Ok(ar) if ar.status().is_success() => ar.text().await.ok(),
+                            _ => None,
+                        };
+                        (wx_txt, aq_txt, false, 0)
+                    }
+                    Ok(r) if r.status().as_u16() == 429 => {
+                        let retry_secs = r
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(300)
+                            .clamp(60, 1_800);
+                        (None, None, true, retry_secs)
+                    }
+                    _ => (None, None, false, 0),
+                }
+            };
+
+            let (photon_body, (wx_opt, aq_opt, hit_429, retry_secs)) =
+                tokio::join!(photon_fut, om_fut);
+
+            let center_place_name = photon_body
+                .as_deref()
+                .and_then(|b| weather::parse_photon_local_places(b).into_iter().next())
+                .map(|(n, _, _)| n);
+
+            if hit_429 {
+                if let Ok(mut g) = st_clone.lock() {
+                    g.open_meteo_cooldown_until = Some(
+                        std::time::Instant::now() + std::time::Duration::from_secs(retry_secs),
+                    );
+                }
+            } else if let Some(wx_txt) = wx_opt {
+                let pts = weather::parse_open_meteo_batch(
+                    &visible_cities,
+                    tier,
+                    &wx_txt,
+                    aq_opt.as_deref(),
+                );
+                if !pts.is_empty() {
+                    if let Ok(mut g) = st_clone.lock() {
+                        if g.regional_weather_cache.len() >= 64 {
+                            g.regional_weather_cache.clear();
+                        }
+                        g.regional_weather_cache
+                            .insert(key, (Utc::now(), pts.clone()));
+                        if g.regional_weather_gen == my_reg_gen {
+                            g.regional_weather = pts;
                         }
                     }
+                }
+            }
 
-                    for (name, la, lo) in visible_cities {
-                        if targets.len() >= 16 {
-                            break;
-                        }
-                        if !targets.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
-                            targets.push((name, la, lo));
-                        }
-                    }
-
-                    if need_regional && !_om_in_cooldown && !targets.is_empty() {
-                        let wx_fut = client.get(weather::open_meteo_batch_url(&targets)).send();
-                        let aq_fut = client.get(weather::open_meteo_aq_batch_url(&targets)).send();
-                        let (wx_r, aq_r) = tokio::join!(wx_fut, aq_fut);
-                        let mut succeeded = false;
-                        match wx_r {
-                            Ok(r) if r.status().is_success() => {
-                                if let Ok(wx_txt) = r.text().await {
-                                    let aq_txt = match aq_r {
-                                        Ok(ar) if ar.status().is_success() => ar.text().await.ok(),
-                                        _ => None,
-                                    };
-                                    let pts = weather::parse_open_meteo_batch(
-                                        &targets,
-                                        tier,
-                                        &wx_txt,
-                                        aq_txt.as_deref(),
-                                    );
-                                    if !pts.is_empty() {
-                                        succeeded = true;
-                                        if let Ok(mut g) = st_clone.lock() {
-                                            g.regional_weather = pts;
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(r) if r.status().as_u16() == 429 => {
-                                let retry_secs = r
-                                    .headers()
-                                    .get("retry-after")
-                                    .and_then(|v| v.to_str().ok())
-                                    .and_then(|s| s.parse::<u64>().ok())
-                                    .unwrap_or(300)
-                                    .clamp(60, 1_800);
-                                if let Ok(mut g) = st_clone.lock() {
-                                    g.open_meteo_cooldown_until = Some(
-                                        std::time::Instant::now()
-                                            + std::time::Duration::from_secs(retry_secs),
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                        if !succeeded {
-                            if let Ok(mut g) = st_clone.lock() {
-                                if g.regional_weather_key == Some(key) {
-                                    g.regional_weather_key = None;
-                                }
-                            }
-                        }
-                    }
-
-                    if need_pinpoint {
-                        let lbl = center_place_name
-                            .or_else(|| {
-                                weather::select_visible_cities(lat_deg, lon_deg, 180.0, 1)
-                                    .into_iter()
-                                    .next()
-                                    .map(|(n, _, _)| n)
-                            })
-                            .unwrap_or_else(|| format!("{:.2}°, {:.2}°", lat_deg, lon_deg));
-                        request_aggregated_weather(
-                            st_clone,
-                            lbl,
-                            lat_deg,
-                            lon_deg,
-                            WeatherTargetSlot::Pinpoint,
-                        );
-                    }
-                });
-            })
-            .ok();
+            if need_pinpoint {
+                let lbl = center_place_name
+                    .or_else(|| {
+                        weather::select_visible_cities(lat_deg, lon_deg, 180.0, 1)
+                            .into_iter()
+                            .next()
+                            .map(|(n, _, _)| n)
+                    })
+                    .unwrap_or_else(|| format!("{:.2}°, {:.2}°", lat_deg, lon_deg));
+                request_aggregated_weather(
+                    st_clone,
+                    lbl,
+                    lat_deg,
+                    lon_deg,
+                    WeatherTargetSlot::Pinpoint,
+                );
+            }
+        });
     }
 
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = my_reg_gen;
         let st_clone = state.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let mut targets: Vec<(String, f64, f64)> = Vec::new();
@@ -4892,5 +5002,97 @@ pub fn request_bbox_metars(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, a
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (url, state, key);
+    }
+}
+
+/// On-demand camera-centered live ADS-B query (250 NM radius) when zoomed into ANY region on Earth
+/// (Scotland, Norway, Sweden, Highlands, Tokyo, etc.) using `opendata.adsb.fi` with `adsb.lol` fallback.
+/// Deduplicated per 2° cell with a 25-second refresh TTL so scrolling & panning never hammers upstreams.
+pub fn request_viewport_aircraft(
+    state: SharedTelemetry,
+    lat_deg: f64,
+    lon_deg: f64,
+    alt_km: f64,
+    relay_url: Option<String>,
+) {
+    if alt_km > 3_800.0 {
+        return;
+    }
+    let key = (
+        (lat_deg * 0.5).round() as i32,
+        (lon_deg * 0.5).round() as i32,
+    );
+    let now_utc = Utc::now();
+    {
+        let Ok(mut g) = state.lock() else { return };
+        if g.viewport_aircraft_key == Some(key)
+            && g.viewport_aircraft_ts
+                .is_some_and(|ts| (now_utc - ts).num_seconds() < 25)
+        {
+            return;
+        }
+        g.viewport_aircraft_key = Some(key);
+        g.viewport_aircraft_ts = Some(now_utc);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            let fi_url = aircraft::adsbfi_point_url(lat_deg, lon_deg, 250);
+            let mut parsed = Vec::new();
+            let mut src_tag = "ADSB.FI";
+
+            if let Ok(resp) = client
+                .get(&fi_url)
+                .timeout(std::time::Duration::from_secs(7))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.text().await {
+                        parsed = aircraft::parse_adsblol_v2(&body, "ADSB.FI");
+                    }
+                }
+            }
+            if parsed.is_empty() {
+                let lol_url = aircraft::adsblol_point_url(lat_deg, lon_deg, 250, relay_url.as_deref());
+                if let Ok(resp) = client
+                    .get(&lol_url)
+                    .timeout(std::time::Duration::from_secs(6))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            parsed = aircraft::parse_adsblol_v2(&body, "ADSB.LOL");
+                            src_tag = "ADSB.LOL";
+                        }
+                    }
+                }
+            }
+            if !parsed.is_empty() {
+                if let Ok(mut g) = state.lock() {
+                    let mut by_id: HashMap<String, Aircraft> = g
+                        .aircraft
+                        .drain(..)
+                        .map(|a| (a.icao24.clone(), a))
+                        .collect();
+                    for mut ac in parsed {
+                        if let Some(old) = by_id.get(&ac.icao24) {
+                            ac.carry_trail_from(old);
+                        }
+                        by_id.insert(ac.icao24.clone(), ac);
+                    }
+                    g.aircraft = by_id.into_values().collect();
+                    g.air_meta.mark_live(format!("{src_tag}+VIEWPORT"));
+                }
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (lat_deg, lon_deg, relay_url);
     }
 }

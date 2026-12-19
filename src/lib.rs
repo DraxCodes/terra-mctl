@@ -30,7 +30,8 @@ use crate::feeds::ships::ShipCategory;
 use crate::feeds::{
     request_aggregated_weather, request_aircraft_enrichment, request_bbox_metars,
     request_local_radar, request_regional_weather, request_regional_wind, request_street_labels,
-    spawn_feeds, SelectedTarget, SharedTelemetry, TelemetryState, WeatherTargetSlot,
+    request_viewport_aircraft, spawn_feeds, SelectedTarget, SharedTelemetry, TelemetryState,
+    WeatherTargetSlot,
 };
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
@@ -934,6 +935,19 @@ impl TerraApp {
                 );
             }
 
+            // Camera-centered live ADS-B radar sweep (< 3,800 km) so Scotland/Norway/Sweden & every zoomed zone is populated!
+            if (self.config.layers.aircraft || self.config.layers.military_aircraft)
+                && cam_alt_km < 3_800.0
+            {
+                request_viewport_aircraft(
+                    self.telemetry.clone(),
+                    focus_lat,
+                    focus_lon,
+                    cam_alt_km,
+                    self.config.relay_url.clone(),
+                );
+            }
+
             // Zoom-adaptive Regional / City / Local-Area / Pinpoint weather badges & auto-aggregation
             if self.config.layers.weather_badges && cam_alt_km <= 7_500.0 {
                 request_regional_weather(
@@ -1448,6 +1462,17 @@ pub fn render_headless_screenshot(
                 config.initial_lat_deg,
                 config.initial_lon_deg,
                 config.initial_altitude_km,
+            );
+        }
+        if (config.layers.aircraft || config.layers.military_aircraft)
+            && config.initial_altitude_km < 3_800.0
+        {
+            request_viewport_aircraft(
+                telemetry.clone(),
+                config.initial_lat_deg,
+                config.initial_lon_deg,
+                config.initial_altitude_km,
+                config.relay_url.clone(),
             );
         }
         log::info!(

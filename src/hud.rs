@@ -615,7 +615,19 @@ fn draw_screen_callouts(
             }
         };
 
-        for pt in points {
+        // Stable priority order (by name, not pan-sensitive distance) so badges never randomly pop in/out while panning
+        let mut sorted_indices: Vec<usize> = (0..points.len()).collect();
+        sorted_indices.sort_by(|&a, &b| {
+            let pa = &points[a];
+            let pb = &points[b];
+            pa.tier
+                .cmp(&pb.tier)
+                .then_with(|| pa.name.cmp(&pb.name))
+        });
+
+        let loose_bounds = bounds.expand(18.0_f32);
+        for idx in sorted_indices {
+            let pt = &points[idx];
             let g = geodetic_to_world_vec3(pt.lat_deg, pt.lon_deg, 4_700.0);
             let f = geodetic_to_flat_vec2(pt.lat_deg, pt.lon_deg);
             let Some(center) = project_pt(g, f) else {
@@ -644,7 +656,7 @@ fn draw_screen_callouts(
             let total_w = name_sz.x.max(pill_sz.x);
             let total_h = name_sz.y + 2.5_f32 + pill_sz.y;
             let total_rect = Rect::from_center_size(center, Vec2::new(total_w, total_h));
-            if !bounds.contains_rect(total_rect) {
+            if !loose_bounds.contains_rect(total_rect) {
                 continue;
             }
             if placed_labels

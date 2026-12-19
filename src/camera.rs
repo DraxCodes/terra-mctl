@@ -99,7 +99,7 @@ impl CameraFrame {
             pos_globe.lerp(Vec3::new(pos_flat.x, pos_flat.y, 0.002), self.morph)
         };
         let clip = self.vp * pos.extend(1.0);
-        if clip.w <= 0.001 {
+        if clip.w <= 0.00001 {
             return None;
         }
         let inv_w = 1.0 / clip.w;
@@ -191,7 +191,7 @@ pub struct PlanetCamera {
 }
 
 impl PlanetCamera {
-    pub const MIN_ALTITUDE_KM: f64 = 12.0;
+    pub const MIN_ALTITUDE_KM: f64 = 0.8;
     pub const MAX_ALTITUDE_KM: f64 = 72_000.0;
 
     pub fn new(lat_deg: f64, lon_deg: f64, altitude_km: f64, aspect: f64) -> Self {
@@ -229,7 +229,7 @@ impl PlanetCamera {
                 self.target_flat_zoom = 1.0;
             } else {
                 self.target_flat_center = geodetic_to_flat_vec2(self.lat_deg, self.lon_deg);
-                self.target_flat_zoom = (14_000.0 / self.altitude_km.max(250.0)).clamp(1.0, 14.0);
+                self.target_flat_zoom = (14_500.0 / self.altitude_km.max(3.6)).clamp(1.0, 4_000.0);
             }
         }
     }
@@ -240,15 +240,20 @@ impl PlanetCamera {
         self.target_flat_zoom = 1.0;
     }
 
-    /// Shortest-longitude smooth Fly-To with automatic high-altitude clearance (e.g. GPS at 20,200 km!).
+    /// Shortest-longitude smooth Fly-To with automatic high-altitude clearance for orbital targets
+    /// and true street-level zoom support for surface targets.
     pub fn fly_to(&mut self, lat_deg: f64, lon_deg: f64, target_alt_km: f64, preferred_cam_alt_km: f64) {
-        let clearance = (target_alt_km * 0.45).max(3_200.0);
-        let safe_cam_alt = preferred_cam_alt_km
-            .max(target_alt_km + clearance)
-            .clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
+        let safe_cam_alt = if target_alt_km >= 50.0 {
+            let clearance = (target_alt_km * 0.45).max(3_200.0);
+            preferred_cam_alt_km
+                .max(target_alt_km + clearance)
+                .clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM)
+        } else {
+            preferred_cam_alt_km.clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM)
+        };
         self.focus_on(lat_deg, lon_deg, Some(safe_cam_alt));
         self.target_flat_center = geodetic_to_flat_vec2(lat_deg, lon_deg);
-        self.target_flat_zoom = (14_000.0 / preferred_cam_alt_km.max(300.0)).clamp(1.2, 16.0);
+        self.target_flat_zoom = (14_500.0 / safe_cam_alt.max(3.6)).clamp(1.2, 4_000.0);
     }
 
     pub fn focus_on(&mut self, lat_deg: f64, lon_deg: f64, altitude_km: Option<f64>) {
@@ -270,7 +275,7 @@ impl PlanetCamera {
         let base_half_h = FLAT_MAP_HALF_HEIGHT
             .max(FLAT_MAP_HALF_WIDTH / self.aspect.max(0.25))
             / 0.94;
-        base_half_h / self.flat_zoom.clamp(0.85, 240.0)
+        base_half_h / self.flat_zoom.clamp(0.85, 4_000.0)
     }
 
     /// Active geographic focus `(lat_deg, lon_deg)` in EITHER 3D Globe or 2D Flat projection.
@@ -301,8 +306,8 @@ impl PlanetCamera {
             self.target_lon_deg = ((self.target_flat_center.x as f64 / FLAT_MAP_HALF_WIDTH) * 180.0)
                 .clamp(-180.0, 180.0);
         } else {
-            let alt_frac = (self.altitude_km / WGS84_A_KM).max(0.0018);
-            let scale = (alt_frac * 102.0).clamp(0.18, 280.0) / vh;
+            let alt_frac = (self.altitude_km / WGS84_A_KM).max(0.00012);
+            let scale = (alt_frac * 102.0).clamp(0.010, 280.0) / vh;
             self.target_lon_deg -= dx_px as f64 * scale;
             self.target_lat_deg = (self.target_lat_deg + dy_px as f64 * scale).clamp(-85.0, 85.0);
         }
@@ -312,7 +317,7 @@ impl PlanetCamera {
         let clamped_delta = delta.clamp(-4.0, 4.0) as f64;
         if self.morph > 0.5 {
             let factor = (clamped_delta * 0.14).exp();
-            self.target_flat_zoom = (self.target_flat_zoom * factor).clamp(0.95, 240.0);
+            self.target_flat_zoom = (self.target_flat_zoom * factor).clamp(0.95, 4_000.0);
             // Keep 3D altitude synced so 2D deep zoom triggers z=5..7 radar, pinpoint WX & streets!
             self.target_altitude_km =
                 (14_500.0 / self.target_flat_zoom).clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
@@ -378,8 +383,14 @@ impl PlanetCamera {
     /// Safe, non-collapsing eye interpolation (spherical slerp/arc around origin so eye NEVER passes through 0!).
     pub fn eye_world_dvec3(&self) -> DVec3 {
         let g_eye = self.globe_eye_dvec3();
-        let flat_half_h = self.flat_half_height();
-        let flat_z = flat_half_h / (self.fov_y_rad * 0.5).tan();
+        // Keep orthographic camera at a safe constant Z (2.0) when in 2D Flat mode so deep street-level
+        // zoom NEVER near-plane-clips aircraft, ships, coastlines, weather, or street tiles!
+        let flat_z = if self.morph > 0.999 {
+            2.0_f64
+        } else {
+            let flat_half_h = self.flat_half_height();
+            (flat_half_h / (self.fov_y_rad * 0.5).tan()).max(0.25)
+        };
         let f_eye = DVec3::new(self.flat_center.x as f64, self.flat_center.y as f64, flat_z);
 
         let m = self.morph as f64;
@@ -414,13 +425,13 @@ impl PlanetCamera {
         let target = self.target_world_dvec3();
         let view = DMat4::look_at_rh(eye, target, DVec3::Y);
 
-        let near = ((self.altitude_km / WGS84_A_KM) * 0.05).clamp(0.0008, 0.25);
+        let near = ((self.altitude_km / WGS84_A_KM) * 0.015).clamp(0.000025, 0.25);
         let far = (self.distance + 32.0).max(48.0);
         let proj = if self.morph > 0.999 {
-            // Pure aspect-fitted orthographic projection in 2D MCTL mode (fills 94% of viewport!)
+            // Pure aspect-fitted orthographic projection in 2D MCTL mode (constant safe near/far prevents clipping!)
             let half_h = self.flat_half_height();
             let half_w = half_h * self.aspect;
-            DMat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.01, far)
+            DMat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.05, 10.0)
         } else {
             DMat4::perspective_rh(self.fov_y_rad, self.aspect, near, far)
         };

@@ -422,7 +422,7 @@ impl PlanetRenderer {
             label: Some("WeatherSampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
@@ -1744,7 +1744,11 @@ impl PlanetRenderer {
                         continue;
                     }
                     let (lat, lon, alt_m) = ac.current_position(now);
-                    let p = geodetic_to_world_vec3(lat, lon, alt_m.max(4_500.0));
+                    // Compress visual aircraft height smoothly below 35 km camera altitude so cruising airliners
+                    // at 11 km never fly behind the camera's near plane when scrolled in to street/city level!
+                    let max_vis_alt_m = (camera.altitude_km() * 420.0).clamp(3_500.0, 22_000.0);
+                    let vis_alt_m = alt_m.max(3_600.0).min(max_vis_alt_m);
+                    let p = geodetic_to_world_vec3(lat, lon, vis_alt_m);
                     let f = geodetic_to_flat_vec2(lat, lon);
                     if let Some((scr, _)) = cam.project_to_screen(p, f) {
                         let cell = ((scr.x / air_cell_px) as i32, (scr.y / air_cell_px) as i32);
