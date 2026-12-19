@@ -236,9 +236,11 @@ fn fs_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
         let spec_col = hex_rgb(255.0, 243.0, 214.0);
 
         let allow_city = select(1.0, 0.15, u.fx_params.w > 0.5);
+        // Fade procedural night city blobs cleanly when zooming below ~3,500 km so close-up views stay crisp
+        let city_zoom_fade = smoothstep(1.22, 1.75, u.camera_pos.w);
         let pop_belt = exp(-pow((abs(in.lon_lat.y) - 35.0) / 18.0, 2.0)) * (1.0 - polar_ice);
         let city_n = pow(value_noise(in.lon_lat * 1.8) * value_noise(in.lon_lat * 5.2), 3.6);
-        let city_emit = hex_rgb(255.0, 186.0, 99.0) * smoothstep(0.20, 0.44, city_n) * pop_belt * night * 0.38 * allow_city;
+        let city_emit = hex_rgb(255.0, 186.0, 99.0) * smoothstep(0.20, 0.44, city_n) * pop_belt * night * 0.34 * allow_city * city_zoom_fade;
 
         let lit_ocean = mix(ocean_night, ocean_albedo * (0.28 + 0.85 * max(mu, 0.0)), day) + spec_col * spec;
         let lit_land  = mix(land_night, land_albedo * (0.25 + 0.88 * max(mu, 0.0)), day) + city_emit;

@@ -38,9 +38,9 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_DYNAMIC_LINE_VERTS: usize = 65_536;
 const MAX_ENTITIES: usize = 50_000;
-const MAX_WIND_RIBBON_SEGS: usize = 6_000;
-const WIND_STREAMLINE_COUNT: usize = 420;
-const WIND_STREAMLINE_SEGS: usize = 9;
+const MAX_WIND_RIBBON_SEGS: usize = 7_500;
+const WIND_STREAMLINE_COUNT: usize = 540;
+const WIND_STREAMLINE_SEGS: usize = 10;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -658,7 +658,7 @@ impl PlanetRenderer {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -667,8 +667,8 @@ impl PlanetRenderer {
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: Default::default(),
                 bias: wgpu::DepthBiasState {
-                    constant: -1,
-                    slope_scale: -0.5,
+                    constant: -2,
+                    slope_scale: -1.5,
                     clamp: 0.0,
                 },
             }),
@@ -2034,8 +2034,8 @@ impl PlanetRenderer {
             };
 
             let advect_scale = (half_lat / 16.0).clamp(0.025, 1.45) * dt as f64;
-            let base_width_px = (1.65 + zoom * 0.95).clamp(1.45, 2.75);
-            let grid_cols = 21usize;
+            let base_width_px = (1.42 + zoom * 0.85).clamp(1.30, 2.35);
+            let grid_cols = 24usize;
             let grid_rows = (WIND_STREAMLINE_COUNT + grid_cols - 1) / grid_cols;
 
             let mut next_rand = || -> f64 {
@@ -2100,7 +2100,7 @@ impl PlanetRenderer {
                     continue;
                 }
 
-                let total_deg = half_lat * (0.068 + 0.145 * speed_norm as f64);
+                let total_deg = half_lat * (0.050 + 0.095 * speed_norm as f64);
                 let step_deg = total_deg / WIND_STREAMLINE_SEGS as f64;
                 let mut pts: [(f64, f64); WIND_STREAMLINE_SEGS + 1] = [(p.lat_deg, p.lon_deg); WIND_STREAMLINE_SEGS + 1];
                 let mut cur_lat = p.lat_deg;

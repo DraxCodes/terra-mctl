@@ -1792,6 +1792,12 @@ fn draw_left_layer_browser(
                             if ui.add(btn).clicked() {
                                 config.layers.apply_preset(preset);
                                 config.active_preset = Some(preset);
+                                if !config.layers.satellites {
+                                    if matches!(telemetry.selected, Some(SelectedTarget::Satellite(_))) {
+                                        telemetry.selected = None;
+                                        telemetry.track_iss = false;
+                                    }
+                                }
                                 action.preset_applied = Some(preset);
                             }
                             if i % 2 == 1 {
@@ -1824,7 +1830,7 @@ fn draw_left_layer_browser(
                                 .strong(),
                         )
                         .id_salt("grp_space")
-                        .default_open(true)
+                        .default_open(config.layers.satellites)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
                             layer_feed_row_meta(
@@ -1989,7 +1995,12 @@ fn draw_left_layer_browser(
                                 .strong(),
                         )
                         .id_salt("grp_aviation_sea")
-                        .default_open(true)
+                        .default_open(
+                            config.layers.aircraft
+                                || config.layers.military_aircraft
+                                || config.layers.ships
+                                || config.layers.military_ships,
+                        )
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
                             layer_feed_row_meta(
@@ -5059,20 +5070,30 @@ fn draw_legend_ramp(
             Stroke::new(1.0_f32, pal.border_dim),
             StrokeKind::Inside,
         );
-        ui.horizontal(|ui| {
-            ui.set_width(bar_w);
-            let n = labels.len().max(1);
-            for (idx, lbl) in labels.iter().enumerate() {
-                ui.label(
-                    RichText::new(*lbl)
-                        .font(FontId::monospace(7.8_f32))
-                        .color(pal.text_dim),
-                );
-                if idx + 1 < n {
-                    ui.add_space(((bar_w - 86.0_f32) / (n - 1) as f32).max(4.0_f32));
-                }
-            }
-        });
+        let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 11.0_f32), Sense::hover());
+        let n = labels.len();
+        for (idx, lbl) in labels.iter().enumerate() {
+            let align = if idx == 0 {
+                Align2::LEFT_CENTER
+            } else if idx + 1 == n {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::CENTER_CENTER
+            };
+            let t = if n <= 1 {
+                0.0
+            } else {
+                idx as f32 / (n - 1) as f32
+            };
+            let x = lbl_rect.left() + t * bar_w;
+            ui.painter().text(
+                Pos2::new(x, lbl_rect.center().y),
+                align,
+                *lbl,
+                FontId::monospace(8.0_f32),
+                pal.text_dim,
+            );
+        }
     });
 }
 

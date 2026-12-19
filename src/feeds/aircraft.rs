@@ -458,6 +458,14 @@ pub fn adsblol_mil_url(relay_url: Option<&str>) -> String {
     }
 }
 
+pub fn adsbfi_mil_url() -> &'static str {
+    "https://opendata.adsb.fi/api/v2/mil"
+}
+
+pub fn adsbfi_point_url(lat: f64, lon: f64, dist_nm: u32) -> String {
+    format!("https://opendata.adsb.fi/api/v2/lat/{lat:.2}/lon/{lon:.2}/dist/{dist_nm}")
+}
+
 pub fn adsblol_ladd_url(relay_url: Option<&str>) -> String {
     if let Some(relay) = relay_url {
         format!("{}/api/aircraft/adsblol-ladd", relay.trim_end_matches('/'))

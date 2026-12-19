@@ -81,9 +81,9 @@ fn vs_wind_ribbon(
     let t_here = mix(inst.t_range.x, inst.t_range.y, along);
     let is_head = select(0.0, 1.0, inst.t_range.y > 0.96);
 
-    // Taper smoothly from slender tail up to crisp head; widen head segment slightly for directional tip chevron
-    let base_half_w = inst.params.x * mix(0.32, 1.0, pow(t_here, 0.65));
-    let head_expand = select(1.0, 2.15, is_head > 0.5);
+    // Taper smoothly from slender tail up to crisp head; subtle widening at tip for refined chevron
+    let base_half_w = inst.params.x * mix(0.28, 1.0, pow(t_here, 0.72));
+    let head_expand = select(1.0, 1.65, is_head > 0.5);
     let half_w = base_half_w * head_expand;
 
     // Tiny 0.55px end-cap overlap seals curved bends cleanly with zero gaps
@@ -154,19 +154,19 @@ fn fs_wind_ribbon(in: WindOut) -> @location(0) vec4<f32> {
 
     var profile = 0.0;
     if (in.is_head_seg > 0.5) {
-        // Main ribbon stem (scaled inside expanded quad: stem lives within |x| < 0.46)
-        let stem_w = mix(0.46, 0.24, smoothstep(0.35, 0.98, ay));
-        let stem = smoothstep(stem_w + 0.14, stem_w * 0.35, ax) * smoothstep(1.0, 0.88, ay);
+        // Main ribbon stem (scaled inside 1.65x expanded quad: stem lives within |x| < 0.60)
+        let stem_w = mix(0.60, 0.28, smoothstep(0.35, 0.98, ay));
+        let stem = smoothstep(stem_w + 0.14, stem_w * 0.35, ax) * smoothstep(1.0, 0.86, ay);
 
-        // Crisp subtle directional arrowhead chevron near tip (ay in 0.32..0.96)
-        let arrow_t = clamp((ay - 0.30) / 0.66, 0.0, 1.0);
-        let arrow_half = (1.0 - arrow_t) * 0.88;
+        // Sleek, subtle directional arrowhead chevron near tip (ay in 0.36..0.96)
+        let arrow_t = clamp((ay - 0.36) / 0.60, 0.0, 1.0);
+        let arrow_half = (1.0 - arrow_t) * 0.86;
         let chev_edge = abs(ax - arrow_half);
         let chevron = smoothstep(0.24, 0.05, chev_edge)
-            * smoothstep(0.26, 0.40, ay)
+            * smoothstep(0.30, 0.44, ay)
             * smoothstep(0.98, 0.86, ay);
-        let tip_core = smoothstep(0.36, 0.08, length(vec2<f32>(ax * 1.25, (ay - 0.82) * 2.2)));
-        profile = max(stem, max(chevron * 0.92, tip_core * 0.95));
+        let tip_core = smoothstep(0.34, 0.08, length(vec2<f32>(ax * 1.2, (ay - 0.84) * 2.2)));
+        profile = max(stem, max(chevron * 0.86, tip_core * 0.90));
     } else {
         // Silky anti-aliased curved ribbon core
         profile = smoothstep(1.0, 0.22, ax);

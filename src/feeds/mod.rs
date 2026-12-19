@@ -914,12 +914,12 @@ async fn native_feed_supervisor(
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
             let hubs: &[(f64, f64)] = &[
-                (51.47, -0.45),
-                (40.64, -73.78),
+                (50.85, 2.80),   // Western Europe (London/Paris/Brussels/Amsterdam/Frankfurt)
+                (47.80, 12.20),  // Central Europe (Munich/Zurich/Milan/Vienna)
+                (40.64, -73.78), // US East Coast
                 (33.94, -118.40),
                 (35.55, 139.78),
                 (25.25, 55.36),
-                (1.36, 103.99),
             ];
             let mut hub_idx = 0usize;
             let mut opensky_cooldown_until = std::time::Instant::now();
@@ -934,80 +934,141 @@ async fn native_feed_supervisor(
                 let should_poll_opensky = now_inst >= opensky_cooldown_until
                     && last_opensky_fetch.map_or(true, |t| t.elapsed().as_secs() >= 45);
 
+                // Query OpenSky (capped at 5s timeout) AND ADSB.lol military + regional hubs IN PARALLEL
+                // so live civil + military traffic arrives quickly even when OpenSky is slow or 429!
+                let (hlat, hlon) = hubs[hub_idx % hubs.len()];
+                let (hlat2, hlon2) = hubs[(hub_idx + 1) % hubs.len()];
+                hub_idx = hub_idx.wrapping_add(2);
+
+                let opensky_fut = async {
+                    if !should_poll_opensky {
+                        return (None, false);
+                    }
+                    let req = client
+                        .get(aircraft::opensky_url(relay.as_deref()))
+                        .timeout(std::time::Duration::from_secs(5));
+                    match req.send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let body = resp.text().await.ok();
+                            (body, false)
+                        }
+                        Ok(resp) if resp.status().as_u16() == 429 => (None, true),
+                        _ => (None, false),
+                    }
+                };
                 if should_poll_opensky {
                     last_opensky_fetch = Some(now_inst);
-                    match client.get(aircraft::opensky_url(relay.as_deref())).send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            if let Ok(body) = resp.text().await {
-                                let parsed = aircraft::parse_opensky_states(&body);
-                                if !parsed.is_empty() {
-                                    got_opensky = true;
-                                    source_label = "OPENSKY".to_string();
-                                    for ac in parsed {
-                                        combined.insert(ac.icao24.clone(), ac);
-                                    }
-                                }
-                            }
+                }
+
+                let adsb_reqs = vec![
+                    (aircraft::adsblol_mil_url(relay.as_deref()), "ADSB.LOL-MIL"),
+                    (aircraft::adsblol_ladd_url(relay.as_deref()), "ADSB.LOL"),
+                    (
+                        aircraft::adsblol_point_url(hlat, hlon, 250, relay.as_deref()),
+                        "ADSB.LOL",
+                    ),
+                    (
+                        aircraft::adsblol_point_url(hlat2, hlon2, 250, relay.as_deref()),
+                        "ADSB.LOL",
+                    ),
+                ];
+                let adsb_fut = futures_util::future::join_all(adsb_reqs.into_iter().map(|(u, tag)| {
+                    let c = client.clone();
+                    async move {
+                        let body = match c
+                            .get(&u)
+                            .timeout(std::time::Duration::from_secs(5))
+                            .send()
+                            .await
+                        {
+                            Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
+                            _ => None,
+                        };
+                        (tag, body)
+                    }
+                }));
+
+                let ((opensky_body, opensky_429), adsb_results) =
+                    tokio::join!(opensky_fut, adsb_fut);
+
+                if opensky_429 {
+                    opensky_cooldown_until = now_inst + std::time::Duration::from_secs(300);
+                    if let Ok(mut g) = state.lock() {
+                        g.air_meta.last_error =
+                            Some("OpenSky HTTP 429; using ADSB.lol for 5m".to_string());
+                    }
+                }
+                if let Some(body) = opensky_body {
+                    let parsed = aircraft::parse_opensky_states(&body);
+                    if !parsed.is_empty() {
+                        got_opensky = true;
+                        source_label = "OPENSKY".to_string();
+                        for ac in parsed {
+                            combined.insert(ac.icao24.clone(), ac);
                         }
-                        Ok(resp) if resp.status().as_u16() == 429 => {
-                            opensky_cooldown_until =
-                                now_inst + std::time::Duration::from_secs(300);
-                            if let Ok(mut g) = state.lock() {
-                                g.air_meta.last_error =
-                                    Some("OpenSky HTTP 429; using ADSB.lol for 5m".to_string());
-                            }
-                        }
-                        _ => {}
                     }
                 }
 
-                let adsb_urls = if got_opensky {
-                    vec![(aircraft::adsblol_mil_url(relay.as_deref()), "ADSB.LOL-MIL")]
-                } else {
-                    let (hlat, hlon) = hubs[hub_idx % hubs.len()];
-                    let (hlat2, hlon2) = hubs[(hub_idx + 1) % hubs.len()];
-                    hub_idx = hub_idx.wrapping_add(2);
-                    vec![
-                        (aircraft::adsblol_ladd_url(relay.as_deref()), "ADSB.LOL"),
-                        (aircraft::adsblol_mil_url(relay.as_deref()), "ADSB.LOL-MIL"),
-                        (
-                            aircraft::adsblol_point_url(hlat, hlon, 250, relay.as_deref()),
-                            "ADSB.LOL",
-                        ),
-                        (
-                            aircraft::adsblol_point_url(hlat2, hlon2, 250, relay.as_deref()),
-                            "ADSB.LOL",
-                        ),
-                    ]
-                };
-
-                for (u, tag) in adsb_urls {
-                    if let Ok(resp) = client.get(&u).send().await {
-                        if resp.status().is_success() {
-                            if let Ok(body) = resp.text().await {
-                                for ac in aircraft::parse_adsblol_v2(&body, tag) {
-                                    // Always prefer richer ADSB.lol military/type metadata over bare OpenSky entry
-                                    if let Some(existing) = combined.get_mut(&ac.icao24) {
-                                        if ac.is_military {
-                                            existing.is_military = true;
-                                        }
-                                        if existing.aircraft_type.is_empty() && !ac.aircraft_type.is_empty() {
-                                            existing.aircraft_type = ac.aircraft_type.clone();
-                                        }
-                                        if existing.registration.is_empty() && !ac.registration.is_empty() {
-                                            existing.registration = ac.registration.clone();
-                                        }
-                                        if existing.emitter_category.is_empty() && !ac.emitter_category.is_empty() {
-                                            existing.emitter_category = ac.emitter_category.clone();
-                                        }
-                                    } else {
-                                        combined.insert(ac.icao24.clone(), ac);
-                                    }
+                for (tag, body_opt) in adsb_results {
+                    if let Some(body) = body_opt {
+                        for ac in aircraft::parse_adsblol_v2(&body, tag) {
+                            // Always prefer richer ADSB.lol military/type metadata over bare OpenSky entry
+                            if let Some(existing) = combined.get_mut(&ac.icao24) {
+                                if ac.is_military {
+                                    existing.is_military = true;
                                 }
-                                if source_label.is_empty() {
-                                    source_label = "ADSB.LOL".to_string();
-                                } else if !source_label.contains("ADSB.LOL") {
-                                    source_label.push_str("+ADSB.LOL");
+                                if existing.aircraft_type.is_empty() && !ac.aircraft_type.is_empty() {
+                                    existing.aircraft_type = ac.aircraft_type.clone();
+                                }
+                                if existing.registration.is_empty() && !ac.registration.is_empty() {
+                                    existing.registration = ac.registration.clone();
+                                }
+                                if existing.emitter_category.is_empty()
+                                    && !ac.emitter_category.is_empty()
+                                {
+                                    existing.emitter_category = ac.emitter_category.clone();
+                                }
+                            } else {
+                                combined.insert(ac.icao24.clone(), ac);
+                            }
+                        }
+                        if source_label.is_empty() {
+                            source_label = "ADSB.LOL".to_string();
+                        } else if !source_label.contains("ADSB.LOL") {
+                            source_label.push_str("+ADSB.LOL");
+                        }
+                    }
+                }
+
+                // Polite fallback to opendata.adsb.fi (1 req/sec spacing) if both OpenSky & ADSB.lol returned empty/429
+                if combined.is_empty() {
+                    let fi_urls = [
+                        (aircraft::adsbfi_mil_url().to_string(), "ADSB.FI-MIL"),
+                        (aircraft::adsbfi_point_url(hlat, hlon, 250), "ADSB.FI"),
+                        (aircraft::adsbfi_point_url(hlat2, hlon2, 250), "ADSB.FI"),
+                    ];
+                    for (fi_idx, (u, tag)) in fi_urls.iter().enumerate() {
+                        if fi_idx > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+                        }
+                        if let Ok(resp) = client
+                            .get(u)
+                            .timeout(std::time::Duration::from_secs(5))
+                            .send()
+                            .await
+                        {
+                            if resp.status().is_success() {
+                                if let Ok(body) = resp.text().await {
+                                    for ac in aircraft::parse_adsblol_v2(&body, tag) {
+                                        if let Some(existing) = combined.get_mut(&ac.icao24) {
+                                            if ac.is_military {
+                                                existing.is_military = true;
+                                            }
+                                        } else {
+                                            combined.insert(ac.icao24.clone(), ac);
+                                        }
+                                    }
+                                    source_label = "ADSB.FI".to_string();
                                 }
                             }
                         }
@@ -3461,7 +3522,12 @@ pub fn request_regional_weather(
                             let c = client.clone();
                             let url = events::photon_reverse_url(la, lo, relay_url.as_deref());
                             async move {
-                                match c.get(&url).send().await {
+                                match c
+                                    .get(&url)
+                                    .timeout(std::time::Duration::from_millis(2200))
+                                    .send()
+                                    .await
+                                {
                                     Ok(r) if r.status().is_success() => r.text().await.ok(),
                                     _ => None,
                                 }

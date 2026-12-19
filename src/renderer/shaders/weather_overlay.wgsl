@@ -188,8 +188,9 @@ fn stylize_radar_dbz(sample: vec4<f32>) -> vec4<f32> {
 @vertex
 fn vs_weather(in: SurfaceIn) -> WeatherOut {
     let morph = u.camera_right.w;
-    // Tight 2.8 km atmospheric shell (0.00045 Earth radii) eliminates oblique coastline parallax!
-    let globe_pos = in.pos_globe + in.normal_globe * 0.00045;
+    // 6.7 km shell (0.00105 Earth radii): clears both the 3.2 km land mesh (0.00050) AND the
+    // 1.9 km chord sagitta of the 128x64 ocean_vb mesh (0.00030) with zero z-fighting or parallax!
+    let globe_pos = in.pos_globe + in.normal_globe * 0.00105;
     let flat_pos = vec3<f32>(in.pos_flat.x, in.pos_flat.y, 0.0011);
     let world = mix(globe_pos, flat_pos, morph);
 

@@ -71,7 +71,11 @@ struct TerraApp {
 impl TerraApp {
     fn new(config: AppConfig) -> Self {
         let geo = Arc::new(GeoDataset::build_embedded());
-        let telemetry = Arc::new(std::sync::Mutex::new(TelemetryState::new()));
+        let mut init_tele = TelemetryState::new();
+        if !config.layers.satellites {
+            init_tele.selected = None;
+        }
+        let telemetry = Arc::new(std::sync::Mutex::new(init_tele));
         spawn_feeds(telemetry.clone(), &config);
 
         let mut camera = PlanetCamera::new(
@@ -1249,7 +1253,11 @@ pub fn render_headless_screenshot(
     wait_live_secs: u64,
 ) -> Result<(), String> {
     let geo = GeoDataset::build_embedded();
-    let telemetry = Arc::new(std::sync::Mutex::new(TelemetryState::new()));
+    let mut init_tele = TelemetryState::new();
+    if !config.layers.satellites {
+        init_tele.selected = None;
+    }
+    let telemetry = Arc::new(std::sync::Mutex::new(init_tele));
     if wait_live_secs > 0 {
         spawn_feeds(telemetry.clone(), &config);
         if config.layers.weather_badges && config.initial_altitude_km <= 7_500.0 {
@@ -1401,6 +1409,8 @@ pub fn render_headless_screenshot(
 
         if config.render_hud_in_screenshot && config.show_hud {
             let egui_ctx = egui::Context::default();
+            // Disable fade-in animations in static headless screenshots so Area panels render at full opacity
+            egui_ctx.style_mut(|s| s.animation_time = 0.0);
             let mut egui_renderer =
                 egui_wgpu::Renderer::new(&device, target_format, None, 1, false);
             let screen_rect = egui::Rect::from_min_size(
@@ -1412,7 +1422,7 @@ pub fn render_headless_screenshot(
             for pass_i in 0..2 {
                 let raw_input = egui::RawInput {
                     screen_rect: Some(screen_rect),
-                    time: Some((final_sec + pass_i as f32 * 0.016) as f64),
+                    time: Some((final_sec + pass_i as f32 * 0.5) as f64),
                     ..Default::default()
                 };
                 full_output = egui_ctx.run(raw_input, |ctx| {
