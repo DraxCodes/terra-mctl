@@ -266,6 +266,7 @@ pub struct TelemetryState {
     pub ticker_dirty: bool,
     // Interactive state & monotonic clock
     pub selected: Option<SelectedTarget>,
+    pub dossier_open: bool,
     pub track_iss: bool,
     pub elapsed_sec: f32,
     // Monotonic generation counter to cancel superseded background feed supervisors cleanly
@@ -446,6 +447,7 @@ impl TelemetryState {
             ticker_alerts: Vec::new(),
             ticker_dirty: true,
             selected: Some(SelectedTarget::Satellite(ISS_NORAD_ID)),
+            dossier_open: false,
             track_iss: false,
             elapsed_sec: 0.0,
             feed_generation: Arc::new(AtomicU64::new(0)),

@@ -106,6 +106,14 @@ struct Cli {
     #[arg(long)]
     render_hud: bool,
 
+    /// Pre-select a target type in headless --screenshot (nuclear | aircraft | datacenter | weather | news | ship)
+    #[arg(long)]
+    select_target: Option<String>,
+
+    /// Open the full Dossier or Article Reader modal in headless --screenshot
+    #[arg(long)]
+    open_dossier: bool,
+
     /// Seconds to wait for live API feeds before capturing --screenshot
     #[arg(long, default_value_t = 7)]
     wait_live_secs: u64,
@@ -190,6 +198,8 @@ fn main() {
     config.initial_altitude_km = cli.altitude_km;
     config.screenshot_width = cli.width;
     config.screenshot_height = cli.height;
+    config.screenshot_select_target = cli.select_target;
+    config.screenshot_open_dossier = cli.open_dossier;
 
     if let Some(path) = cli.screenshot {
         if let Err(e) = terra_mctl::render_headless_screenshot(config, &path, cli.wait_live_secs) {

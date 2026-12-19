@@ -4,6 +4,7 @@
 
 pub mod camera;
 pub mod config;
+pub mod dossier;
 pub mod feeds;
 pub mod geo_data;
 pub mod geodesy;
@@ -1152,6 +1153,10 @@ impl TerraApp {
                 WeatherTargetSlot::Selected,
             );
         }
+        if let Some(news_id) = hud_action.fetch_news_detail {
+            request_news_street_geocode(self.telemetry.clone(), news_id.clone());
+            request_news_article_body(self.telemetry.clone(), news_id);
+        }
     }
 }
 
@@ -1533,6 +1538,73 @@ pub fn render_headless_screenshot(
     if let Ok(mut tele) = telemetry.lock() {
         tele.elapsed_sec = final_sec;
         tele.propagate_satellites(utc_now);
+        // Optional headless target pre-selection for wireframe & dossier visual verification
+        let mut headless_news_fetch: Option<String> = None;
+        if let Some(ref kind) = config.screenshot_select_target {
+            match kind.to_ascii_lowercase().as_str() {
+                "nuclear" | "npp" => {
+                    if let Some(p) = tele
+                        .power_plants
+                        .iter()
+                        .find(|p| p.name.contains("Gravelines"))
+                        .or_else(|| {
+                            tele.power_plants.iter().find(|p| {
+                                p.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear
+                            })
+                        })
+                    {
+                        tele.selected = Some(SelectedTarget::PowerPlant(p.id.clone()));
+                    }
+                }
+                "aircraft" | "plane" | "b737" => {
+                    if let Some(ac) = tele
+                        .aircraft
+                        .iter()
+                        .find(|a| a.aircraft_type.starts_with("B73") || a.aircraft_type.starts_with("A32"))
+                        .or_else(|| tele.aircraft.iter().find(|a| !a.aircraft_type.is_empty()))
+                        .or_else(|| tele.aircraft.first())
+                    {
+                        tele.selected = Some(SelectedTarget::Aircraft(ac.icao24.clone()));
+                    }
+                }
+                "datacenter" | "dc" => {
+                    if let Some(d) = tele.datacenters.first() {
+                        tele.selected = Some(SelectedTarget::Datacenter(d.id.clone()));
+                    }
+                }
+                "weather" | "metar" => {
+                    if let Some(s) = tele
+                        .weather_stations
+                        .iter()
+                        .find(|s| s.icao_id == "EGLL" || s.icao_id == "EGPH")
+                        .or_else(|| tele.weather_stations.first())
+                    {
+                        tele.selected = Some(SelectedTarget::WeatherStation(s.icao_id.clone()));
+                    }
+                }
+                "ship" => {
+                    if let Some(s) = tele.ships.values().next() {
+                        tele.selected = Some(SelectedTarget::Ship(s.mmsi.clone()));
+                    }
+                }
+                "news" | "article" => {
+                    if let Some(nid) = tele.news_items.first().map(|n| n.id.clone()) {
+                        tele.selected = Some(SelectedTarget::NewsItem(nid.clone()));
+                        headless_news_fetch = Some(nid);
+                    }
+                }
+                _ => {}
+            }
+            tele.dossier_open = config.screenshot_open_dossier;
+        }
+        drop(tele);
+        if let Some(nid) = headless_news_fetch {
+            request_news_street_geocode(telemetry.clone(), nid.clone());
+            request_news_article_body(telemetry.clone(), nid);
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    }
+    if let Ok(tele) = telemetry.lock() {
         log::info!(
             "Live weather/radar snapshot: global_wx={}, global_sat_v={} (imerg={}, ir={}, owm={}), global_radar_v={}, local_radar={}, regional_wx={}, metars={}, news={}",
             tele.global_weather.valid,

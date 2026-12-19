@@ -41,6 +41,7 @@ pub struct HudAction {
     pub preset_applied: Option<LayerPreset>,
     pub reconnect_feeds: bool,
     pub query_weather: Option<(String, f64, f64)>,
+    pub fetch_news_detail: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -335,9 +336,18 @@ pub fn draw_hud(
     // 6. Left 280pt Collapsible Categorized Layer Browser & Settings/API Keys
     draw_left_layer_browser(ctx, config, camera, telemetry, geo, &pal, now, hud_h, &mut action);
 
-    // 7. Right 300pt Contextual Target Inspector (auto-hidden when telemetry.selected is None)
+    // 7. Right 344pt Contextual Target Inspector with 3D CAD Wireframe & Fixed CTA (auto-hidden when None)
     if telemetry.selected.is_some() {
-        draw_right_target_inspector(ctx, telemetry, geo, &pal, now, hud_h, &mut action);
+        draw_right_target_inspector(
+            ctx,
+            config.theme,
+            telemetry,
+            geo,
+            &pal,
+            now,
+            hud_h,
+            &mut action,
+        );
     }
 
     // 8. Pinpoint Aggregated Local Weather Banner when zoomed into neighborhood/street scale (< 320 km)
@@ -382,6 +392,21 @@ pub fn draw_hud(
             telemetry.selected.is_some(),
             &pal,
             hud_w,
+        );
+    }
+
+    // 11. Native Styled Full-Article Reader & Engineering Technical Dossier Modal (when opened via CTA)
+    if telemetry.dossier_open && !config.wallpaper_mode {
+        crate::dossier::draw_dossier_modal(
+            ctx,
+            telemetry,
+            geo,
+            &pal,
+            config.theme,
+            now,
+            hud_w,
+            hud_h,
+            &mut action,
         );
     }
 
@@ -3486,11 +3511,13 @@ fn draw_compact_slider(
 }
 
 // ============================================================================
-// 5. RIGHT 280pt CONTEXTUAL TARGET INSPECTOR (Auto-Hidden When None)
+// 5. RIGHT 344pt CONTEXTUAL TARGET INSPECTOR (3D CAD Wireframe + Fixed CTA)
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn draw_right_target_inspector(
     ctx: &Context,
+    theme: StyleTheme,
     telemetry: &mut TelemetryState,
     geo: &GeoDataset,
     pal: &HudPalette,
@@ -3502,8 +3529,10 @@ fn draw_right_target_inspector(
         return;
     };
 
-    let max_body_h = (hud_h - 116.0_f32).max(120.0_f32);
+    let max_body_h = (hud_h - 168.0_f32).max(160.0_f32);
     let mut should_close = false;
+    let mut open_dossier_clicked = false;
+    let wf_model = crate::dossier::resolve_target_wireframe(&sel, telemetry);
 
     let area_resp = Area::new(Id::new("terra_right_inspector"))
         .anchor(Align2::RIGHT_TOP, Vec2::new(-8.0_f32, 35.0_f32))
@@ -3517,15 +3546,15 @@ fn draw_right_target_inspector(
                 .inner_margin(Margin::symmetric(8, 6));
 
             panel_frame.show(ui, |ui| {
-                // 284pt inner + 16pt horizontal margin = clean 300pt outer panel width
-                ui.set_width(284.0_f32);
+                // 328pt inner + 16pt horizontal margin = Astra 6.3 spec 344pt outer panel width
+                ui.set_width(328.0_f32);
                 ui.spacing_mut().item_spacing.y = 5.0_f32;
 
                 // Header with [FLY TO] and [×] Close
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(target_kind_header(&sel))
-                            .font(FontId::monospace(10.0_f32))
+                            .font(FontId::monospace(10.5_f32))
                             .color(pal.accent_bright)
                             .strong(),
                     );
@@ -3540,21 +3569,21 @@ fn draw_right_target_inspector(
                         .fill(pal.bg_deep)
                         .stroke(Stroke::new(1.0_f32, pal.border_dim))
                         .corner_radius(CornerRadius::same(1))
-                        .min_size(Vec2::new(22.0_f32, 17.0_f32));
+                        .min_size(Vec2::new(22.0_f32, 18.0_f32));
                         if ui.add(close_btn).on_hover_text("Close inspector").clicked() {
                             should_close = true;
                         }
 
                         let fly_btn = Button::new(
                             RichText::new("[FLY TO]")
-                                .font(FontId::monospace(9.0_f32))
+                                .font(FontId::monospace(9.2_f32))
                                 .color(pal.accent_bright)
                                 .strong(),
                         )
                         .fill(pal.bg_active)
                         .stroke(Stroke::new(1.0_f32, pal.accent))
                         .corner_radius(CornerRadius::same(1))
-                        .min_size(Vec2::new(0.0_f32, 17.0_f32));
+                        .min_size(Vec2::new(0.0_f32, 18.0_f32));
                         if ui
                             .add(fly_btn)
                             .on_hover_text("Fly camera to selected target")
@@ -3569,17 +3598,60 @@ fn draw_right_target_inspector(
 
                 ScrollArea::vertical()
                     .id_salt("terra_right_inspector_scroll")
+                    .min_scrolled_height(max_body_h.min(500.0_f32))
                     .max_height(max_body_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0_f32;
+                        ui.spacing_mut().item_spacing.y = 6.0_f32;
+                        // Interactive real-world 3D CAD Wireframe Viewport (omitted for News so editorial leads)
+                        if let Some(ref model) = wf_model {
+                            crate::wireframe::draw_wireframe_viewport(
+                                ui,
+                                &format!("insp_{sel:?}"),
+                                model,
+                                pal,
+                                theme,
+                                telemetry.elapsed_sec,
+                                Vec2::new(324.0_f32, 170.0_f32),
+                                false,
+                            );
+                        }
                         draw_target_details(ui, &sel, telemetry, geo, pal, now, action);
                     });
+
+                draw_hsep(ui, pal);
+
+                // Fixed bottom primary CTA button (outside scroll area per Astra 6.3 spec)
+                let cta_label = if matches!(sel, SelectedTarget::NewsItem(_)) {
+                    "OPEN FULL ARTICLE READER"
+                } else {
+                    "OPEN TECHNICAL DOSSIER"
+                };
+                let cta = Button::new(
+                    RichText::new(cta_label)
+                        .font(FontId::monospace(10.0_f32))
+                        .color(pal.accent_bright)
+                        .strong(),
+                )
+                .fill(pal.bg_active)
+                .stroke(Stroke::new(1.0_f32, pal.accent))
+                .corner_radius(CornerRadius::same(2))
+                .min_size(Vec2::new(326.0_f32, 30.0_f32));
+                if ui.add(cta).clicked() {
+                    open_dossier_clicked = true;
+                }
             });
         });
 
+    if open_dossier_clicked {
+        telemetry.dossier_open = true;
+        if let SelectedTarget::NewsItem(ref news_id) = sel {
+            action.fetch_news_detail = Some(news_id.clone());
+        }
+    }
     if should_close {
         telemetry.selected = None;
+        telemetry.dossier_open = false;
         telemetry.track_iss = false;
     }
 
@@ -3732,6 +3804,15 @@ fn draw_target_details(
             let alt_ft = (alt_m * 3.280_84_f64).round() as i64;
             let spd_kt = ac.velocity_mps / 0.514_444_f64;
             let vs_fpm = (ac.vertical_rate_mps * 196.850_39_f64).round() as i64;
+            crate::dossier::draw_primary_metric_strip(
+                ui,
+                &[
+                    ("ALTITUDE", format!("{} ft", format_commas_i64(alt_ft)), pal.accent_bright),
+                    ("GND SPEED", format!("{:.0} kt", spd_kt), pal.ok),
+                    ("TRACK", format!("{:03.0}°", ac.heading_deg), pal.info),
+                ],
+                pal,
+            );
             draw_kv_box(ui, pal, |ui| {
                 kv_row(ui, "CALLSIGN", callsign, pal.accent_bright, pal);
                 kv_row(ui, "ICAO24", &ac.icao24, pal.text, pal);
@@ -4424,46 +4505,113 @@ fn draw_target_details(
                 "WORLD NEWS"
             };
             let badge_col = if n.is_military_related { pal.err } else { pal.warn };
-            draw_inspector_title(ui, &truncate_label(&n.title, 34), badge, badge_col, pal);
+            let corrob = crate::dossier::find_corroborating_news(&n, &telemetry.news_items);
+
+            // Full unwrapped editorial headline (no 34-char truncation!)
+            ui.horizontal_wrapped(|ui| {
+                draw_provenance_badge(ui, badge, badge_col);
+                draw_provenance_badge(
+                    ui,
+                    n.location_precision.label(),
+                    match n.location_precision {
+                        crate::feeds::events::LocationPrecision::Street
+                        | crate::feeds::events::LocationPrecision::Landmark => pal.ok,
+                        crate::feeds::events::LocationPrecision::City => pal.info,
+                        _ => pal.text_dim,
+                    },
+                );
+            });
+            ui.label(
+                RichText::new(&n.title)
+                    .font(FontId::proportional(14.5_f32))
+                    .color(pal.accent_bright)
+                    .strong(),
+            );
+            crate::dossier::draw_primary_metric_strip(
+                ui,
+                &[
+                    ("PUBLISHER", truncate_label(&n.source, 10), pal.info),
+                    ("PUBLISHED", n.time_utc.format("%H:%M UTC").to_string(), pal.text),
+                    ("SOURCES", format!("{} REPTS", corrob.len() + 1), pal.ok),
+                ],
+                pal,
+            );
             draw_kv_box(ui, pal, |ui| {
                 kv_row(ui, "REGION", &n.region_label, pal.accent_bright, pal);
-                kv_row(ui, "SOURCE", &n.source, pal.info, pal);
+                if let Some(ref addr) = n.street_address {
+                    kv_row(ui, "STREET PIN", &truncate_label(addr, 26), pal.ok, pal);
+                }
                 kv_row(
                     ui,
-                    "PUBLISHED",
+                    "DATE UTC",
                     &n.time_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
                     pal.text,
                     pal,
                 );
-                kv_row(ui, "LATITUDE", &format_lat_deg(n.lat_deg), pal.text_dim, pal);
-                kv_row(ui, "LONGITUDE", &format_lon_deg(n.lon_deg), pal.text_dim, pal);
+                kv_row(ui, "COORDS", &format!("{:.4}°, {:.4}°", n.lat_deg, n.lon_deg), pal.text_dim, pal);
             });
             if !n.summary.is_empty() {
                 draw_summary_box(ui, "DISPATCH SUMMARY", &n.summary, pal);
             }
-            draw_http_hyperlink(ui, "READ FULL REPORT ↗", &n.url, pal);
+            if !corrob.is_empty() {
+                let srcs: Vec<String> = corrob.iter().map(|c| c.source.clone()).collect();
+                draw_summary_box(
+                    ui,
+                    "CORROBORATING FEEDS",
+                    &format!("Also covered by: {} — click OPEN FULL ARTICLE READER to compare.", srcs.join(", ")),
+                    pal,
+                );
+            }
+            draw_http_hyperlink(ui, "OPEN EXTERNAL LINK ↗", &n.url, pal);
         }
         SelectedTarget::PowerPlant(id) => {
             let Some(p) = telemetry.power_plants.iter().find(|p| &p.id == id).cloned() else {
                 draw_missing_target(ui, pal);
                 return;
             };
-            let badge_col = if p.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear {
+            let is_nuc = p.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear;
+            let badge_col = if is_nuc {
                 Color32::from_rgb(190, 255, 64)
             } else {
                 pal.info
             };
             draw_inspector_title(ui, &p.name, p.kind.label(), badge_col, pal);
+            crate::dossier::draw_primary_metric_strip(
+                ui,
+                &[
+                    ("CAPACITY", format!("{:.2} GW", p.capacity_mw as f32 / 1000.0), pal.ok),
+                    ("UNITS", format!("{}×", p.reactors_or_units), pal.accent_bright),
+                    ("STATUS", truncate_label(&p.status.to_ascii_uppercase(), 10), pal.warn),
+                ],
+                pal,
+            );
             draw_kv_box(ui, pal, |ui| {
                 kv_row(ui, "COUNTRY", &p.country, pal.accent_bright, pal);
-                kv_row(ui, "CAPACITY", &format!("{} MW ({:.2} GW)", p.capacity_mw, p.capacity_mw as f32 / 1000.0), pal.ok, pal);
-                kv_row(ui, "UNITS", &format!("{}", p.reactors_or_units), pal.text, pal);
-                kv_row(ui, "STATUS", &p.status, pal.warn, pal);
-                if let Some(ren) = p.live_renewable_pct {
-                    kv_row(ui, "GRID RENEW %", &format!("{ren:.1}% (Energy-Charts LIVE)"), pal.ok, pal);
+                kv_row(ui, "NAMEPLATE", &format!("{} MWe", format_commas_u64(p.capacity_mw as u64)), pal.ok, pal);
+                if is_nuc {
+                    let prof = crate::dossier::nuclear_reactor_tech_profile(&p);
+                    let mwt = (p.capacity_mw as f32 / prof.thermal_efficiency).round() as u64;
+                    kv_row(ui, "DESIGN", prof.family, pal.info, pal);
+                    kv_row(ui, "EST. THERMAL", &format!("~{} MWt", format_commas_u64(mwt)), pal.warn, pal);
+                    kv_row(ui, "COOLANT", &truncate_label(prof.coolant, 24), pal.text, pal);
                 }
-                kv_row(ui, "LATITUDE", &format_lat_deg(p.lat_deg), pal.text_dim, pal);
-                kv_row(ui, "LONGITUDE", &format_lon_deg(p.lon_deg), pal.text_dim, pal);
+                if let Some(ren) = p.live_renewable_pct {
+                    kv_row(ui, "GRID RENEW %", &format!("{ren:.1}% (Energy-Charts)"), pal.ok, pal);
+                }
+                if let Some((sen, dist_km)) = crate::dossier::nearest_safecast_sensor(
+                    p.lat_deg,
+                    p.lon_deg,
+                    &telemetry.radiation_sensors,
+                ) {
+                    kv_row(
+                        ui,
+                        "NEAREST RAD",
+                        &format!("{:.3} µSv/h ({:.0} km)", sen.usv_h, dist_km),
+                        if sen.usv_h >= 0.35 { pal.warn } else { pal.ok },
+                        pal,
+                    );
+                }
+                kv_row(ui, "COORDS", &format!("{:.4}°, {:.4}°", p.lat_deg, p.lon_deg), pal.text_dim, pal);
             });
         }
         SelectedTarget::RadiationSensor(id) => {
@@ -4521,17 +4669,23 @@ fn draw_target_details(
                 draw_missing_target(ui, pal);
                 return;
             };
-            draw_inspector_title(ui, &truncate_label(&d.name, 30), "PEERINGDB", pal.net_col, pal);
+            draw_inspector_title(ui, &d.name, "PEERINGDB", pal.net_col, pal);
+            crate::dossier::draw_primary_metric_strip(
+                ui,
+                &[
+                    ("NETWORKS", format_commas_u64(d.net_count as u64), pal.ok),
+                    ("IXPs", format!("{}", d.ix_count), pal.info),
+                    ("CARRIERS", format!("{}", d.carrier_count), pal.warn),
+                ],
+                pal,
+            );
             draw_kv_box(ui, pal, |ui| {
                 if !d.operator.is_empty() {
-                    kv_row(ui, "OPERATOR", &d.operator, pal.accent_bright, pal);
+                    kv_row(ui, "OPERATOR", &truncate_label(&d.operator, 26), pal.accent_bright, pal);
                 }
                 kv_row(ui, "LOCATION", &format!("{}, {}", d.city, d.country), pal.text, pal);
-                kv_row(ui, "NETWORKS (ASN)", &format_commas_u64(d.net_count as u64), pal.ok, pal);
-                kv_row(ui, "IXPs PRESENT", &format!("{}", d.ix_count), pal.info, pal);
-                kv_row(ui, "CARRIERS", &format!("{}", d.carrier_count), pal.text, pal);
-                kv_row(ui, "LATITUDE", &format_lat_deg(d.lat_deg), pal.text_dim, pal);
-                kv_row(ui, "LONGITUDE", &format_lon_deg(d.lon_deg), pal.text_dim, pal);
+                kv_row(ui, "COORDS", &format!("{:.4}°, {:.4}°", d.lat_deg, d.lon_deg), pal.text_dim, pal);
+                kv_row(ui, "SOURCE", "PeeringDB Open API v2", pal.info, pal);
             });
         }
         SelectedTarget::NearEarthObject(id) => {
@@ -4757,13 +4911,13 @@ fn kv_row(ui: &mut Ui, key: &str, val: &str, val_col: Color32, pal: &HudPalette)
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(key)
-                .font(FontId::monospace(9.0_f32))
+                .font(FontId::monospace(10.0_f32))
                 .color(pal.text_dim),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(val)
-                    .font(FontId::monospace(9.5_f32))
+                    .font(FontId::monospace(10.6_f32))
                     .color(val_col),
             );
         });

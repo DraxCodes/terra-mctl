@@ -643,6 +643,12 @@ pub struct AppConfig {
     /// When true, render an egui HUD + callouts pass into headless screenshots
     #[serde(skip)]
     pub render_hud_in_screenshot: bool,
+    /// Optional headless target pre-selection (`nuclear`, `aircraft`, `datacenter`, `weather`, `news`, `ship`)
+    #[serde(skip)]
+    pub screenshot_select_target: Option<String>,
+    /// When true, open the full Dossier / Article Reader modal in headless screenshots
+    #[serde(skip)]
+    pub screenshot_open_dossier: bool,
     /// Active preset name tracked for HUD highlight synchronization
     #[serde(skip)]
     pub active_preset: Option<LayerPreset>,
@@ -685,6 +691,8 @@ impl Default for AppConfig {
             screenshot_width: 1920,
             screenshot_height: 1080,
             render_hud_in_screenshot: false,
+            screenshot_select_target: None,
+            screenshot_open_dossier: false,
             active_preset: Some(LayerPreset::AllLive),
             initial_lat_deg: 24.0,
             initial_lon_deg: -18.0,
