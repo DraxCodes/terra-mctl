@@ -152,10 +152,14 @@ All optional keys can be passed via CLI flags, environment variables, Wallpaper 
 
 | Service | Env Var / CLI Flag | What It Unlocks |
 | :--- | :--- | :--- |
+| **OpenWeatherMap** | `OPENWEATHER_API_KEY` / `--openweather-key` | Global multi-zoom cloud, precip, wind &amp; temperature raster tiles |
+| **Open Waters AIS** | `OPENWATERS_API_KEY` / `--openwaters-key` | Primary long-term global AIS WebSocket stream (anonymous chokepoint rotation works out of the box) |
+| **NASA Open API** | `NASA_API_KEY` / `--nasa-api-key` | Upgrades NeoWs Near-Earth Asteroids &amp; DONKI space weather to 1,000 req/hr |
 | **NASA FIRMS** | `NASA_FIRMS_KEY` / `--nasa-firms-key` | Live orbital VIIRS thermal hotspots &amp; active fire detections |
+| **OpenAQ v3** | `OPENAQ_API_KEY` / `--openaq-key` | Live global PM2.5 / NO2 / O3 air quality ground sensors |
+| **Cloudflare Radar** | `CLOUDFLARE_RADAR_TOKEN` / `--cloudflare-radar-token` | Verified global Internet outage annotations merged with IODA |
+| **FRED (St. Louis Fed)** | `FRED_API_KEY` / `--fred-key` | Live Brent Crude oil &amp; US 10Y Treasury yields for the Global Macro banner |
 | **ACLED** | `ACLED_API_KEY` + `ACLED_EMAIL` (`--acled-key` / `--acled-email`) | Geolocated armed conflict &amp; explosion events |
-| **Open Waters AIS** | `OPENWATERS_API_KEY` / `--openwaters-key` | Expands live AIS WebSocket from anonymous regional box to global coverage |
-| **AISStream.io** | `AISSTREAM_API_KEY` / `--aisstream-key` | Global real-time AIS vessel WebSocket stream |
 | **Argovis** | `ARGOVIS_API_KEY` / `--argovis-key` | Higher rate limits &amp; expanded Argo robotic float query windows |
 
 ---
@@ -164,8 +168,8 @@ All optional keys can be passed via CLI flags, environment variables, Wallpaper 
 
 **TERRA-MCTL** follows [Semantic Versioning 2.0.0](https://semver.org/) (`MAJOR.MINOR.PATCH[-PRERELEASE]`):
 
-- **`v0.1.0-alpha.x`** *(Current)* — Alpha observatory: 1:1 WGS-84 core engine, 6 styles, 18+ live zero-key feeds, HUD, native wallpaper, WASM bundle, and `terra-relay`.
-- **`v0.2.0-beta.x`** *(Next Milestone)* — Beta intelligence &amp; cartography release (see Roadmap below).
+- **`v0.1.0-alpha.x`** — Alpha observatory: 1:1 WGS-84 core engine, 6 styles, 18+ live zero-key feeds, HUD, native wallpaper, WASM bundle, and `terra-relay`.
+- **`v0.2.0-beta.x`** *(Current — `v0.2.0-beta.1`)* — Beta intelligence &amp; cartography release: global weather/radar/GIBS, 660+ SGP4 satellites, Nuclear/Power/Safecast Radiation, Global Finance &amp; Macro, PeeringDB Datacenters, NASA NeoWs, and Hetzner Docker relay stack.
 - **`v1.0.0`** — First stable production release.
 
 Automated GitHub Releases for Windows, Linux, macOS (Apple Silicon + Intel), and Web/WASM are triggered **exclusively when bumping the version in `Cargo.toml` and pushing a matching `v*.*.*` Git tag** (verified by CI tests first).
