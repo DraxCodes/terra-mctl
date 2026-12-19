@@ -270,7 +270,19 @@ impl PlanetCamera {
         let base_half_h = FLAT_MAP_HALF_HEIGHT
             .max(FLAT_MAP_HALF_WIDTH / self.aspect.max(0.25))
             / 0.94;
-        base_half_h / self.flat_zoom.clamp(0.85, 36.0)
+        base_half_h / self.flat_zoom.clamp(0.85, 240.0)
+    }
+
+    /// Active geographic focus `(lat_deg, lon_deg)` in EITHER 3D Globe or 2D Flat projection.
+    pub fn focus_lat_lon(&self) -> (f64, f64) {
+        if self.morph > 0.5 {
+            let lat = ((self.flat_center.y as f64 / FLAT_MAP_HALF_HEIGHT) * 90.0).clamp(-85.0, 85.0);
+            let lon = ((self.flat_center.x as f64 / FLAT_MAP_HALF_WIDTH) * 180.0).clamp(-180.0, 180.0);
+            (lat, lon)
+        } else {
+            let lon = ((self.lon_deg + 180.0).rem_euclid(360.0)) - 180.0;
+            (self.lat_deg.clamp(-85.0, 85.0), lon)
+        }
     }
 
     pub fn orbit_drag(&mut self, dx_px: f32, dy_px: f32, viewport_h: f32) {
@@ -283,6 +295,11 @@ impl PlanetCamera {
             self.target_flat_center.y = (self.target_flat_center.y
                 + (dy_px as f64 * world_per_px) as f32)
                 .clamp(-(FLAT_MAP_HALF_HEIGHT as f32), FLAT_MAP_HALF_HEIGHT as f32);
+            // Keep 3D lat/lon synced to 2D pan so zoom-in feeds & 2D->3D switches stay centered!
+            self.target_lat_deg = ((self.target_flat_center.y as f64 / FLAT_MAP_HALF_HEIGHT) * 90.0)
+                .clamp(-85.0, 85.0);
+            self.target_lon_deg = ((self.target_flat_center.x as f64 / FLAT_MAP_HALF_WIDTH) * 180.0)
+                .clamp(-180.0, 180.0);
         } else {
             let alt_frac = (self.altitude_km / WGS84_A_KM).max(0.0018);
             let scale = (alt_frac * 102.0).clamp(0.18, 280.0) / vh;
@@ -295,8 +312,8 @@ impl PlanetCamera {
         let clamped_delta = delta.clamp(-4.0, 4.0) as f64;
         if self.morph > 0.5 {
             let factor = (clamped_delta * 0.14).exp();
-            self.target_flat_zoom = (self.target_flat_zoom * factor).clamp(0.95, 36.0);
-            // Keep 3D altitude roughly synced when switching back
+            self.target_flat_zoom = (self.target_flat_zoom * factor).clamp(0.95, 240.0);
+            // Keep 3D altitude synced so 2D deep zoom triggers z=5..7 radar, pinpoint WX & streets!
             self.target_altitude_km =
                 (14_500.0 / self.target_flat_zoom).clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
         } else {
