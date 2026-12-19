@@ -29,7 +29,8 @@ use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
 use crate::feeds::{
     request_aggregated_weather, request_aircraft_enrichment, request_bbox_metars,
-    request_local_radar, request_regional_weather, request_regional_wind, request_street_labels,
+    request_local_radar, request_news_article_body, request_news_street_geocode,
+    request_regional_weather, request_regional_wind, request_street_labels, request_street_tiles,
     request_viewport_aircraft, spawn_feeds, SelectedTarget, SharedTelemetry, TelemetryState,
     WeatherTargetSlot,
 };
@@ -277,7 +278,14 @@ impl TerraApp {
             }
             SelectedTarget::NewsItem(id) => {
                 if let Some(n) = tele.news_items.iter().find(|n| n.id == *id) {
-                    self.camera.fly_to(n.lat_deg, n.lon_deg, 0.0, 4_200.0);
+                    let target_alt = match n.location_precision {
+                        crate::feeds::events::LocationPrecision::Street => 1.8,
+                        crate::feeds::events::LocationPrecision::Landmark => 3.2,
+                        crate::feeds::events::LocationPrecision::City => 18.0,
+                        crate::feeds::events::LocationPrecision::Region => 650.0,
+                        crate::feeds::events::LocationPrecision::Country => 2_200.0,
+                    };
+                    self.camera.fly_to(n.lat_deg, n.lon_deg, 0.0, target_alt);
                 }
             }
             SelectedTarget::PowerPlant(id) => {
@@ -674,6 +682,7 @@ impl TerraApp {
 
         let mut enrich_air: Option<(String, String)> = None;
         let mut fetch_wx: Option<(String, f64, f64)> = None;
+        let mut fetch_news: Option<String> = None;
         if let Some(target) = best_target {
             match target {
                 SelectedTarget::Aircraft(ref icao) => {
@@ -690,6 +699,9 @@ impl TerraApp {
                     if let Some(rw) = clicked_regional_wx {
                         fetch_wx = Some(rw);
                     }
+                }
+                SelectedTarget::NewsItem(ref id) => {
+                    fetch_news = Some(id.clone());
                 }
                 _ => {}
             }
@@ -708,6 +720,10 @@ impl TerraApp {
                 lon,
                 WeatherTargetSlot::Selected,
             );
+        }
+        if let Some(news_id) = fetch_news {
+            request_news_street_geocode(self.telemetry.clone(), news_id.clone());
+            request_news_article_body(self.telemetry.clone(), news_id);
         }
     }
 
@@ -894,6 +910,14 @@ impl TerraApp {
         }
 
         if self.cam_settled_sec >= 0.35 {
+            if self.config.layers.street_detail && cam_alt_km < 1_400.0 {
+                request_street_tiles(
+                    self.telemetry.clone(),
+                    focus_lat,
+                    focus_lon,
+                    cam_alt_km,
+                );
+            }
             if self.config.layers.street_detail && cam_alt_km < 250.0 {
                 request_street_labels(
                     self.telemetry.clone(),
@@ -1448,6 +1472,14 @@ pub fn render_headless_screenshot(
         }
         if config.layers.weather_wind && config.initial_altitude_km < 2_500.0 {
             request_regional_wind(
+                telemetry.clone(),
+                config.initial_lat_deg,
+                config.initial_lon_deg,
+                config.initial_altitude_km,
+            );
+        }
+        if config.layers.street_detail && config.initial_altitude_km < 1_400.0 {
+            request_street_tiles(
                 telemetry.clone(),
                 config.initial_lat_deg,
                 config.initial_lon_deg,

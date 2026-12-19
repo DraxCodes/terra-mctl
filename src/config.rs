@@ -299,7 +299,7 @@ impl Default for LayerConfig {
             graticule: true,
             day_night: true,
             map_labels: true,
-            street_detail: false,
+            street_detail: true,
             satellites: true,
             sat_stations: true,
             sat_science: true,

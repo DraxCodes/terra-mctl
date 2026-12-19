@@ -15,6 +15,7 @@ pub mod ocean;
 pub mod satellites;
 pub mod ships;
 pub mod space_weather;
+pub mod streets;
 pub mod weather;
 
 use chrono::{DateTime, Utc};
@@ -256,6 +257,10 @@ pub struct TelemetryState {
     pub openaq_meta: FeedMeta,
     pub street_labels: Vec<StreetLabel>,
     pub last_street_tile: Option<(i32, i32)>,
+    pub street_patch: streets::StreetMapPatch,
+    pub street_tile_cache: HashMap<(u32, u32, u32), Vec<u8>>,
+    pub street_patch_key: Option<(u32, u32, u32)>,
+    pub street_patch_gen: u64,
     // Cached alert ticker (rebuilt only when feeds update!)
     pub ticker_alerts: Vec<TickerAlert>,
     pub ticker_dirty: bool,
@@ -434,6 +439,10 @@ impl TelemetryState {
             openaq_meta: FeedMeta::default(),
             street_labels: Vec::new(),
             last_street_tile: None,
+            street_patch: streets::StreetMapPatch::empty(),
+            street_tile_cache: HashMap::new(),
+            street_patch_key: None,
+            street_patch_gen: 0,
             ticker_alerts: Vec::new(),
             ticker_dirty: true,
             selected: Some(SelectedTarget::Satellite(ISS_NORAD_ID)),
@@ -5094,5 +5103,279 @@ pub fn request_viewport_aircraft(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (lat_deg, lon_deg, relay_url);
+    }
+}
+
+/// On-demand pixel-perfect Web Mercator 5x5 (1280x1280) street/road slippy-tile loader (z=8..16).
+/// Serves instantly from RAM & local disk tile cache (`%LOCALAPPDATA%/terra-mctl/tiles/`) and fetches
+/// missing tiles politely (max 4 concurrent) from OpenStreetMap with Esri World Street fallback.
+pub fn request_street_tiles(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, alt_km: f64) {
+    if alt_km > 1_400.0 {
+        return;
+    }
+    let z = streets::select_street_zoom(alt_km);
+    let (x0, y0) = streets::centered_tile_origin(lat_deg, lon_deg, z);
+    let key = (z, x0, y0);
+
+    let (missing, my_gen) = {
+        let Ok(mut g) = state.lock() else { return };
+        if g.street_patch_key == Some(key) {
+            return;
+        }
+        g.street_patch_key = Some(key);
+        g.street_patch_gen = g.street_patch_gen.wrapping_add(1);
+        let sgen = g.street_patch_gen;
+
+        let mut miss = Vec::new();
+        for dy in 0..streets::STREET_GRID_N {
+            for dx in 0..streets::STREET_GRID_N {
+                let tk = (z, x0 + dx as u32, y0 + dy as u32);
+                if !g.street_tile_cache.contains_key(&tk) {
+                    miss.push(tk);
+                }
+            }
+        }
+
+        // Compose immediately if any tiles for this grid are already in RAM cache!
+        if miss.len() < streets::STREET_GRID_N * streets::STREET_GRID_N {
+            let next_ver = g.street_patch.version.wrapping_add(1);
+            let patch = streets::compose_street_patch(z, x0, y0, &g.street_tile_cache, next_ver);
+            if patch.valid {
+                g.street_patch = patch;
+            }
+        }
+        (miss, sgen)
+    };
+
+    if missing.is_empty() {
+        return;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            let mut from_disk: Vec<((u32, u32, u32), Vec<u8>)> = Vec::new();
+            let mut to_fetch: Vec<(u32, u32, u32)> = Vec::new();
+
+            // 1. Check fast 14-day local disk cache first (zero network latency!)
+            for tk in missing {
+                if let Some(rgba) = streets::load_disk_tile(tk.0, tk.1, tk.2, 14 * 86_400) {
+                    from_disk.push((tk, rgba));
+                } else {
+                    to_fetch.push(tk);
+                }
+            }
+
+            if !from_disk.is_empty() {
+                if let Ok(mut g) = state.lock() {
+                    if g.street_tile_cache.len() > 300 {
+                        g.street_tile_cache.clear();
+                    }
+                    for (tk, rgba) in from_disk {
+                        g.street_tile_cache.insert(tk, rgba);
+                    }
+                    if g.street_patch_gen == my_gen {
+                        let next_ver = g.street_patch.version.wrapping_add(1);
+                        let patch = streets::compose_street_patch(
+                            z,
+                            x0,
+                            y0,
+                            &g.street_tile_cache,
+                            next_ver,
+                        );
+                        if patch.valid {
+                            g.street_patch = patch;
+                        }
+                    }
+                }
+            }
+
+            if to_fetch.is_empty() {
+                return;
+            }
+
+            // Sort tiles center-outward so the focal street loads first!
+            let cx = x0 as f64 + (streets::STREET_GRID_N as f64 * 0.5);
+            let cy = y0 as f64 + (streets::STREET_GRID_N as f64 * 0.5);
+            to_fetch.sort_by(|a, b| {
+                let da = (a.1 as f64 - cx).powi(2) + (a.2 as f64 - cy).powi(2);
+                let db = (b.1 as f64 - cx).powi(2) + (b.2 as f64 - cy).powi(2);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            // 2. Fetch missing tiles in polite batches of 5 (center tiles first)
+            for chunk in to_fetch.chunks(5) {
+                // Abort cleanly if user already panned to a newer patch
+                if let Ok(g) = state.lock() {
+                    if g.street_patch_gen != my_gen {
+                        return;
+                    }
+                }
+                let futs = chunk.iter().copied().map(|(tz, tx, ty)| {
+                    async move {
+                        let primary = streets::osm_tile_url(tz, tx, ty);
+                        let mut bytes_opt = match client
+                            .get(&primary)
+                            .timeout(std::time::Duration::from_secs(6))
+                            .send()
+                            .await
+                        {
+                            Ok(r) if r.status().is_success() => r.bytes().await.ok(),
+                            _ => None,
+                        };
+                        if bytes_opt.is_none() {
+                            let fallback = streets::esri_street_tile_url(tz, tx, ty);
+                            bytes_opt = match client
+                                .get(&fallback)
+                                .timeout(std::time::Duration::from_secs(6))
+                                .send()
+                                .await
+                            {
+                                Ok(r) if r.status().is_success() => r.bytes().await.ok(),
+                                _ => None,
+                            };
+                        }
+                        if let Some(bytes) = bytes_opt {
+                            if let Some(rgba) = streets::decode_tile_rgba256(&bytes) {
+                                streets::save_disk_tile(tz, tx, ty, &bytes);
+                                return Some(((tz, tx, ty), rgba));
+                            }
+                        }
+                        None
+                    }
+                });
+                let fetched = futures_util::future::join_all(futs).await;
+                let mut any_new = false;
+                if let Ok(mut g) = state.lock() {
+                    if g.street_tile_cache.len() > 320 {
+                        g.street_tile_cache.clear();
+                    }
+                    for item in fetched.into_iter().flatten() {
+                        g.street_tile_cache.insert(item.0, item.1);
+                        any_new = true;
+                    }
+                    if any_new && g.street_patch_gen == my_gen {
+                        let next_ver = g.street_patch.version.wrapping_add(1);
+                        let patch = streets::compose_street_patch(
+                            z,
+                            x0,
+                            y0,
+                            &g.street_tile_cache,
+                            next_ver,
+                        );
+                        if patch.valid {
+                            g.street_patch = patch;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (missing, my_gen, z, x0, y0);
+    }
+}
+
+/// Resolves exact street/landmark coordinates for a breaking news item via Photon search
+/// so users can pin breaking events down to the exact street on the zoomed-in OSM street map!
+pub fn request_news_street_geocode(state: SharedTelemetry, news_id: String) {
+    let (query, bias_lat, bias_lon) = {
+        let Ok(mut g) = state.lock() else { return };
+        let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) else {
+            return;
+        };
+        if item.geocode_attempted {
+            return;
+        }
+        item.geocode_attempted = true;
+        let q = events::extract_specific_location_query(&item.title, &item.summary, &item.region_label);
+        (q, item.lat_deg, item.lon_deg)
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            let url = events::photon_search_url(&query, Some(bias_lat), Some(bias_lon));
+            if let Ok(resp) = client
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.text().await {
+                        if let Some((la, lo, addr, prec)) = events::parse_photon_search_pin(&body) {
+                            if let Ok(mut g) = state.lock() {
+                                if let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) {
+                                    item.lat_deg = la;
+                                    item.lon_deg = lo;
+                                    item.location_precision = prec;
+                                    item.street_address = Some(addr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (query, bias_lat, bias_lon);
+    }
+}
+
+/// Fetches and parses the full editorial text of a news article natively in Rust
+/// (stripping scripts/nav/ads) for display inside TERRA-MCTL's styled Article Reader modal.
+pub fn request_news_article_body(state: SharedTelemetry, news_id: String) {
+    let url = {
+        let Ok(mut g) = state.lock() else { return };
+        let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) else {
+            return;
+        };
+        if item.article_body.is_some() || item.article_fetching || item.url.is_empty() {
+            return;
+        }
+        item.article_fetching = true;
+        item.url.clone()
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            let extracted = match client
+                .get(&url)
+                .header("Accept", "text/html,application/xhtml+xml")
+                .timeout(std::time::Duration::from_secs(8))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp
+                    .text()
+                    .await
+                    .ok()
+                    .and_then(|html| events::extract_article_body_from_html(&html)),
+                _ => None,
+            };
+            if let Ok(mut g) = state.lock() {
+                if let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) {
+                    item.article_fetching = false;
+                    if let Some(body) = extracted {
+                        item.article_body = Some(body);
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = url;
     }
 }

@@ -117,6 +117,27 @@ pub struct GpsJamZone {
     pub good_count: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationPrecision {
+    Street,
+    Landmark,
+    City,
+    Region,
+    Country,
+}
+
+impl LocationPrecision {
+    pub fn label(self) -> &'static str {
+        match self {
+            LocationPrecision::Street => "EXACT STREET",
+            LocationPrecision::Landmark => "EXACT LANDMARK",
+            LocationPrecision::City => "CITY CENTER",
+            LocationPrecision::Region => "REGIONAL",
+            LocationPrecision::Country => "COUNTRY LEVEL",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NewsItem {
     pub id: String,
@@ -126,9 +147,14 @@ pub struct NewsItem {
     pub region_label: String,
     pub lat_deg: f64,
     pub lon_deg: f64,
+    pub location_precision: LocationPrecision,
+    pub street_address: Option<String>,
     pub time_utc: DateTime<Utc>,
     pub url: String,
     pub is_military_related: bool,
+    pub article_body: Option<String>,
+    pub article_fetching: bool,
+    pub geocode_attempted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1670,23 +1696,226 @@ pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
         let j_lat = (((idx * 37) % 11) as f64 - 5.0) * 0.22;
         let j_lon = (((idx * 53) % 11) as f64 - 5.0) * 0.28;
 
+        // Classify initial gazetteer precision (city/chokepoint vs country)
+        let init_prec = if region.contains(',') || region.contains("Canal") || region.contains("Strait") {
+            LocationPrecision::City
+        } else {
+            LocationPrecision::Country
+        };
+
         out.push(NewsItem {
             id: format!("news_{source}_{idx}"),
             title,
-            summary: summary.chars().take(240).collect(),
+            summary: summary.chars().take(900).collect(),
             source: source.to_string(),
             region_label: region.to_string(),
             lat_deg: (lat_deg + j_lat).clamp(-85.0, 85.0),
             lon_deg: (lon_deg + j_lon).clamp(-179.5, 179.5),
+            location_precision: init_prec,
+            street_address: None,
             time_utc,
             url,
             is_military_related,
+            article_body: None,
+            article_fetching: false,
+            geocode_attempted: false,
         });
         if out.len() >= 22 {
             break;
         }
     }
     out
+}
+
+/// Extracts a specific street, road, avenue, square, landmark, station, hospital, or district phrase
+/// from a news headline + summary so Photon can pin breaking events down to the exact street.
+pub fn extract_specific_location_query(title: &str, summary: &str, region: &str) -> String {
+    let combined = format!("{title}. {summary}");
+    const STREET_MARKERS: &[&str] = &[
+        "Street", "Road", "Avenue", "Boulevard", "Square", "Plaza", "Bridge", "Airport",
+        "Station", "Hospital", "University", "Embassy", "Port", "Harbor", "Harbour",
+        "Market", "District", "Neighborhood", "Neighbourhood", "Quarter", "Suburb",
+        "Highway", "Motorway", "Freeway", "Park", "Beach", "Cathedral", "Mosque",
+        "Synagogue", "Palace", "Parliament", "Base", "Refinery", "Plant",
+    ];
+    let words: Vec<&str> = combined.split_whitespace().collect();
+    for (i, w) in words.iter().enumerate() {
+        let clean = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'');
+        if STREET_MARKERS.iter().any(|&m| clean.eq_ignore_ascii_case(m)) {
+            let start = i.saturating_sub(2);
+            let mut phrase = Vec::new();
+            for tok in &words[start..=i] {
+                let t = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'');
+                if !t.is_empty()
+                    && (t.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit())
+                        || t.eq_ignore_ascii_case("of")
+                        || t.eq_ignore_ascii_case("de")
+                        || t.eq_ignore_ascii_case("la")
+                        || t.eq_ignore_ascii_case("st"))
+                {
+                    phrase.push(t);
+                } else {
+                    phrase.clear();
+                }
+            }
+            if phrase.len() >= 2 {
+                return format!("{}, {region}", phrase.join(" "));
+            }
+        }
+    }
+    region.to_string()
+}
+
+pub fn photon_search_url(query: &str, bias_lat: Option<f64>, bias_lon: Option<f64>) -> String {
+    let encoded: String = query
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            b' ' => "+".to_string(),
+            other => format!("%{:02X}", other),
+        })
+        .collect();
+    if let (Some(la), Some(lo)) = (bias_lat, bias_lon) {
+        format!("https://photon.komoot.io/api/?q={encoded}&lat={la:.4}&lon={lo:.4}&limit=3")
+    } else {
+        format!("https://photon.komoot.io/api/?q={encoded}&limit=3")
+    }
+}
+
+/// Parses a Photon search GeoJSON response into `(lat, lon, formatted_address, precision)`.
+pub fn parse_photon_search_pin(json: &str) -> Option<(f64, f64, String, LocationPrecision)> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let feats = root.get("features")?.as_array()?;
+    let feat = feats.first()?;
+    let coords = feat.pointer("/geometry/coordinates")?.as_array()?;
+    let lon = coords.first()?.as_f64()?;
+    let lat = coords.get(1)?.as_f64()?;
+    if !valid_lat_lon(lat, lon) {
+        return None;
+    }
+    let props = feat.get("properties")?;
+    let ptype = props.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let osm_key = props.get("osm_key").and_then(|v| v.as_str()).unwrap_or("");
+    let name = props.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let street = props.get("street").and_then(|v| v.as_str()).unwrap_or("");
+    let housenumber = props.get("housenumber").and_then(|v| v.as_str()).unwrap_or("");
+    let city = props
+        .get("city")
+        .or_else(|| props.get("district"))
+        .or_else(|| props.get("county"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let country = props.get("country").and_then(|v| v.as_str()).unwrap_or("");
+
+    let precision = if ptype == "house" || ptype == "street" || !street.is_empty() || osm_key == "highway" {
+        LocationPrecision::Street
+    } else if osm_key == "amenity" || osm_key == "building" || osm_key == "aeroway" || osm_key == "railway" {
+        LocationPrecision::Landmark
+    } else if ptype == "city" || ptype == "district" || ptype == "locality" {
+        LocationPrecision::City
+    } else if ptype == "state" || ptype == "county" {
+        LocationPrecision::Region
+    } else {
+        LocationPrecision::Country
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    if !housenumber.is_empty() && !street.is_empty() {
+        parts.push(format!("{housenumber} {street}"));
+    } else if !street.is_empty() {
+        parts.push(street.to_string());
+    }
+    if !name.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+        parts.push(name.to_string());
+    }
+    if !city.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(city)) {
+        parts.push(city.to_string());
+    }
+    if !country.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(country)) {
+        parts.push(country.to_string());
+    }
+    let addr = if parts.is_empty() {
+        format!("{lat:.5}°, {lon:.5}°")
+    } else {
+        parts.join(", ")
+    };
+    Some((lat, lon, addr, precision))
+}
+
+/// Clean native HTML-to-Article-Body extractor for TERRA-MCTL's styled Article Reader modal.
+/// Strips scripts/styles/nav/chrome and extracts clean readable paragraphs without embedding a browser.
+pub fn extract_article_body_from_html(html: &str) -> Option<String> {
+    // Narrow to <article> or <main> if present for higher signal-to-noise
+    let lower = html.to_ascii_lowercase();
+    let slice = if let Some(a_start) = lower.find("<article") {
+        if let Some(a_end) = lower[a_start..].find("</article>") {
+            &html[a_start..a_start + a_end]
+        } else {
+            &html[a_start..]
+        }
+    } else if let Some(m_start) = lower.find("<main") {
+        if let Some(m_end) = lower[m_start..].find("</main>") {
+            &html[m_start..m_start + m_end]
+        } else {
+            &html[m_start..]
+        }
+    } else {
+        html
+    };
+
+    // Extract <p ...>...</p> blocks that look like real editorial sentences (>= 45 chars)
+    let low_slice = slice.to_ascii_lowercase();
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(p_rel) = low_slice[cursor..].find("<p") {
+        let p_abs = cursor + p_rel;
+        let Some(gt_rel) = low_slice[p_abs..].find('>') else { break };
+        let body_start = p_abs + gt_rel + 1;
+        let Some(end_rel) = low_slice[body_start..].find("</p>") else { break };
+        let raw_p = &slice[body_start..body_start + end_rel];
+        cursor = body_start + end_rel + 4;
+
+        let cleaned = strip_html_tags(raw_p)
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+            .replace("&mdash;", "—")
+            .replace("&ndash;", "–")
+            .replace("&rsquo;", "'")
+            .replace("&lsquo;", "'")
+            .replace("&rdquo;", "\"")
+            .replace("&ldquo;", "\"")
+            .replace("&#x27;", "'")
+            .replace("&#8217;", "'")
+            .replace("&#8220;", "\"")
+            .replace("&#8221;", "\"");
+        let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        let low_c = compact.to_ascii_lowercase();
+        if compact.len() < 45
+            || low_c.contains("cookie")
+            || low_c.contains("subscribe to")
+            || low_c.contains("sign up for")
+            || low_c.contains("all rights reserved")
+            || low_c.contains("privacy policy")
+            || low_c.contains("javascript is disabled")
+        {
+            continue;
+        }
+        if !paragraphs.iter().any(|existing| existing == &compact) {
+            paragraphs.push(compact);
+        }
+        if paragraphs.len() >= 18 {
+            break;
+        }
+    }
+
+    if paragraphs.len() >= 2 || paragraphs.first().is_some_and(|p| p.len() >= 140) {
+        Some(paragraphs.join("\n\n"))
+    } else {
+        None
+    }
 }
 
 /// Parse Photon Komoot reverse-geocoder GeoJSON into local street/neighborhood labels.
