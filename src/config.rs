@@ -148,34 +148,69 @@ impl WeatherBadgeMetric {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LayerPreset {
     AllLive,
-    Orbital,
-    OceanScience,
+    Weather,
     StormWatch,
+    Aviation,
+    Maritime,
+    Defense,
+    Orbital,
     Infrastructure,
+    Seismic,
     MinimalGeo,
 }
 
 impl LayerPreset {
-    pub const ALL: [LayerPreset; 6] = [
+    pub const ALL: [LayerPreset; 10] = [
         LayerPreset::AllLive,
-        LayerPreset::Orbital,
-        LayerPreset::OceanScience,
+        LayerPreset::Weather,
         LayerPreset::StormWatch,
+        LayerPreset::Aviation,
+        LayerPreset::Maritime,
+        LayerPreset::Defense,
+        LayerPreset::Orbital,
         LayerPreset::Infrastructure,
+        LayerPreset::Seismic,
         LayerPreset::MinimalGeo,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::AllLive => "ALL LIVE",
-            Self::Orbital => "ORBITAL",
-            Self::OceanScience => "OCEAN",
+            Self::Weather => "WEATHER",
             Self::StormWatch => "STORMS",
+            Self::Aviation => "AVIATION",
+            Self::Maritime => "MARITIME",
+            Self::Defense => "DEFENSE",
+            Self::Orbital => "ORBITAL",
             Self::Infrastructure => "INFRA",
+            Self::Seismic => "SEISMIC",
             Self::MinimalGeo => "CLEAN",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "0" | "all" | "live" | "all-live" | "all_live" | "alllive" => Some(Self::AllLive),
+            "1" | "weather" | "wx" | "meteo" => Some(Self::Weather),
+            "2" | "storms" | "storm" | "storm-watch" | "storm_watch" | "stormwatch" => {
+                Some(Self::StormWatch)
+            }
+            "3" | "aviation" | "air" | "flights" | "adsb" => Some(Self::Aviation),
+            "4" | "maritime" | "ocean" | "sea" | "marine" | "ships" | "ocean-science"
+            | "ocean_science" | "oceanscience" => Some(Self::Maritime),
+            "5" | "defense" | "defence" | "military" | "mil" | "osint" => Some(Self::Defense),
+            "6" | "orbital" | "space" | "satellites" => Some(Self::Orbital),
+            "7" | "infra" | "infrastructure" | "network" | "net" | "cables" => {
+                Some(Self::Infrastructure)
+            }
+            "8" | "seismic" | "quakes" | "hazards" | "volcanoes" => Some(Self::Seismic),
+            "9" | "clean" | "minimal" | "minimal-geo" | "minimal_geo" | "minimalgeo" => {
+                Some(Self::MinimalGeo)
+            }
+            _ => None,
         }
     }
 }
@@ -348,16 +383,47 @@ impl LayerConfig {
         };
         match preset {
             LayerPreset::AllLive => {
-                *self = Self { crt_fx: crt, street_detail: street, ..Self::default() };
+                *self = Self {
+                    crt_fx: crt,
+                    street_detail: street,
+                    ..Self::default()
+                };
             }
-            LayerPreset::Orbital => {
-                self.satellites = true;
-                self.orbits = true;
-                self.aurora = true;
-                self.dsn_beams = true;
-                self.launches = true;
+            LayerPreset::Weather => {
+                self.weather_radar = true;
+                self.weather_clouds = true;
+                self.weather_fog = true;
+                self.weather_wind = true;
+                self.weather_badges = true;
+                self.weather_stations = true;
+                self.severe_weather = true;
+                self.lightning = true;
+                self.ocean_buoys = true;
+                self.map_labels = true;
             }
-            LayerPreset::OceanScience => {
+            LayerPreset::StormWatch => {
+                self.severe_weather = true;
+                self.weather_radar = true;
+                self.weather_clouds = true;
+                self.weather_wind = true;
+                self.weather_badges = true;
+                self.lightning = true;
+                self.disasters = true;
+                self.dart_tsunami = true;
+                self.ocean_buoys = true;
+                self.earthquakes = true;
+                self.map_labels = true;
+            }
+            LayerPreset::Aviation => {
+                self.aircraft = true;
+                self.military_aircraft = true;
+                self.weather_stations = true;
+                self.weather_radar = true;
+                self.weather_wind = true;
+                self.gps_jamming = true;
+                self.map_labels = true;
+            }
+            LayerPreset::Maritime => {
                 self.ships = true;
                 self.military_ships = true;
                 self.fishing_ships = true;
@@ -366,22 +432,34 @@ impl LayerConfig {
                 self.dart_tsunami = true;
                 self.argo_floats = true;
                 self.ocean_gliders = true;
-                self.earthquakes = true;
-            }
-            LayerPreset::StormWatch => {
-                self.earthquakes = true;
-                self.lightning = true;
-                self.severe_weather = true;
-                self.weather_stations = true;
-                self.weather_radar = true;
-                self.weather_clouds = true;
-                self.weather_fog = true;
                 self.weather_wind = true;
-                self.weather_badges = true;
-                self.disasters = true;
+                self.weather_radar = true;
+                self.map_labels = true;
+            }
+            LayerPreset::Defense => {
+                self.military_aircraft = true;
+                self.military_ships = true;
+                self.satellites = true;
+                self.sat_stations = false;
+                self.sat_science = false;
+                self.sat_military = true;
+                self.sat_weather = false;
+                self.sat_comms = false;
+                self.sat_gnss = false;
+                self.sat_earth_obs = false;
+                self.gps_jamming = true;
+                self.news_events = true;
+                self.conflicts = true;
+                self.internet_outages = true;
+                self.submarine_cables = true;
+                self.map_labels = true;
+            }
+            LayerPreset::Orbital => {
+                self.satellites = true;
+                self.orbits = true;
                 self.aurora = true;
-                self.ocean_buoys = true;
-                self.dart_tsunami = true;
+                self.dsn_beams = true;
+                self.launches = true;
             }
             LayerPreset::Infrastructure => {
                 self.submarine_cables = true;
@@ -389,11 +467,13 @@ impl LayerConfig {
                 self.internet_outages = true;
                 self.gps_jamming = true;
                 self.shipping_lanes = true;
-                self.aircraft = true;
-                self.military_aircraft = true;
-                self.ships = true;
-                self.military_ships = true;
-                self.fishing_ships = true;
+            }
+            LayerPreset::Seismic => {
+                self.earthquakes = true;
+                self.disasters = true;
+                self.dart_tsunami = true;
+                self.thermal_firms = true;
+                self.map_labels = true;
             }
             LayerPreset::MinimalGeo => {}
         }
@@ -479,6 +559,11 @@ pub struct AppConfig {
     pub screenshot_path: Option<String>,
     pub screenshot_width: u32,
     pub screenshot_height: u32,
+    /// When true, render an egui HUD + callouts pass into headless screenshots
+    pub render_hud_in_screenshot: bool,
+    /// Active preset name tracked for HUD highlight synchronization
+    #[serde(skip)]
+    pub active_preset: Option<LayerPreset>,
     /// Initial camera focus latitude/longitude/altitude
     pub initial_lat_deg: f64,
     pub initial_lon_deg: f64,
@@ -512,9 +597,131 @@ impl Default for AppConfig {
             screenshot_path: None,
             screenshot_width: 1920,
             screenshot_height: 1080,
+            render_hud_in_screenshot: false,
+            active_preset: Some(LayerPreset::AllLive),
             initial_lat_deg: 24.0,
             initial_lon_deg: -18.0,
             initial_altitude_km: 14500.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_ten_presets_apply_cleanly_and_parse_from_names() {
+        assert_eq!(LayerPreset::ALL.len(), 10);
+        for preset in LayerPreset::ALL {
+            let mut cfg = LayerConfig::default();
+            cfg.apply_preset(preset);
+            assert!(cfg.continents && cfg.coastlines);
+            match preset {
+                LayerPreset::AllLive => {
+                    assert!(cfg.satellites && cfg.aircraft && cfg.ships && cfg.weather_radar);
+                }
+                LayerPreset::Weather => {
+                    assert!(
+                        cfg.weather_radar
+                            && cfg.weather_clouds
+                            && cfg.weather_fog
+                            && cfg.weather_wind
+                            && cfg.weather_badges
+                            && cfg.weather_stations
+                            && cfg.severe_weather
+                            && cfg.lightning
+                            && cfg.ocean_buoys
+                    );
+                    assert!(
+                        !cfg.aircraft
+                            && !cfg.ships
+                            && !cfg.satellites
+                            && !cfg.submarine_cables
+                    );
+                }
+                LayerPreset::StormWatch => {
+                    assert!(
+                        cfg.severe_weather
+                            && cfg.weather_radar
+                            && cfg.weather_wind
+                            && cfg.lightning
+                            && cfg.disasters
+                            && cfg.dart_tsunami
+                            && cfg.earthquakes
+                    );
+                }
+                LayerPreset::Aviation => {
+                    assert!(
+                        cfg.aircraft
+                            && cfg.military_aircraft
+                            && cfg.weather_stations
+                            && cfg.weather_radar
+                            && cfg.weather_wind
+                            && cfg.gps_jamming
+                    );
+                    assert!(!cfg.ships && !cfg.satellites);
+                }
+                LayerPreset::Maritime => {
+                    assert!(
+                        cfg.ships
+                            && cfg.military_ships
+                            && cfg.fishing_ships
+                            && cfg.shipping_lanes
+                            && cfg.ocean_buoys
+                            && cfg.dart_tsunami
+                            && cfg.argo_floats
+                            && cfg.ocean_gliders
+                            && cfg.weather_wind
+                            && cfg.weather_radar
+                    );
+                    assert!(!cfg.aircraft && !cfg.satellites);
+                }
+                LayerPreset::Defense => {
+                    assert!(
+                        cfg.military_aircraft
+                            && cfg.military_ships
+                            && cfg.satellites
+                            && cfg.sat_military
+                            && !cfg.sat_comms
+                            && !cfg.aircraft
+                            && cfg.gps_jamming
+                            && cfg.news_events
+                            && cfg.conflicts
+                            && cfg.internet_outages
+                            && cfg.submarine_cables
+                    );
+                }
+                LayerPreset::Orbital => {
+                    assert!(cfg.satellites && cfg.orbits && cfg.aurora && cfg.dsn_beams && cfg.launches);
+                    assert!(!cfg.aircraft && !cfg.ships);
+                }
+                LayerPreset::Infrastructure => {
+                    assert!(
+                        cfg.submarine_cables
+                            && cfg.landing_points
+                            && cfg.internet_outages
+                            && cfg.gps_jamming
+                            && cfg.shipping_lanes
+                    );
+                    assert!(!cfg.satellites && !cfg.aircraft);
+                }
+                LayerPreset::Seismic => {
+                    assert!(cfg.earthquakes && cfg.disasters && cfg.dart_tsunami && cfg.thermal_firms);
+                    assert!(!cfg.aircraft && !cfg.ships);
+                }
+                LayerPreset::MinimalGeo => {
+                    assert!(!cfg.satellites && !cfg.aircraft && !cfg.ships && !cfg.weather_radar);
+                }
+            }
+        }
+        assert_eq!(LayerPreset::from_name("weather"), Some(LayerPreset::Weather));
+        assert_eq!(LayerPreset::from_name("aviation"), Some(LayerPreset::Aviation));
+        assert_eq!(LayerPreset::from_name("maritime"), Some(LayerPreset::Maritime));
+        assert_eq!(LayerPreset::from_name("ocean"), Some(LayerPreset::Maritime));
+        assert_eq!(LayerPreset::from_name("defense"), Some(LayerPreset::Defense));
+        assert_eq!(LayerPreset::from_name("seismic"), Some(LayerPreset::Seismic));
+        assert_eq!(LayerPreset::from_name("infra"), Some(LayerPreset::Infrastructure));
+        assert_eq!(LayerPreset::from_name("clean"), Some(LayerPreset::MinimalGeo));
     }
 }

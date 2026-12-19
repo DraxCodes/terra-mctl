@@ -117,6 +117,7 @@ impl TerraApp {
         }
         if let Some(preset) = upd.pending_preset {
             self.config.layers.apply_preset(preset);
+            self.config.active_preset = Some(preset);
         }
         if let Some(ar) = upd.pending_auto_rotate {
             self.config.auto_rotate = ar;
@@ -892,6 +893,7 @@ impl TerraApp {
         }
         if let Some(preset) = hud_action.preset_applied {
             self.config.layers.apply_preset(preset);
+            self.config.active_preset = Some(preset);
         }
         if hud_action.focus_iss {
             if let Ok(mut tele) = self.telemetry.lock() {
@@ -1216,7 +1218,7 @@ pub fn run_app(config: AppConfig) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn render_headless_screenshot(
-    config: AppConfig,
+    mut config: AppConfig,
     out_path: &str,
     wait_live_secs: u64,
 ) -> Result<(), String> {
@@ -1242,7 +1244,7 @@ pub fn render_headless_screenshot(
             if let Ok(mut g) = telemetry.lock() {
                 g.elapsed_sec = step as f32 * 0.2;
             }
-            if config.layers.weather_radar && config.initial_altitude_km < 2_200.0 {
+            if config.layers.weather_radar && config.initial_altitude_km < 2_400.0 {
                 request_local_radar(
                     telemetry.clone(),
                     config.initial_lat_deg,
@@ -1361,6 +1363,69 @@ pub fn render_headless_screenshot(
             label: Some("HeadlessEncoder"),
         });
         renderer.render(&mut encoder, &target_view, &config);
+
+        if config.render_hud_in_screenshot && config.show_hud {
+            let egui_ctx = egui::Context::default();
+            let mut egui_renderer =
+                egui_wgpu::Renderer::new(&device, target_format, None, 1, false);
+            let screen_rect = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(width as f32, height as f32),
+            );
+            let mut full_output = egui::FullOutput::default();
+            // Run two passes so egui lays out panels, collapsers, and text galleys cleanly
+            for pass_i in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some((final_sec + pass_i as f32 * 0.016) as f64),
+                    ..Default::default()
+                };
+                full_output = egui_ctx.run(raw_input, |ctx| {
+                    if let Ok(mut tele) = telemetry.lock() {
+                        let _ = hud::draw_hud(
+                            ctx,
+                            &mut config,
+                            &camera,
+                            &mut tele,
+                            &geo,
+                            60.0,
+                            width as f32,
+                            height as f32,
+                        );
+                    }
+                });
+                for (id, image_delta) in &full_output.textures_delta.set {
+                    egui_renderer.update_texture(&device, &queue, *id, image_delta);
+                }
+            }
+            let tris = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+            let screen_descriptor = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [width, height],
+                pixels_per_point: full_output.pixels_per_point,
+            };
+            egui_renderer.update_buffers(&device, &queue, &mut encoder, &tris, &screen_descriptor);
+            {
+                let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("HeadlessEguiHudPass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                egui_renderer.render(&mut rpass.forget_lifetime(), &tris, &screen_descriptor);
+            }
+            for id in &full_output.textures_delta.free {
+                egui_renderer.free_texture(id);
+            }
+        }
+
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target_tex,

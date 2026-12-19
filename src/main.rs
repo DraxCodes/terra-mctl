@@ -14,7 +14,7 @@ struct Cli {
     #[arg(short, long, default_value = "globe")]
     projection: String,
 
-    /// Layer preset: all | orbital | ocean | storms | infra | clean
+    /// Layer preset: all | weather | storms | aviation | maritime | defense | orbital | infra | seismic | clean
     #[arg(long)]
     preset: Option<String>,
 
@@ -86,6 +86,10 @@ struct Cli {
     #[arg(long)]
     screenshot: Option<String>,
 
+    /// Include Mission Control HUD, badges, legends & callouts in headless --screenshot PNGs
+    #[arg(long)]
+    render_hud: bool,
+
     /// Seconds to wait for live API feeds before capturing --screenshot
     #[arg(long, default_value_t = 7)]
     wait_live_secs: u64,
@@ -112,23 +116,16 @@ fn main() {
         _ => ProjectionMode::Globe3D,
     };
     if let Some(ref p) = cli.preset {
-        let preset = match p.trim().to_ascii_lowercase().as_str() {
-            "orbital" | "space" => Some(LayerPreset::Orbital),
-            "ocean" | "sea" | "marine" => Some(LayerPreset::OceanScience),
-            "storms" | "storm" | "weather" => Some(LayerPreset::StormWatch),
-            "infra" | "infrastructure" | "net" => Some(LayerPreset::Infrastructure),
-            "clean" | "minimal" => Some(LayerPreset::MinimalGeo),
-            "all" | "live" => Some(LayerPreset::AllLive),
-            _ => None,
-        };
-        if let Some(pr) = preset {
+        if let Some(pr) = LayerPreset::from_name(p) {
             config.layers.apply_preset(pr);
+            config.active_preset = Some(pr);
         }
     }
     config.wallpaper_mode = cli.wallpaper;
     config.borderless = cli.borderless || cli.wallpaper;
     config.fullscreen = cli.fullscreen;
     config.show_hud = !cli.no_hud && !cli.wallpaper;
+    config.render_hud_in_screenshot = cli.render_hud;
     config.layers.crt_fx = cli.crt;
     if cli.no_rotate {
         config.auto_rotate = false;

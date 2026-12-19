@@ -89,21 +89,7 @@ fn parse_projection_name(value: &str) -> Option<ProjectionMode> {
 
 #[cfg(target_arch = "wasm32")]
 fn parse_preset_name(value: &str) -> Option<LayerPreset> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "0" | "all" | "all-live" | "all_live" | "alllive" => Some(LayerPreset::AllLive),
-        "1" | "orbital" | "space" => Some(LayerPreset::Orbital),
-        "2" | "ocean" | "ocean-science" | "ocean_science" | "oceanscience" | "maritime" => {
-            Some(LayerPreset::OceanScience)
-        }
-        "3" | "storms" | "storm" | "storm-watch" | "storm_watch" | "stormwatch" | "weather" => {
-            Some(LayerPreset::StormWatch)
-        }
-        "4" | "infra" | "infrastructure" | "network" => Some(LayerPreset::Infrastructure),
-        "5" | "clean" | "minimal" | "minimal-geo" | "minimal_geo" | "minimalgeo" => {
-            Some(LayerPreset::MinimalGeo)
-        }
-        _ => None,
-    }
+    LayerPreset::from_name(value)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -134,7 +120,7 @@ pub fn set_projection(mode: &str) {
     }
 }
 
-/// Applies a named telemetry layer preset (`"all"`, `"orbital"`, `"ocean"`, `"storms"`, `"infra"`, `"clean"`).
+/// Applies a named telemetry layer preset (`"all"`, `"weather"`, `"storms"`, `"aviation"`, `"maritime"`, `"defense"`, `"orbital"`, `"infra"`, `"seismic"`, `"clean"`).
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub fn set_preset(name: &str) {

@@ -51,10 +51,14 @@
         "value": "all",
         "options": [
           { "label": "All Live", "value": "all" },
-          { "label": "Orbital & Space", "value": "orbital" },
-          { "label": "Ocean Science", "value": "ocean" },
+          { "label": "Weather Workstation", "value": "weather" },
           { "label": "Storm Watch", "value": "storms" },
+          { "label": "Aviation & Airspace", "value": "aviation" },
+          { "label": "Maritime & Ocean Science", "value": "maritime" },
+          { "label": "Defense & OSINT", "value": "defense" },
+          { "label": "Orbital & Space", "value": "orbital" },
           { "label": "Global Infrastructure", "value": "infra" },
+          { "label": "Seismic & Hazards", "value": "seismic" },
           { "label": "Clean Geography", "value": "clean" }
         ]
       },

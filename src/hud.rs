@@ -1770,9 +1770,7 @@ fn draw_left_layer_browser(
 ) {
     let collapse_id = Id::new("terra_left_browser_collapsed");
     let mut collapsed = ctx.data_mut(|d| d.get_temp::<bool>(collapse_id).unwrap_or(false));
-    let preset_id = Id::new("terra_active_preset");
-    let mut active_preset =
-        ctx.data_mut(|d| d.get_temp::<Option<LayerPreset>>(preset_id).unwrap_or(Some(LayerPreset::AllLive)));
+    let active_preset = config.active_preset;
 
     let bottom_reserve = if config.wallpaper_mode {
         78.0_f32
@@ -1826,17 +1824,17 @@ fn draw_left_layer_browser(
 
                 draw_hsep(ui, pal);
 
-                // Quick Preset Bar (3x2 grid using LayerPreset::ALL)
+                // Quick Preset Bar (2 columns x 5 rows using LayerPreset::ALL)
                 Grid::new("terra_preset_grid")
-                    .num_columns(3)
+                    .num_columns(2)
                     .spacing(Vec2::new(4.0_f32, 3.0_f32))
                     .show(ui, |ui| {
-                        let btn_w = 85.0_f32;
+                        let btn_w = 130.0_f32;
                         for (i, &preset) in LayerPreset::ALL.iter().enumerate() {
                             let is_active = active_preset == Some(preset);
                             let btn = Button::new(
                                 RichText::new(preset.label())
-                                    .font(FontId::monospace(9.5_f32))
+                                    .font(FontId::monospace(9.2_f32))
                                     .color(if is_active {
                                         pal.accent_bright
                                     } else {
@@ -1850,14 +1848,14 @@ fn draw_left_layer_browser(
                                 if is_active { pal.accent } else { pal.border_dim },
                             ))
                             .corner_radius(CornerRadius::same(1))
-                            .min_size(Vec2::new(btn_w, 19.0_f32));
+                            .min_size(Vec2::new(btn_w, 17.5_f32));
 
                             if ui.add(btn).clicked() {
                                 config.layers.apply_preset(preset);
-                                active_preset = Some(preset);
+                                config.active_preset = Some(preset);
                                 action.preset_applied = Some(preset);
                             }
-                            if i % 3 == 2 {
+                            if i % 2 == 1 {
                                 ui.end_row();
                             }
                         }
@@ -2677,7 +2675,6 @@ fn draw_left_layer_browser(
 
     ctx.data_mut(|d| {
         d.insert_temp(collapse_id, collapsed);
-        d.insert_temp(preset_id, active_preset);
     });
 
     let painter = ctx.layer_painter(area_resp.response.layer_id);
