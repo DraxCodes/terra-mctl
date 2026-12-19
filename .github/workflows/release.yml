@@ -1,0 +1,228 @@
+name: Release
+
+# Releases are triggered ONLY when pushing a SemVer version tag (e.g. v0.1.0-alpha.1, v0.2.0-beta.1, v1.0.0)
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Version Tag & Run Tests
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml version matches tag
+        id: check
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          CARGO_VER=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          echo "Git tag: ${TAG} | Cargo.toml version: ${CARGO_VER}"
+          if [ "${TAG}" != "v${CARGO_VER}" ]; then
+            echo "::error::Git tag '${TAG}' does not match Cargo.toml version 'v${CARGO_VER}'. Bump Cargo.toml before tagging!"
+            exit 1
+          fi
+          echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+          if [[ "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux graphics/windowing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full test suite
+        run: cargo test --verbose
+
+  build-native:
+    name: Build Release (${{ matrix.artifact_name }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: windows-x86_64
+            archive_ext: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_name: linux-x86_64
+            archive_ext: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact_name: macos-arm64
+            archive_ext: tar.gz
+          - os: macos-15
+            target: x86_64-apple-darwin
+            artifact_name: macos-x86_64
+            archive_ext: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux graphics/windowing dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --bins --target ${{ matrix.target }}
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $dir = "terra-mctl-$tag-${{ matrix.artifact_name }}"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\terra-mctl.exe" "$dir\"
+          Copy-Item "target\${{ matrix.target }}\release\terra-relay.exe" "$dir\"
+          Copy-Item "README.md", "LICENSE", "CHANGELOG.md" "$dir\"
+          Compress-Archive -Path "$dir\*" -DestinationPath "$dir.zip" -Force
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${{ github.ref_name }}"
+          DIR="terra-mctl-${TAG}-${{ matrix.artifact_name }}"
+          mkdir -p "${DIR}"
+          cp "target/${{ matrix.target }}/release/terra-mctl" "${DIR}/"
+          cp "target/${{ matrix.target }}/release/terra-relay" "${DIR}/"
+          cp README.md LICENSE CHANGELOG.md "${DIR}/"
+          chmod +x "${DIR}/terra-mctl" "${DIR}/terra-relay"
+          tar -czf "${DIR}.tar.gz" "${DIR}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact_name }}
+          path: terra-mctl-${{ github.ref_name }}-${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+
+  build-wasm:
+    name: Build Release (web-wasm)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-wasm
+
+      - name: Build release WASM library
+        run: cargo build --release --target wasm32-unknown-unknown --lib
+
+      - name: Generate web/pkg and zip Web/Wallpaper Engine bundle
+        run: |
+          WBG_VER=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/,"",$3); print $3; exit}' Cargo.lock)
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz"
+          if curl -fsSL "$URL" | tar -xz --strip-components=1 -C /usr/local/bin "wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl/wasm-bindgen"; then
+            echo "Downloaded prebuilt wasm-bindgen ${WBG_VER}"
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+          fi
+          mkdir -p web/pkg
+          wasm-bindgen --target web --out-dir web/pkg --no-typescript target/wasm32-unknown-unknown/release/terra_mctl.wasm
+          TAG="${{ github.ref_name }}"
+          DIR="terra-mctl-${TAG}-web-wasm"
+          mkdir -p "${DIR}"
+          cp -r web "${DIR}/"
+          cp README.md LICENSE CHANGELOG.md "${DIR}/"
+          (cd "${DIR}" && zip -r "../${DIR}.zip" .)
+
+      - name: Upload WASM bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web-wasm
+          path: terra-mctl-${{ github.ref_name }}-web-wasm.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify, build-native, build-wasm]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum terra-mctl-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "TERRA-MCTL ${{ github.ref_name }}"
+          prerelease: ${{ needs.verify.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/terra-mctl-*
+            dist/SHA256SUMS.txt

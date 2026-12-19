@@ -131,34 +131,22 @@ impl TerraApp {
             }
         }
         let mut restart_feeds = false;
-        if let Some(k) = upd.pending_ais_key {
-            self.config.aisstream_api_key = if k.is_empty() { None } else { Some(k) };
-            restart_feeds = true;
-        }
-        if let Some(k) = upd.pending_openwaters_key {
-            self.config.openwaters_api_key = if k.is_empty() { None } else { Some(k) };
-            restart_feeds = true;
-        }
-        if let Some(k) = upd.pending_nasa_firms_key {
-            self.config.nasa_firms_key = if k.is_empty() { None } else { Some(k) };
-            restart_feeds = true;
-        }
-        if let Some(k) = upd.pending_acled_key {
-            self.config.acled_api_key = if k.is_empty() { None } else { Some(k) };
-            restart_feeds = true;
-        }
-        if let Some(e) = upd.pending_acled_email {
-            self.config.acled_email = if e.is_empty() { None } else { Some(e) };
-            restart_feeds = true;
-        }
-        if let Some(k) = upd.pending_argovis_key {
-            self.config.argovis_api_key = if k.is_empty() { None } else { Some(k) };
-            restart_feeds = true;
-        }
-        if let Some(r) = upd.pending_relay_url {
-            self.config.relay_url = if r.is_empty() { None } else { Some(r) };
-            restart_feeds = true;
-        }
+        let mut update_opt = |slot: &mut Option<String>, incoming: Option<String>| {
+            if let Some(raw) = incoming {
+                let next = if raw.is_empty() { None } else { Some(raw) };
+                if *slot != next {
+                    *slot = next;
+                    restart_feeds = true;
+                }
+            }
+        };
+        update_opt(&mut self.config.aisstream_api_key, upd.pending_ais_key);
+        update_opt(&mut self.config.openwaters_api_key, upd.pending_openwaters_key);
+        update_opt(&mut self.config.nasa_firms_key, upd.pending_nasa_firms_key);
+        update_opt(&mut self.config.acled_api_key, upd.pending_acled_key);
+        update_opt(&mut self.config.acled_email, upd.pending_acled_email);
+        update_opt(&mut self.config.argovis_api_key, upd.pending_argovis_key);
+        update_opt(&mut self.config.relay_url, upd.pending_relay_url);
         if restart_feeds {
             spawn_feeds(self.telemetry.clone(), &self.config);
         }
@@ -236,6 +224,11 @@ impl TerraApp {
                     self.camera.fly_to(d.station_lat, d.station_lon, 0.0, 6_500.0);
                 }
             }
+            SelectedTarget::OrbitalLaunch(id) => {
+                if let Some(l) = tele.launches.iter().find(|l| l.id == *id) {
+                    self.camera.fly_to(l.lat_deg, l.lon_deg, 0.0, 3_600.0);
+                }
+            }
         }
     }
 
@@ -243,6 +236,7 @@ impl TerraApp {
         let Some(gpu) = &self.gpu else { return };
         let vw = gpu.surface_config.width as f32;
         let vh = gpu.surface_config.height as f32;
+        let cam = self.camera.frame(vw, vh);
         let click = Vec2::new(px, py);
         let now = Utc::now();
 
@@ -260,14 +254,26 @@ impl TerraApp {
                     continue;
                 }
                 let f = geodetic_to_flat_vec2(sat.lat_deg, sat.lon_deg);
-                if let Some((screen, _)) =
-                    self.camera
-                        .project_to_screen(sat.world_pos.as_vec3(), f, vw, vh)
-                {
+                if let Some((screen, _)) = cam.project_to_screen(sat.world_pos.as_vec3(), f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
                         best_target = Some(SelectedTarget::Satellite(sat.norad_id));
+                    }
+                }
+            }
+        }
+
+        // Priority 1b: Orbital Launch Pads
+        if self.config.layers.launches {
+            for l in &tele.launches {
+                let g = geodetic_to_world_vec3(l.lat_deg, l.lon_deg, 5_000.0);
+                let f = geodetic_to_flat_vec2(l.lat_deg, l.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::OrbitalLaunch(l.id.clone()));
                     }
                 }
             }
@@ -278,7 +284,7 @@ impl TerraApp {
             for q in &tele.earthquakes {
                 let g = geodetic_to_world_vec3(q.lat_deg, q.lon_deg, 4_600.0);
                 let f = geodetic_to_flat_vec2(q.lat_deg, q.lon_deg);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -291,7 +297,7 @@ impl TerraApp {
             for ev in &tele.global_events {
                 let g = geodetic_to_world_vec3(ev.lat_deg, ev.lon_deg, 4_800.0);
                 let f = geodetic_to_flat_vec2(ev.lat_deg, ev.lon_deg);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -304,7 +310,7 @@ impl TerraApp {
             for w in &tele.weather_warnings {
                 let g = geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 4_900.0);
                 let f = geodetic_to_flat_vec2(w.lat_deg, w.lon_deg);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -317,7 +323,7 @@ impl TerraApp {
             for o in &tele.internet_outages {
                 let g = geodetic_to_world_vec3(o.lat_deg, o.lon_deg, 5_000.0);
                 let f = geodetic_to_flat_vec2(o.lat_deg, o.lon_deg);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -330,7 +336,7 @@ impl TerraApp {
             for dsn in &tele.dsn_links {
                 let g = geodetic_to_world_vec3(dsn.station_lat, dsn.station_lon, 5_000.0);
                 let f = geodetic_to_flat_vec2(dsn.station_lat, dsn.station_lon);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -345,7 +351,7 @@ impl TerraApp {
             for b in &tele.buoys {
                 let g = geodetic_to_world_vec3(b.lat_deg, b.lon_deg, 3_600.0);
                 let f = geodetic_to_flat_vec2(b.lat_deg, b.lon_deg);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -358,7 +364,7 @@ impl TerraApp {
             for fl in &tele.argo_floats {
                 let g = geodetic_to_world_vec3(fl.lat_deg, fl.lon_deg, 3_600.0);
                 let f = geodetic_to_flat_vec2(fl.lat_deg, fl.lon_deg);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -371,7 +377,7 @@ impl TerraApp {
             for gl in &tele.gliders {
                 let g = geodetic_to_world_vec3(gl.lat_deg, gl.lon_deg, 3_600.0);
                 let f = geodetic_to_flat_vec2(gl.lat_deg, gl.lon_deg);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -387,7 +393,7 @@ impl TerraApp {
                 let (lat, lon, alt) = ac.current_position(now);
                 let g = geodetic_to_world_vec3(lat, lon, alt.max(4_500.0));
                 let f = geodetic_to_flat_vec2(lat, lon);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -401,7 +407,7 @@ impl TerraApp {
                 let (lat, lon) = ship.current_position(now);
                 let g = geodetic_to_world_vec3(lat, lon, 3_600.0);
                 let f = geodetic_to_flat_vec2(lat, lon);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -412,9 +418,9 @@ impl TerraApp {
         }
         if self.config.layers.landing_points {
             for (idx, st) in self.geo.landing_stations.iter().enumerate() {
-                let g = geodetic_to_world_vec3(st.lat, st.lon, 4_400.0);
-                let f = geodetic_to_flat_vec2(st.lat, st.lon);
-                if let Some((screen, _)) = self.camera.project_to_screen(g, f, vw, vh) {
+                let g = glam::Vec3::from_array(st.pos_globe);
+                let f = glam::Vec2::from_array(st.pos_flat);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
                     if d < best_dist {
                         best_dist = d;
@@ -472,33 +478,58 @@ impl TerraApp {
                 }
             }
             KeyCode::F1 => {
-                let next = !self.config.layers.satellites;
+                let space_on = self.config.layers.satellites
+                    || self.config.layers.orbits
+                    || self.config.layers.aurora
+                    || self.config.layers.dsn_beams
+                    || self.config.layers.launches;
+                let next = !space_on;
                 self.config.layers.satellites = next;
                 self.config.layers.orbits = next;
                 self.config.layers.aurora = next;
                 self.config.layers.dsn_beams = next;
+                self.config.layers.launches = next;
             }
             KeyCode::F2 => self.config.layers.aircraft = !self.config.layers.aircraft,
             KeyCode::F3 => {
-                let next = !self.config.layers.ocean_buoys;
+                let ocean_on = self.config.layers.ships
+                    || self.config.layers.ocean_buoys
+                    || self.config.layers.dart_tsunami
+                    || self.config.layers.argo_floats
+                    || self.config.layers.ocean_gliders;
+                let next = !ocean_on;
+                self.config.layers.ships = next;
+                self.config.layers.shipping_lanes = next;
                 self.config.layers.ocean_buoys = next;
                 self.config.layers.dart_tsunami = next;
                 self.config.layers.argo_floats = next;
                 self.config.layers.ocean_gliders = next;
-                self.config.layers.ships = next;
             }
             KeyCode::F4 => {
-                let next = !self.config.layers.submarine_cables;
+                let net_on = self.config.layers.submarine_cables
+                    || self.config.layers.landing_points
+                    || self.config.layers.internet_outages
+                    || self.config.layers.gps_jamming;
+                let next = !net_on;
                 self.config.layers.submarine_cables = next;
                 self.config.layers.landing_points = next;
                 self.config.layers.internet_outages = next;
+                self.config.layers.gps_jamming = next;
             }
             KeyCode::F5 => {
-                let next = !self.config.layers.earthquakes;
+                let earth_on = self.config.layers.earthquakes
+                    || self.config.layers.lightning
+                    || self.config.layers.severe_weather
+                    || self.config.layers.disasters
+                    || self.config.layers.thermal_firms
+                    || self.config.layers.conflicts;
+                let next = !earth_on;
                 self.config.layers.earthquakes = next;
                 self.config.layers.lightning = next;
                 self.config.layers.severe_weather = next;
                 self.config.layers.disasters = next;
+                self.config.layers.thermal_firms = next;
+                self.config.layers.conflicts = next;
             }
             KeyCode::F6 => self.config.layers.crt_fx = !self.config.layers.crt_fx,
             _ => {}
@@ -507,6 +538,15 @@ impl TerraApp {
 
     fn render_frame(&mut self) {
         self.apply_wallpaper_bridge_updates();
+
+        // Avoid burning GPU/CPU when native window is minimized
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(gpu) = self.gpu.as_ref() {
+            if gpu.window.is_minimized() == Some(true) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                return;
+            }
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         let dt = {
@@ -528,9 +568,15 @@ impl TerraApp {
         self.fps_smooth = self.fps_smooth * 0.92 + inst_fps * 0.08;
 
         let utc_now = Utc::now();
+        let propagate_sats = self.config.layers.satellites;
         let iss_track_pos = if let Ok(mut tele) = self.telemetry.lock() {
             tele.elapsed_sec = self.elapsed_sec;
-            tele.propagate_satellites(utc_now);
+            if !tele.lightning.is_empty() {
+                tele.prune_expired_lightning();
+            }
+            if propagate_sats || tele.track_iss {
+                tele.propagate_satellites(utc_now);
+            }
             if tele.track_iss {
                 tele.iss()
                     .filter(|s| s.valid)
@@ -688,6 +734,9 @@ impl TerraApp {
                 self.config.initial_lon_deg,
                 self.config.initial_altitude_km,
             );
+        }
+        if hud_action.reconnect_feeds {
+            spawn_feeds(self.telemetry.clone(), &self.config);
         }
     }
 }
@@ -1010,8 +1059,9 @@ pub fn render_headless_screenshot(
         tele.elapsed_sec = final_sec;
         tele.propagate_satellites(utc_now);
         log::info!(
-            "Live telemetry snapshot: sats={}, aircraft={}, ships={}, buoys={} (DART={}), argo={}, gliders={}, quakes={}, lightning={}, warnings={}, events={}, outages={}, gpsjam={}, dsn={}, aurora_max={}% (Kp={:.1})",
+            "Live telemetry snapshot: sats={}, launches={}, aircraft={}, ships={}, buoys={} (DART={}), argo={}, gliders={}, quakes={}, lightning={}, warnings={}, events={}, outages={}, gpsjam={}, dsn={}, aurora_max={}% (Kp={:.1}, SW={:?}km/s, XRAY={}, R{}S{}G{})",
             tele.satellites.len(),
+            tele.launches.len(),
             tele.aircraft.len(),
             tele.ships.len(),
             tele.buoys.len(),
@@ -1027,6 +1077,11 @@ pub fn render_headless_screenshot(
             tele.dsn_links.len(),
             tele.aurora.max_prob,
             tele.aurora.kp_index,
+            tele.space_weather.solar_wind_kms,
+            tele.space_weather.xray_class,
+            tele.space_weather.r_scale,
+            tele.space_weather.s_scale,
+            tele.space_weather.g_scale,
         );
     }
 

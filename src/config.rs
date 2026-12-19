@@ -135,6 +135,7 @@ pub struct LayerConfig {
     pub orbits: bool,
     pub aurora: bool,
     pub dsn_beams: bool,
+    pub launches: bool,
     // Aviation & Maritime
     pub aircraft: bool,
     pub ships: bool,
@@ -173,6 +174,7 @@ impl Default for LayerConfig {
             orbits: true,
             aurora: true,
             dsn_beams: true,
+            launches: true,
             aircraft: true,
             ships: true,
             shipping_lanes: true,
@@ -209,6 +211,7 @@ impl LayerConfig {
             orbits: false,
             aurora: false,
             dsn_beams: false,
+            launches: false,
             aircraft: false,
             ships: false,
             shipping_lanes: false,
@@ -236,6 +239,7 @@ impl LayerConfig {
                 self.orbits = true;
                 self.aurora = true;
                 self.dsn_beams = true;
+                self.launches = true;
             }
             LayerPreset::OceanScience => {
                 self.ships = true;
@@ -279,6 +283,7 @@ impl LayerConfig {
             "orbits" => self.orbits = enabled,
             "aurora" => self.aurora = enabled,
             "dsn_beams" | "dsn" => self.dsn_beams = enabled,
+            "launches" | "rockets" => self.launches = enabled,
             "aircraft" => self.aircraft = enabled,
             "ships" => self.ships = enabled,
             "shipping_lanes" => self.shipping_lanes = enabled,

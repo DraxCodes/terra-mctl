@@ -11,7 +11,7 @@
 //! - Pass 2: Starfield backdrop, thresholded selective bloom, optional CRT FX, ACES tonemap -> sRGB
 
 use bytemuck::{Pod, Zeroable};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use wgpu::util::DeviceExt;
 
@@ -109,9 +109,21 @@ pub struct PlanetRenderer {
     width: u32,
     height: u32,
 
-    // Reusable CPU staging vectors
+    // Reusable CPU staging vectors & clustering scratch sets (zero per-frame heap allocs)
     line_scratch: Vec<LineVertex>,
     entity_scratch: Vec<EntityInstance>,
+    jam_cells: HashSet<(i32, i32)>,
+    ocean_cells: HashSet<(i32, i32)>,
+    occupied_cells: HashSet<(i32, i32)>,
+    drawn_stations: HashSet<String>,
+
+    // Dynamic line buffer cache keys (avoids ~1,200 redundant SGP4 orbit propagations every frame)
+    last_orbit_rebuild_sec: f32,
+    last_line_selected_sat: Option<u64>,
+    last_sat_updated: Option<DateTime<Utc>>,
+    last_dsn_updated: Option<DateTime<Utc>>,
+    last_weather_updated: Option<DateTime<Utc>>,
+    last_line_layer_mask: u8,
 }
 
 impl PlanetRenderer {
@@ -606,6 +618,16 @@ impl PlanetRenderer {
             height,
             line_scratch: Vec::with_capacity(24_000),
             entity_scratch: Vec::with_capacity(24_000),
+            jam_cells: HashSet::with_capacity(512),
+            ocean_cells: HashSet::with_capacity(2048),
+            occupied_cells: HashSet::with_capacity(4096),
+            drawn_stations: HashSet::with_capacity(8),
+            last_orbit_rebuild_sec: -999.0,
+            last_line_selected_sat: None,
+            last_sat_updated: None,
+            last_dsn_updated: None,
+            last_weather_updated: None,
+            last_line_layer_mask: u8::MAX,
         }
     }
 
@@ -635,7 +657,9 @@ impl PlanetRenderer {
     ) {
         let now = Utc::now();
         let (_sun_lat, _sun_lon, sun_dir) = subsolar_point(now);
-        let (vp, eye, right, up) = camera.view_proj_mat4();
+        let vw = self.width as f32;
+        let vh = self.height as f32;
+        let cam = camera.frame(vw, vh);
 
         // Upload live 360x181 NOAA OVATION Aurora texture whenever a fresh forecast arrives
         if telemetry.aurora.version != self.uploaded_aurora_version
@@ -676,10 +700,10 @@ impl PlanetRenderer {
         };
 
         let uniforms = FrameUniforms {
-            view_proj: vp.to_cols_array_2d(),
-            camera_pos: [eye.x, eye.y, eye.z, camera.distance as f32],
-            camera_right: [right.x, right.y, right.z, camera.morph],
-            camera_up: [up.x, up.y, up.z, elapsed_sec],
+            view_proj: cam.vp.to_cols_array_2d(),
+            camera_pos: [cam.eye.x, cam.eye.y, cam.eye.z, camera.distance as f32],
+            camera_right: [cam.right.x, cam.right.y, cam.right.z, camera.morph],
+            camera_up: [cam.up.x, cam.up.y, cam.up.z, elapsed_sec],
             sun_dir: [
                 sun_dir.x as f32,
                 sun_dir.y as f32,
@@ -687,8 +711,8 @@ impl PlanetRenderer {
                 if config.layers.day_night { 1.0 } else { 0.0 },
             ],
             viewport: [
-                self.width as f32,
-                self.height as f32,
+                vw,
+                vh,
                 (config.theme as u32) as f32,
                 config.cable_pulse_speed,
             ],
@@ -702,139 +726,157 @@ impl PlanetRenderer {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
         // 1. Dynamic lines: SGP4 Orbits + NASA DSN Live Beams + NOAA NWS Severe Weather Polygons
-        self.line_scratch.clear();
+        // Cached across frames and rebuilt only every 4s or when selection/feed-timestamps/toggles change!
+        let selected_sat_id = match &telemetry.selected {
+            Some(SelectedTarget::Satellite(id)) => Some(*id),
+            _ => None,
+        };
+        let line_layer_mask: u8 = ((config.layers.orbits && config.layers.satellites) as u8)
+            | ((config.layers.dsn_beams as u8) << 1)
+            | ((config.layers.severe_weather as u8) << 2);
+        let need_line_rebuild = line_layer_mask != self.last_line_layer_mask
+            || selected_sat_id != self.last_line_selected_sat
+            || telemetry.sat_meta.last_updated != self.last_sat_updated
+            || telemetry.dsn_meta.last_updated != self.last_dsn_updated
+            || telemetry.weather_meta.last_updated != self.last_weather_updated
+            || ((config.layers.orbits && config.layers.satellites)
+                && (elapsed_sec - self.last_orbit_rebuild_sec).abs() >= 4.0);
 
-        if config.layers.orbits && config.layers.satellites {
-            let selected_sat_id = match &telemetry.selected {
-                Some(SelectedTarget::Satellite(id)) => Some(*id),
-                _ => None,
-            };
-            let mut secondary_tracks = 0usize;
-            for sat in &telemetry.satellites {
-                if !sat.valid {
-                    continue;
-                }
-                let is_highlight =
-                    sat.norad_id == ISS_NORAD_ID || selected_sat_id == Some(sat.norad_id);
-                if is_highlight {
-                    sat.build_orbit_track(now, true, &mut self.line_scratch);
-                } else if secondary_tracks < 10 {
-                    sat.build_orbit_track(now, false, &mut self.line_scratch);
-                    secondary_tracks += 1;
-                }
-                if self.line_scratch.len() + 500 > MAX_DYNAMIC_LINE_VERTS {
-                    break;
-                }
-            }
-        }
+        if need_line_rebuild {
+            self.last_line_layer_mask = line_layer_mask;
+            self.last_line_selected_sat = selected_sat_id;
+            self.last_sat_updated = telemetry.sat_meta.last_updated;
+            self.last_dsn_updated = telemetry.dsn_meta.last_updated;
+            self.last_weather_updated = telemetry.weather_meta.last_updated;
+            self.last_orbit_rebuild_sec = elapsed_sec;
 
-        // NASA Deep Space Network live azimuth/elevation beams firing off Goldstone, Madrid, Canberra!
-        if config.layers.dsn_beams {
-            for (idx, link) in telemetry.dsn_links.iter().enumerate() {
-                let (Some(az_deg), Some(el_deg)) = (link.azimuth_deg, link.elevation_deg) else {
-                    continue;
-                };
-                if !link.has_uplink && !link.has_downlink {
-                    continue;
-                }
-                let (east, north, up_v) = enu_basis(link.station_lat, link.station_lon);
-                let az = az_deg.to_radians();
-                let el = el_deg.clamp(3.0, 89.0).to_radians();
-                let dir = (east * az.sin() + north * az.cos()) * el.cos() + up_v * el.sin();
-                let start = geodetic_to_world_dvec3(link.station_lat, link.station_lon, 5_000.0);
-                let beam_len = 0.68; // reaches cleanly into deep space beyond LEO
-                let kind = if link.has_uplink { 10u32 } else { 11u32 };
-                let seed = (idx as f32 * 0.271) % 1.0;
+            self.line_scratch.clear();
 
-                // Flat-mode short directional vector
-                let flat_start = geodetic_to_flat_vec2(link.station_lat, link.station_lon);
-                let flat_dir = glam::Vec2::new(az.sin() as f32, az.cos() as f32) * 0.14;
-
-                let segs = 12usize;
-                for s in 0..segs {
-                    if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
+            if config.layers.orbits && config.layers.satellites {
+                let mut secondary_tracks = 0usize;
+                for sat in &telemetry.satellites {
+                    if !sat.valid {
+                        continue;
+                    }
+                    let is_highlight =
+                        sat.norad_id == ISS_NORAD_ID || selected_sat_id == Some(sat.norad_id);
+                    if is_highlight {
+                        sat.build_orbit_track(now, true, &mut self.line_scratch);
+                    } else if secondary_tracks < 10 {
+                        sat.build_orbit_track(now, false, &mut self.line_scratch);
+                        secondary_tracks += 1;
+                    }
+                    if self.line_scratch.len() + 500 > MAX_DYNAMIC_LINE_VERTS {
                         break;
                     }
-                    let t0 = s as f64 / segs as f64;
-                    let t1 = (s + 1) as f64 / segs as f64;
-                    let p0 = (start + dir * (beam_len * t0)).as_vec3();
-                    let p1 = (start + dir * (beam_len * t1)).as_vec3();
-                    let f0 = flat_start + flat_dir * t0 as f32;
-                    let f1 = flat_start + flat_dir * t1 as f32;
-                    self.line_scratch.push(LineVertex {
-                        pos_globe: p0.to_array(),
-                        pos_flat: f0.to_array(),
-                        phase: t0 as f32,
-                        kind,
-                        seed,
-                    });
-                    self.line_scratch.push(LineVertex {
-                        pos_globe: p1.to_array(),
-                        pos_flat: f1.to_array(),
-                        phase: t1 as f32,
-                        kind,
-                        seed,
-                    });
                 }
             }
-        }
 
-        // NOAA NWS Active Severe / Tornado Warning Polygons (#FF49B2 perimeter)
-        if config.layers.severe_weather {
-            for (idx, warn) in telemetry.weather_warnings.iter().enumerate() {
-                let seed = (idx as f32 * 0.193) % 1.0;
-                for ring in &warn.polygons {
-                    for w in ring.windows(2) {
+            // NASA Deep Space Network live azimuth/elevation beams firing off Goldstone, Madrid, Canberra
+            if config.layers.dsn_beams {
+                for (idx, link) in telemetry.dsn_links.iter().enumerate() {
+                    let (Some(az_deg), Some(el_deg)) = (link.azimuth_deg, link.elevation_deg) else {
+                        continue;
+                    };
+                    if !link.has_uplink && !link.has_downlink {
+                        continue;
+                    }
+                    let (east, north, up_v) = enu_basis(link.station_lat, link.station_lon);
+                    let az = az_deg.to_radians();
+                    let el = el_deg.clamp(3.0, 89.0).to_radians();
+                    let dir = (east * az.sin() + north * az.cos()) * el.cos() + up_v * el.sin();
+                    let start = geodetic_to_world_dvec3(link.station_lat, link.station_lon, 5_000.0);
+                    let beam_len = 0.68;
+                    let kind = if link.has_uplink { 10u32 } else { 11u32 };
+                    let seed = (idx as f32 * 0.271) % 1.0;
+
+                    let flat_start = geodetic_to_flat_vec2(link.station_lat, link.station_lon);
+                    let flat_dir = glam::Vec2::new(az.sin() as f32, az.cos() as f32) * 0.14;
+
+                    let segs = 12usize;
+                    for s in 0..segs {
                         if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
                             break;
                         }
-                        let (lat0, lon0) = w[0];
-                        let (lat1, lon1) = w[1];
-                        if (lon1 - lon0).abs() > 160.0 {
-                            continue;
-                        }
-                        let p0 = geodetic_to_world_vec3(lat0, lon0, 4_800.0);
-                        let p1 = geodetic_to_world_vec3(lat1, lon1, 4_800.0);
-                        let f0 = geodetic_to_flat_vec2(lat0, lon0);
-                        let f1 = geodetic_to_flat_vec2(lat1, lon1);
+                        let t0 = s as f64 / segs as f64;
+                        let t1 = (s + 1) as f64 / segs as f64;
+                        let p0 = (start + dir * (beam_len * t0)).as_vec3();
+                        let p1 = (start + dir * (beam_len * t1)).as_vec3();
+                        let f0 = flat_start + flat_dir * t0 as f32;
+                        let f1 = flat_start + flat_dir * t1 as f32;
                         self.line_scratch.push(LineVertex {
                             pos_globe: p0.to_array(),
                             pos_flat: f0.to_array(),
-                            phase: 0.0,
-                            kind: 12,
+                            phase: t0 as f32,
+                            kind,
                             seed,
                         });
                         self.line_scratch.push(LineVertex {
                             pos_globe: p1.to_array(),
                             pos_flat: f1.to_array(),
-                            phase: 1.0,
-                            kind: 12,
+                            phase: t1 as f32,
+                            kind,
                             seed,
                         });
                     }
                 }
             }
+
+            // NOAA NWS Active Severe / Tornado Warning Polygons (#FF49B2 perimeter)
+            if config.layers.severe_weather {
+                for (idx, warn) in telemetry.weather_warnings.iter().enumerate() {
+                    let seed = (idx as f32 * 0.193) % 1.0;
+                    for ring in &warn.polygons {
+                        for w in ring.windows(2) {
+                            if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
+                                break;
+                            }
+                            let (lat0, lon0) = w[0];
+                            let (lat1, lon1) = w[1];
+                            if (lon1 - lon0).abs() > 160.0 {
+                                continue;
+                            }
+                            let p0 = geodetic_to_world_vec3(lat0, lon0, 4_800.0);
+                            let p1 = geodetic_to_world_vec3(lat1, lon1, 4_800.0);
+                            let f0 = geodetic_to_flat_vec2(lat0, lon0);
+                            let f1 = geodetic_to_flat_vec2(lat1, lon1);
+                            self.line_scratch.push(LineVertex {
+                                pos_globe: p0.to_array(),
+                                pos_flat: f0.to_array(),
+                                phase: 0.0,
+                                kind: 12,
+                                seed,
+                            });
+                            self.line_scratch.push(LineVertex {
+                                pos_globe: p1.to_array(),
+                                pos_flat: f1.to_array(),
+                                phase: 1.0,
+                                kind: 12,
+                                seed,
+                            });
+                        }
+                    }
+                }
+            }
+
+            self.dynamic_line_count = self.line_scratch.len().min(MAX_DYNAMIC_LINE_VERTS) as u32;
+            if self.dynamic_line_count > 0 {
+                queue.write_buffer(
+                    &self.dynamic_line_vb,
+                    0,
+                    bytemuck::cast_slice(&self.line_scratch[..self.dynamic_line_count as usize]),
+                );
+            }
         }
 
-        self.dynamic_line_count = self.line_scratch.len().min(MAX_DYNAMIC_LINE_VERTS) as u32;
-        if self.dynamic_line_count > 0 {
-            queue.write_buffer(
-                &self.dynamic_line_vb,
-                0,
-                bytemuck::cast_slice(&self.line_scratch[..self.dynamic_line_count as usize]),
-            );
-        }
-
-        // 2. Instanced SDF Entities & Live Event Effects (logarithmic altitude sizing + density clustering!)
+        // 2. Instanced SDF Entities & Live Event Effects (logarithmic altitude sizing + density clustering)
         self.entity_scratch.clear();
         let altitude_km = camera.altitude_km().max(200.0) as f32;
         let zoom = ((15_000.0_f32 / altitude_km).ln() / 75.0_f32.ln()).clamp(0.0, 1.0);
-        let vw = self.width as f32;
-        let vh = self.height as f32;
 
         // 2a. GPSJam GNSS Electronic Warfare Interference Zones (underlay hex rings)
         if config.layers.gps_jamming {
-            let mut jam_cells: HashSet<(i32, i32)> = HashSet::with_capacity(512);
+            self.jam_cells.clear();
             let jam_px = 5.5 + zoom * 7.5;
             for z in &telemetry.gps_jam_zones {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
@@ -842,9 +884,9 @@ impl PlanetRenderer {
                 }
                 let p = geodetic_to_world_vec3(z.lat_deg, z.lon_deg, 4_400.0);
                 let f = geodetic_to_flat_vec2(z.lat_deg, z.lon_deg);
-                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
+                if let Some((scr, _)) = cam.project_to_screen(p, f) {
                     let cell = ((scr.x / 10.0) as i32, (scr.y / 10.0) as i32);
-                    if zoom < 0.7 && !jam_cells.insert(cell) {
+                    if zoom < 0.7 && !self.jam_cells.insert(cell) {
                         continue;
                     }
                     self.entity_scratch.push(EntityInstance {
@@ -859,7 +901,7 @@ impl PlanetRenderer {
             }
         }
 
-        // 2b. Landing points & Tier-1 IXPs
+        // 2b. Landing points & Tier-1 IXPs (precomputed positions + horizon/frustum culled!)
         if config.layers.landing_points {
             let landing_px = 1.6 + zoom * 2.2;
             let ixp_px = 3.2 + zoom * 3.8;
@@ -867,16 +909,19 @@ impl PlanetRenderer {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
                     break;
                 }
-                let p = geodetic_to_world_vec3(st.lat, st.lon, 4_400.0);
-                let f = geodetic_to_flat_vec2(st.lat, st.lon);
+                let p = glam::Vec3::from_array(st.pos_globe);
+                let f = glam::Vec2::from_array(st.pos_flat);
+                if cam.project_to_screen(p, f).is_none() {
+                    continue;
+                }
                 let (kind, size_px) = if st.is_ixp {
                     (5u32, ixp_px)
                 } else {
                     (4u32, landing_px)
                 };
                 self.entity_scratch.push(EntityInstance {
-                    pos_globe: p.to_array(),
-                    pos_flat: f.to_array(),
+                    pos_globe: st.pos_globe,
+                    pos_flat: st.pos_flat,
                     param0: 0.0,
                     size_px,
                     kind,
@@ -887,7 +932,7 @@ impl PlanetRenderer {
 
         // 2c. Ocean Science Fleet: NDBC Buoys, DART Tsunami Stations, Argo Floats, IOOS Gliders
         let ocean_cell = (18.0 - zoom * 10.0).clamp(6.0, 18.0);
-        let mut ocean_cells: HashSet<(i32, i32)> = HashSet::with_capacity(2048);
+        self.ocean_cells.clear();
 
         if config.layers.ocean_buoys || config.layers.dart_tsunami {
             let buoy_px = 2.6 + zoom * 3.8;
@@ -904,11 +949,10 @@ impl PlanetRenderer {
                 }
                 let p = geodetic_to_world_vec3(buoy.lat_deg, buoy.lon_deg, 3_600.0);
                 let f = geodetic_to_flat_vec2(buoy.lat_deg, buoy.lon_deg);
-                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
-                    // DART tsunami stations bypass routine clustering per Astra spec!
+                if let Some((scr, _)) = cam.project_to_screen(p, f) {
                     if !buoy.is_dart && zoom < 0.72 {
                         let cell = ((scr.x / ocean_cell) as i32, (scr.y / ocean_cell) as i32);
-                        if !ocean_cells.insert(cell) {
+                        if !self.ocean_cells.insert(cell) {
                             continue;
                         }
                     }
@@ -932,10 +976,10 @@ impl PlanetRenderer {
                 }
                 let p = geodetic_to_world_vec3(fl.lat_deg, fl.lon_deg, 3_600.0);
                 let f = geodetic_to_flat_vec2(fl.lat_deg, fl.lon_deg);
-                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
+                if let Some((scr, _)) = cam.project_to_screen(p, f) {
                     if zoom < 0.72 {
                         let cell = ((scr.x / ocean_cell) as i32, (scr.y / ocean_cell) as i32);
-                        if !ocean_cells.insert(cell) {
+                        if !self.ocean_cells.insert(cell) {
                             continue;
                         }
                     }
@@ -959,7 +1003,7 @@ impl PlanetRenderer {
                 }
                 let p = geodetic_to_world_vec3(gl.lat_deg, gl.lon_deg, 3_600.0);
                 let f = geodetic_to_flat_vec2(gl.lat_deg, gl.lon_deg);
-                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                if cam.project_to_screen(p, f).is_some() {
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
@@ -972,8 +1016,8 @@ impl PlanetRenderer {
             }
         }
 
-        // 2d. Live AIS Ships (ENU-projected heading!)
-        let mut occupied_cells: HashSet<(i32, i32)> = HashSet::with_capacity(4096);
+        // 2d. Live AIS Ships (ENU-projected heading via cached CameraFrame!)
+        self.occupied_cells.clear();
         let cell_px = (6.5 - zoom * 3.5).clamp(2.5, 6.5);
         if config.layers.ships {
             let ship_px = 2.4 + zoom * 5.2;
@@ -984,12 +1028,12 @@ impl PlanetRenderer {
                 let (lat, lon) = ship.current_position(now);
                 let p = geodetic_to_world_vec3(lat, lon, 3_600.0);
                 let f = geodetic_to_flat_vec2(lat, lon);
-                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
+                if let Some((scr, _)) = cam.project_to_screen(p, f) {
                     let cell = ((scr.x / cell_px) as i32, (scr.y / cell_px) as i32);
-                    if zoom < 0.78 && !occupied_cells.insert(cell) {
+                    if zoom < 0.78 && !self.occupied_cells.insert(cell) {
                         continue;
                     }
-                    let h = camera.project_heading_rad(lat, lon, ship.cog_deg, p, f);
+                    let h = cam.project_heading_rad(lat, lon, ship.cog_deg, p, f);
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
@@ -1002,9 +1046,9 @@ impl PlanetRenderer {
             }
         }
 
-        // 2e. Live ADS-B Aircraft (ENU-projected heading, crisp 3.0px->9.5px silhouettes, decluttered at overview!)
+        // 2e. Live ADS-B Aircraft (ENU-projected heading via cached CameraFrame!)
         if config.layers.aircraft {
-            occupied_cells.clear();
+            self.occupied_cells.clear();
             let air_cell_px = (9.0 - zoom * 6.0).clamp(2.5, 9.0);
             let air_px = 3.0 + zoom * 6.5;
             for ac in &telemetry.aircraft {
@@ -1014,12 +1058,12 @@ impl PlanetRenderer {
                 let (lat, lon, alt_m) = ac.current_position(now);
                 let p = geodetic_to_world_vec3(lat, lon, alt_m.max(4_500.0));
                 let f = geodetic_to_flat_vec2(lat, lon);
-                if let Some((scr, _)) = camera.project_to_screen(p, f, vw, vh) {
+                if let Some((scr, _)) = cam.project_to_screen(p, f) {
                     let cell = ((scr.x / air_cell_px) as i32, (scr.y / air_cell_px) as i32);
-                    if zoom < 0.80 && !occupied_cells.insert(cell) {
+                    if zoom < 0.80 && !self.occupied_cells.insert(cell) {
                         continue;
                     }
-                    let h = camera.project_heading_rad(lat, lon, ac.heading_deg, p, f);
+                    let h = cam.project_heading_rad(lat, lon, ac.heading_deg, p, f);
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
@@ -1032,7 +1076,7 @@ impl PlanetRenderer {
             }
         }
 
-        // 2f. USGS Earthquakes (magnitude-scaled concentric seismic wave ripples!)
+        // 2f. USGS Earthquakes (magnitude-scaled concentric seismic wave ripples)
         if config.layers.earthquakes {
             for (idx, q) in telemetry.earthquakes.iter().enumerate() {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
@@ -1043,7 +1087,7 @@ impl PlanetRenderer {
                 }
                 let p = geodetic_to_world_vec3(q.lat_deg, q.lon_deg, 4_600.0);
                 let f = geodetic_to_flat_vec2(q.lat_deg, q.lon_deg);
-                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                if cam.project_to_screen(p, f).is_some() {
                     let m = (q.magnitude - 2.5).clamp(0.0, 6.5);
                     let radius_px = (7.0 + 22.0 * (1.0 + m).log2()) * (0.75 + 0.45 * zoom);
                     self.entity_scratch.push(EntityInstance {
@@ -1058,7 +1102,7 @@ impl PlanetRenderer {
             }
         }
 
-        // 2g. Global Disasters, Volcanoes, Wildfires, Cyclones, FIRMS Thermal & ACLED Conflicts
+        // 2g. Global Disasters, Volcanoes, Wildfires, Cyclones, Tsunamis, FIRMS Thermal & ACLED Conflicts
         if config.layers.disasters || config.layers.thermal_firms || config.layers.conflicts {
             let ev_px = 6.2 + zoom * 5.0;
             for ev in &telemetry.global_events {
@@ -1072,6 +1116,15 @@ impl PlanetRenderer {
                     DisasterKind::Cyclone | DisasterKind::SevereStorm => {
                         (14u32, 0.0, config.layers.disasters)
                     }
+                    DisasterKind::Tsunami => (
+                        20u32,
+                        if ev.severity.eq_ignore_ascii_case("WARNING") {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        config.layers.disasters,
+                    ),
                     DisasterKind::Conflict | DisasterKind::Explosion => {
                         (15u32, 0.0, config.layers.conflicts)
                     }
@@ -1082,13 +1135,15 @@ impl PlanetRenderer {
                 }
                 let p = geodetic_to_world_vec3(ev.lat_deg, ev.lon_deg, 4_800.0);
                 let f = geodetic_to_flat_vec2(ev.lat_deg, ev.lon_deg);
-                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                if cam.project_to_screen(p, f).is_some() {
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
                         param0: 0.0,
                         size_px: if ev.category == DisasterKind::ThermalHotspot {
                             3.0 + zoom * 3.0
+                        } else if ev.category == DisasterKind::Tsunami {
+                            8.5 + zoom * 5.5
                         } else {
                             ev_px
                         },
@@ -1108,14 +1163,14 @@ impl PlanetRenderer {
                 }
                 let p = geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 4_900.0);
                 let f = geodetic_to_flat_vec2(w.lat_deg, w.lon_deg);
-                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                if cam.project_to_screen(p, f).is_some() {
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
                         param0: 0.0,
                         size_px: warn_px,
                         kind: 14,
-                        param1: 1.0, // Tornado/severe funnel glyph (#FF49B2)
+                        param1: 1.0,
                     });
                 }
             }
@@ -1130,7 +1185,7 @@ impl PlanetRenderer {
                 }
                 let p = geodetic_to_world_vec3(out.lat_deg, out.lon_deg, 5_000.0);
                 let f = geodetic_to_flat_vec2(out.lat_deg, out.lon_deg);
-                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                if cam.project_to_screen(p, f).is_some() {
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
@@ -1143,7 +1198,7 @@ impl PlanetRenderer {
             }
         }
 
-        // 2j. Real-Time Blitzortung Lightning Strikes (transient 0..1.5s starburst + jagged bolt + decay ring!)
+        // 2j. Real-Time Blitzortung Lightning Strikes
         if config.layers.lightning {
             let bolt_px = 11.0 + zoom * 10.0;
             for st in &telemetry.lightning {
@@ -1156,7 +1211,7 @@ impl PlanetRenderer {
                 }
                 let p = geodetic_to_world_vec3(st.lat_deg, st.lon_deg, 5_200.0);
                 let f = geodetic_to_flat_vec2(st.lat_deg, st.lon_deg);
-                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                if cam.project_to_screen(p, f).is_some() {
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
@@ -1171,20 +1226,42 @@ impl PlanetRenderer {
 
         // 2k. NASA Deep Space Network Ground Complexes (Goldstone, Madrid, Canberra)
         if config.layers.dsn_beams {
-            let mut drawn_stations: HashSet<&str> = HashSet::new();
+            self.drawn_stations.clear();
             for link in &telemetry.dsn_links {
-                if !drawn_stations.insert(link.station_name.as_str()) {
+                if !self.drawn_stations.insert(link.station_name.clone()) {
                     continue;
                 }
                 let p = geodetic_to_world_vec3(link.station_lat, link.station_lon, 5_000.0);
                 let f = geodetic_to_flat_vec2(link.station_lat, link.station_lon);
-                if camera.project_to_screen(p, f, vw, vh).is_some() {
+                if cam.project_to_screen(p, f).is_some() {
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
                         param0: 0.0,
                         size_px: 7.5 + zoom * 4.5,
                         kind: 18,
+                        param1: 1.0,
+                    });
+                }
+            }
+        }
+
+        // 2k2. Launch Library 2 Upcoming Orbital Rocket Launch Pads (#6CFFBA rocket/ring)
+        if config.layers.launches {
+            let pad_px = 7.2 + zoom * 4.8;
+            for launch in &telemetry.launches {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 32 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(launch.lat_deg, launch.lon_deg, 5_000.0);
+                let f = geodetic_to_flat_vec2(launch.lat_deg, launch.lon_deg);
+                if cam.project_to_screen(p, f).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: pad_px,
+                        kind: 19,
                         param1: 1.0,
                     });
                 }
@@ -1199,10 +1276,14 @@ impl PlanetRenderer {
                 if !sat.valid || self.entity_scratch.len() >= MAX_ENTITIES - 16 {
                     break;
                 }
+                let p = sat.world_pos.as_vec3();
                 let f = geodetic_to_flat_vec2(sat.lat_deg, sat.lon_deg);
+                if cam.project_to_screen(p, f).is_none() {
+                    continue;
+                }
                 let is_priority = sat.norad_id == ISS_NORAD_ID;
                 self.entity_scratch.push(EntityInstance {
-                    pos_globe: sat.world_pos.as_vec3().to_array(),
+                    pos_globe: p.to_array(),
                     pos_flat: f.to_array(),
                     param0: 0.0,
                     size_px: if is_priority { iss_px } else { sat_px },
@@ -1450,6 +1531,14 @@ pub fn resolve_selected_pos(
                 (
                     geodetic_to_world_vec3(d.station_lat, d.station_lon, 5_000.0),
                     geodetic_to_flat_vec2(d.station_lat, d.station_lon),
+                )
+            })
+        }
+        SelectedTarget::OrbitalLaunch(id) => {
+            telemetry.launches.iter().find(|l| l.id == *id).map(|l| {
+                (
+                    geodetic_to_world_vec3(l.lat_deg, l.lon_deg, 5_000.0),
+                    geodetic_to_flat_vec2(l.lat_deg, l.lon_deg),
                 )
             })
         }

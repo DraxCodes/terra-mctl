@@ -46,6 +46,10 @@ struct Cli {
     #[arg(long, env = "OPENWATERS_API_KEY")]
     openwaters_key: Option<String>,
 
+    /// Optional free AISStream.io API key for global real-time AIS WebSocket vessels
+    #[arg(long, env = "AISSTREAM_API_KEY")]
+    aisstream_key: Option<String>,
+
     /// Optional free NASA FIRMS MAP_KEY for orbital VIIRS thermal hotspots
     #[arg(long, env = "NASA_FIRMS_KEY")]
     nasa_firms_key: Option<String>,
@@ -130,6 +134,7 @@ fn main() {
         config.auto_rotate = false;
     }
     config.openwaters_api_key = cli.openwaters_key;
+    config.aisstream_api_key = cli.aisstream_key;
     config.nasa_firms_key = cli.nasa_firms_key;
     config.acled_api_key = cli.acled_key;
     config.acled_email = cli.acled_email;

@@ -16,15 +16,18 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(20);
 
-const TTL_SATELLITES: Duration = Duration::from_secs(20 * 60);
-const TTL_OPENSKY: Duration = Duration::from_secs(15);
-const TTL_ADSBLOL: Duration = Duration::from_secs(12);
-const TTL_DIGITRAFFIC: Duration = Duration::from_secs(45);
+const TTL_SATELLITES: Duration = Duration::from_secs(120 * 60);
+const TTL_OPENSKY: Duration = Duration::from_secs(45);
+const TTL_ADSBLOL: Duration = Duration::from_secs(18);
+const TTL_DIGITRAFFIC: Duration = Duration::from_secs(60);
 const TTL_NDBC_OBS: Duration = Duration::from_secs(180);
 const TTL_NDBC_STATIONS: Duration = Duration::from_secs(1800);
-const TTL_TSUNAMI: Duration = Duration::from_secs(120);
+const TTL_TSUNAMI: Duration = Duration::from_secs(180);
 const TTL_GPSJAM: Duration = Duration::from_secs(3600);
 const TTL_NHC: Duration = Duration::from_secs(300);
+const TTL_EVENTS: Duration = Duration::from_secs(300);
+const TTL_LAUNCHES: Duration = Duration::from_secs(1800);
+const TTL_KEYED_EVENTS: Duration = Duration::from_secs(600);
 
 const LIGHTNING_RETENTION: Duration = Duration::from_secs(90);
 const LIGHTNING_MAX_STRIKES: usize = 250;
@@ -123,6 +126,11 @@ fn parse_args() -> Result<RelayConfig, String> {
                        GET /api/ew/gpsjam-manifest\n  \
                        GET /api/ew/gpsjam?date=YYYY-MM-DD\n  \
                        GET /api/weather/nhc\n  \
+                       GET /api/events/ioda\n  \
+                       GET /api/events/gdacs\n  \
+                       GET /api/events/firms?key=<MAP_KEY>\n  \
+                       GET /api/events/acled?key=<KEY>&email=<EMAIL>\n  \
+                       GET /api/space/launches\n  \
                        GET /api/lightning/recent"
                 );
                 std::process::exit(0);
@@ -913,14 +921,14 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             content_type: "application/xml; charset=utf-8",
             extra_headers: vec![("Accept", "application/atom+xml, application/xml, text/xml")],
         }),
-        "/api/ew/gpsjam-manifest" => Ok(UpstreamSpec {
+        "/api/ew/gpsjam-manifest" | "/api/events/gpsjam-manifest" => Ok(UpstreamSpec {
             cache_key: "ew:gpsjam-manifest".into(),
             url: "https://gpsjam.org/data/manifest.csv".into(),
             ttl: TTL_GPSJAM,
             content_type: "text/csv; charset=utf-8",
             extra_headers: vec![("Accept", "text/csv, text/plain")],
         }),
-        "/api/ew/gpsjam" => {
+        "/api/ew/gpsjam" | "/api/events/gpsjam-day" => {
             let params = parse_query_params(query);
             let date = params
                 .get("date")
@@ -949,6 +957,72 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             content_type: "application/json; charset=utf-8",
             extra_headers: vec![("Accept", "application/json")],
         }),
+        "/api/events/gdacs" => Ok(UpstreamSpec {
+            cache_key: "events:gdacs".into(),
+            url: "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?alertlevel=Green;Orange;Red&eventlist=TC;FL;VO;WF;DR".into(),
+            ttl: TTL_EVENTS,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+        }),
+        "/api/events/ioda" => {
+            let until = chrono::Utc::now().timestamp();
+            let from = until - 6 * 3600;
+            Ok(UpstreamSpec {
+                cache_key: "events:ioda".into(),
+                url: format!(
+                    "https://api.ioda.inetintel.cc.gatech.edu/v2/outages/alerts?from={from}&until={until}&entityType=country"
+                ),
+                ttl: TTL_EVENTS,
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+            })
+        }
+        "/api/space/launches" => Ok(UpstreamSpec {
+            cache_key: "space:launches".into(),
+            url: "https://ll.thespacedevs.com/2.2.0/launch/upcoming/?limit=12".into(),
+            ttl: TTL_LAUNCHES,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+        }),
+        "/api/events/firms" => {
+            let params = parse_query_params(query);
+            let key = params
+                .get("key")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .ok_or_else(|| (400, "Bad Request", "Missing or invalid 'key' query parameter".into()))?;
+            Ok(UpstreamSpec {
+                cache_key: format!("events:firms:{key}"),
+                url: format!(
+                    "https://firms.modaps.eosdis.nasa.gov/api/area/csv/{key}/VIIRS_SNPP_NRT/world/1"
+                ),
+                ttl: TTL_KEYED_EVENTS,
+                content_type: "text/csv; charset=utf-8",
+                extra_headers: vec![("Accept", "text/csv, text/plain")],
+            })
+        }
+        "/api/events/acled" => {
+            let params = parse_query_params(query);
+            let key = params
+                .get("key")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                .ok_or_else(|| (400, "Bad Request", "Missing or invalid 'key' query parameter".into()))?;
+            let email = params
+                .get("email")
+                .map(|s| s.trim())
+                .filter(|s| s.contains('@') && s.len() <= 160 && !s.contains('&') && !s.contains(' '))
+                .ok_or_else(|| (400, "Bad Request", "Missing or invalid 'email' query parameter".into()))?;
+            Ok(UpstreamSpec {
+                cache_key: format!("events:acled:{email}"),
+                url: format!(
+                    "https://api.acleddata.com/acled/read?key={key}&email={email}&limit=250"
+                ),
+                ttl: TTL_KEYED_EVENTS,
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+            })
+        }
         _ => Err((
             404,
             "Not Found",

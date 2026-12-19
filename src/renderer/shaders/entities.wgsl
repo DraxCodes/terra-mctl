@@ -18,6 +18,8 @@
 //  16 = Internet Disruption / IODA Outage (broken hexagon with diagonal slash #B394FF)
 //  17 = GPS/GNSS Electronic Warfare Jamming Zone (EW hex ring #FF6448)
 //  18 = NASA Deep Space Network Ground Complex (dish reticle #52E4FF)
+//  19 = Orbital Rocket Launch Pad (upward rocket chevron + pulsing pad ring #6CFFBA)
+//  20 = NOAA Tsunami Bulletin (triple wave crest + pulsing oceanic ring #38F0FF)
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -377,7 +379,7 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = clamp(max(smoothstep(0.08, -0.03, ring) * 0.72, fill_in), 0.0, 1.0);
         outline_mask = 0.0;
         fill_col = hex_rgb(255.0, 100.0, 72.0) * (0.75 + 0.25 * in.param1);
-    } else {
+    } else if (in.kind == 18u) {
         // NASA Deep Space Network Ground Complex Dish Reticle (#52E4FF)
         let pulse = 0.85 + 0.15 * sin(time * 3.0);
         let ring = abs(r - 0.72) - 0.08;
@@ -387,6 +389,27 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.06, -0.03, d);
         outline_mask = smoothstep(0.18, 0.06, d);
         fill_col = hex_rgb(82.0, 228.0, 255.0) * 1.25 * pulse;
+    } else if (in.kind == 19u) {
+        // Orbital Rocket Launch Pad: crisp upward rocket chevron + pad ring (#6CFFBA)
+        let pulse = 0.86 + 0.14 * sin(time * 3.2);
+        let nose = max(max(p.y - (0.76 - abs(p.x) * 1.75), -0.45 - p.y), abs(p.x) - 0.34);
+        let fins = max(max(p.y - (-0.08 - abs(p.x) * 0.55), -0.58 - p.y), abs(p.x) - 0.58);
+        let ring = abs(r - 0.82) - 0.06;
+        let d = min(min(nose, fins), ring);
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.19, 0.06, d);
+        fill_col = hex_rgb(108.0, 255.0, 186.0) * 1.25 * pulse;
+    } else {
+        // NOAA Tsunami Bulletin: pulsing double wave crest + warning ring (#38F0FF)
+        let phase = fract(time * 0.45);
+        let wave_ring = smoothstep(0.06, 0.015, abs(r - (0.25 + phase * 0.68))) * (1.0 - phase);
+        let crest1 = abs(p.y - (0.12 + 0.14 * sin(p.x * 6.5))) - 0.08;
+        let crest2 = abs(p.y - (-0.22 + 0.14 * sin(p.x * 6.5 + 1.2))) - 0.08;
+        let crests = max(min(crest1, crest2), abs(p.x) - 0.60);
+        let crest_m = smoothstep(0.06, -0.03, crests);
+        fill_mask = clamp(max(crest_m, wave_ring), 0.0, 1.0);
+        outline_mask = smoothstep(0.18, 0.06, crests) * 0.7;
+        fill_col = select(hex_rgb(56.0, 240.0, 255.0) * 1.25, hex_rgb(255.0, 104.0, 96.0) * 1.45, in.param1 > 0.5);
     }
 
     let alpha = clamp(max(fill_mask, outline_mask * 0.72), 0.0, 1.0);

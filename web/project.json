@@ -2,6 +2,7 @@
   "title": "TERRA-MCTL Planetary Telemetry",
   "description": "1:1 WGS-84 real-time planetary telemetry & multi-style globe visualization engine (MCTL / Matrix / Crisp Modern / Ultra Orbital / Nostromo Blueprint).",
   "file": "index.html",
+  "preview": "preview.jpg",
   "type": "web",
   "version": 1,
   "visibility": "public",
@@ -90,6 +91,12 @@
       "dsn_beams": {
         "order": 13,
         "text": "Layer: Deep Space Network Beams",
+        "type": "bool",
+        "value": true
+      },
+      "launches": {
+        "order": 13,
+        "text": "Layer: Upcoming Orbital Launches",
         "type": "bool",
         "value": true
       },

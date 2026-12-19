@@ -1,10 +1,12 @@
 //! Unified real-time planetary telemetry state and cross-platform live feed runner:
-//! - Space: CelesTrak GP/OMM (SGP4 60FPS), NOAA SWPC OVATION Aurora + Kp, NASA Deep Space Network
-//! - Aviation: OpenSky Network + ADSB.lol (ADS-B)
-//! - Maritime: Digitraffic Finland AIS + Open Waters AIS anonymous/keyed WebSocket + legacy AISStream
-//! - Ocean Science: NOAA NDBC 810 Weather Buoys + 38 DART Tsunami Buoys + Argovis Robotic Floats + IOOS Gliders
-//! - Earth & Disasters: USGS Earthquakes + USGS Volcanoes + NASA EONET + GDACS + NOAA NWS Severe Polygons + Blitzortung Lightning
-//! - Internet & EW: TeleGeography Cables + Georgia Tech IODA Outages + GPSJam GNSS Interference + optional NASA FIRMS / ACLED
+//! - Space: CelesTrak GP/OMM (SGP4 60FPS, 2h polite refresh), NOAA SWPC OVATION Aurora + Kp +
+//!   Solar Wind + GOES X-Ray + R/S/G Scales + SWPC Alerts, NASA DSN Now, Launch Library 2 Orbital Launches
+//! - Aviation: OpenSky Network (45s polite refresh + 429 backoff) + ADSB.lol (20s multi-hub)
+//! - Maritime: Digitraffic Finland AIS + Open Waters AIS WS (anon/keyed) + AISStream.io WS (keyed)
+//! - Ocean Science: NOAA NDBC Buoys + DART Tsunami Stations + Argovis Argo Floats + IOOS Gliders
+//! - Earth & Disasters: USGS Earthquakes + USGS Volcanoes + NASA EONET + GDACS + NOAA NWS Polygons +
+//!   NOAA NHC Tropical Cyclones + NOAA NTWC/PTWC Tsunami Bulletins + Blitzortung Lightning WS
+//! - Internet & EW: TeleGeography Cables + Georgia Tech IODA Outages + GPSJam GNSS EW + optional FIRMS / ACLED
 
 pub mod aircraft;
 pub mod events;
@@ -15,6 +17,7 @@ pub mod space_weather;
 
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::AppConfig;
@@ -27,7 +30,9 @@ use crate::feeds::satellites::{
     load_fallback_satellites, merge_satellites, TrackedSatellite, ISS_NORAD_ID,
 };
 use crate::feeds::ships::Ship;
-use crate::feeds::space_weather::{AuroraGrid, DsnLink, LightningStrike};
+use crate::feeds::space_weather::{
+    AuroraGrid, DsnLink, LightningStrike, OrbitalLaunch, SpaceWeatherAlert, SpaceWeatherSummary,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedStatus {
@@ -66,6 +71,7 @@ pub enum SelectedTarget {
     WeatherWarning(String),
     InternetOutage(String),
     DsnDish(String),
+    OrbitalLaunch(String),
 }
 
 #[derive(Debug, Clone)]
@@ -99,14 +105,49 @@ impl Default for FeedMeta {
     }
 }
 
+impl FeedMeta {
+    pub fn mark_live(&mut self, source: impl Into<String>) {
+        self.status = FeedStatus::Live;
+        self.source = source.into();
+        self.last_updated = Some(Utc::now());
+        self.last_error = None;
+    }
+
+    pub fn mark_http_error(&mut self, code: u16, context: &str) {
+        if code == 429 || code == 403 {
+            if self.status != FeedStatus::Live && self.status != FeedStatus::Propagated {
+                self.status = FeedStatus::RateLimited;
+            }
+            self.last_error = Some(format!("{context}: HTTP {code} (rate limited)"));
+        } else {
+            if self.last_updated.is_none() {
+                self.status = FeedStatus::Offline;
+            }
+            self.last_error = Some(format!("{context}: HTTP {code}"));
+        }
+    }
+
+    pub fn mark_net_error(&mut self, msg: impl Into<String>) {
+        if self.last_updated.is_none() {
+            self.status = FeedStatus::Offline;
+        }
+        self.last_error = Some(msg.into());
+    }
+}
+
 pub struct TelemetryState {
     // Space
     pub satellites: Vec<TrackedSatellite>,
     pub sat_meta: FeedMeta,
     pub aurora: AuroraGrid,
     pub aurora_meta: FeedMeta,
+    pub space_weather: SpaceWeatherSummary,
+    pub swpc_meta: FeedMeta,
+    pub swpc_alerts: Vec<SpaceWeatherAlert>,
     pub dsn_links: Vec<DsnLink>,
     pub dsn_meta: FeedMeta,
+    pub launches: Vec<OrbitalLaunch>,
+    pub launch_meta: FeedMeta,
     // Aviation & Maritime
     pub aircraft: Vec<Aircraft>,
     pub air_meta: FeedMeta,
@@ -131,10 +172,15 @@ pub struct TelemetryState {
     pub outage_meta: FeedMeta,
     pub gps_jam_zones: Vec<GpsJamZone>,
     pub gpsjam_meta: FeedMeta,
+    // Cached alert ticker (rebuilt only when feeds update!)
+    pub ticker_alerts: Vec<TickerAlert>,
+    pub ticker_dirty: bool,
     // Interactive state & monotonic clock
     pub selected: Option<SelectedTarget>,
     pub track_iss: bool,
     pub elapsed_sec: f32,
+    // Monotonic generation counter to cancel superseded background feed supervisors cleanly
+    pub feed_generation: Arc<AtomicU64>,
 }
 
 impl TelemetryState {
@@ -150,8 +196,13 @@ impl TelemetryState {
             },
             aurora: AuroraGrid::empty(),
             aurora_meta: FeedMeta::default(),
+            space_weather: SpaceWeatherSummary::default(),
+            swpc_meta: FeedMeta::default(),
+            swpc_alerts: Vec::new(),
             dsn_links: Vec::new(),
             dsn_meta: FeedMeta::default(),
+            launches: Vec::new(),
+            launch_meta: FeedMeta::default(),
             aircraft: Vec::new(),
             air_meta: FeedMeta::default(),
             ships: HashMap::new(),
@@ -173,15 +224,29 @@ impl TelemetryState {
             outage_meta: FeedMeta::default(),
             gps_jam_zones: Vec::new(),
             gpsjam_meta: FeedMeta::default(),
+            ticker_alerts: Vec::new(),
+            ticker_dirty: true,
             selected: Some(SelectedTarget::Satellite(ISS_NORAD_ID)),
             track_iss: false,
             elapsed_sec: 0.0,
+            feed_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn propagate_satellites(&mut self, utc: DateTime<Utc>) {
         for sat in &mut self.satellites {
             sat.propagate(utc);
+        }
+    }
+
+    pub fn prune_expired_lightning(&mut self) {
+        let cutoff_sec = self.elapsed_sec - 12.0;
+        while let Some(front) = self.lightning.front() {
+            if front.received_sec < cutoff_sec {
+                self.lightning.pop_front();
+            } else {
+                break;
+            }
         }
     }
 
@@ -197,9 +262,19 @@ impl TelemetryState {
         self.buoys.iter().filter(|b| b.is_dart).count()
     }
 
+    /// Return cached prioritized alert ticker items, rebuilding only when marked dirty.
+    pub fn cached_ticker_alerts(&mut self) -> &[TickerAlert] {
+        if self.ticker_dirty {
+            self.ticker_alerts = self.build_ticker_alerts();
+            self.ticker_dirty = false;
+        }
+        &self.ticker_alerts
+    }
+
     /// Build a prioritized list of active alerts for the bottom mission-control ticker.
     pub fn build_ticker_alerts(&self) -> Vec<TickerAlert> {
-        let mut alerts = Vec::with_capacity(16);
+        let now = Utc::now();
+        let mut alerts = Vec::with_capacity(20);
 
         // 1. Major Earthquakes (M4.5+)
         for q in self.earthquakes.iter().filter(|q| q.magnitude >= 4.5).take(5) {
@@ -241,19 +316,30 @@ impl TelemetryState {
                 headline: w.event.clone(),
                 detail: w.area_desc.chars().take(42).collect(),
                 source: "NOAA-NWS".to_string(),
-                time_utc: w.sent_utc.unwrap_or_else(Utc::now),
+                time_utc: w.sent_utc.unwrap_or(now),
                 target: SelectedTarget::WeatherWarning(w.id.clone()),
                 lat_deg: w.lat_deg,
                 lon_deg: w.lon_deg,
             });
         }
 
-        // 3. Conflicts / Explosions / Elevated Volcanoes / Red-Orange Disasters
-        for ev in self.global_events.iter().take(12) {
+        // 3. Tsunamis, Cyclones, Conflicts, Volcanoes, Red/Orange Disasters
+        for ev in self.global_events.iter().take(24) {
             let rank = match ev.category {
+                DisasterKind::Tsunami => {
+                    if ev.severity.eq_ignore_ascii_case("WARNING") {
+                        99
+                    } else if ev.severity.eq_ignore_ascii_case("WATCH")
+                        || ev.severity.eq_ignore_ascii_case("ADVISORY")
+                    {
+                        91
+                    } else {
+                        74
+                    }
+                }
                 DisasterKind::Explosion | DisasterKind::Conflict => 92,
+                DisasterKind::Cyclone => 84,
                 DisasterKind::Volcano => 78,
-                DisasterKind::Cyclone => 82,
                 _ if ev.severity.eq_ignore_ascii_case("Red") => 85,
                 _ if ev.severity.eq_ignore_ascii_case("Orange") => 70,
                 _ => continue,
@@ -291,7 +377,54 @@ impl TelemetryState {
             });
         }
 
-        // 5. Active Deep Space Network links (quiet mission-control pulse if otherwise calm)
+        // 5. Upcoming Orbital Launches within next 48 hours
+        for launch in self.launches.iter().take(4) {
+            let delta_h = (launch.net_utc - now).num_hours();
+            if (-2..=48).contains(&delta_h) {
+                let countdown = if delta_h > 0 {
+                    format!("T-{}h · {}", delta_h, launch.status_abbrev)
+                } else if delta_h == 0 {
+                    let mins = (launch.net_utc - now).num_minutes();
+                    if mins >= 0 {
+                        format!("T-{}m · {}", mins, launch.status_abbrev)
+                    } else {
+                        format!("T+{}m · {}", -mins, launch.status_abbrev)
+                    }
+                } else {
+                    format!("T+{}h · {}", -delta_h, launch.status_abbrev)
+                };
+                alerts.push(TickerAlert {
+                    severity_rank: if (0..=6).contains(&delta_h) { 75 } else { 58 },
+                    badge: "LAUNCH".to_string(),
+                    headline: launch.name.clone(),
+                    detail: format!("{countdown} · {}", launch.pad_name),
+                    source: "LAUNCHLIB".to_string(),
+                    time_utc: launch.net_utc,
+                    target: SelectedTarget::OrbitalLaunch(launch.id.clone()),
+                    lat_deg: launch.lat_deg,
+                    lon_deg: launch.lon_deg,
+                });
+            }
+        }
+
+        // 6. Recent NOAA SWPC Space Weather Alerts (focuses ISS/Polar)
+        if let Some(sw) = self.swpc_alerts.first() {
+            if (now - sw.issue_utc).num_hours() <= 36 {
+                alerts.push(TickerAlert {
+                    severity_rank: sw.severity_rank,
+                    badge: "SWPC".to_string(),
+                    headline: sw.title.clone(),
+                    detail: sw.detail.chars().take(44).collect(),
+                    source: "NOAA-SWPC".to_string(),
+                    time_utc: sw.issue_utc,
+                    target: SelectedTarget::Satellite(ISS_NORAD_ID),
+                    lat_deg: 68.0,
+                    lon_deg: 0.0,
+                });
+            }
+        }
+
+        // 7. Active Deep Space Network link
         if let Some(dsn) = self.dsn_links.first() {
             alerts.push(TickerAlert {
                 severity_rank: 40,
@@ -299,7 +432,7 @@ impl TelemetryState {
                 headline: format!("{} ↔ {}", dsn.station_name, dsn.spacecraft),
                 detail: format!("{} {}", dsn.dish_name, dsn.activity),
                 source: "NASA-DSN".to_string(),
-                time_utc: Utc::now(),
+                time_utc: now,
                 target: SelectedTarget::DsnDish(dsn.dish_name.clone()),
                 lat_deg: dsn.station_lat,
                 lon_deg: dsn.station_lon,
@@ -311,7 +444,7 @@ impl TelemetryState {
                 .cmp(&a.severity_rank)
                 .then_with(|| b.time_utc.cmp(&a.time_utc))
         });
-        alerts.truncate(12);
+        alerts.truncate(16);
         alerts
     }
 }
@@ -324,45 +457,75 @@ impl Default for TelemetryState {
 
 pub type SharedTelemetry = Arc<Mutex<TelemetryState>>;
 
+fn bump_generation(state: &SharedTelemetry) -> (Arc<AtomicU64>, u64) {
+    let gen_arc = state
+        .lock()
+        .map(|g| Arc::clone(&g.feed_generation))
+        .unwrap_or_else(|_| Arc::new(AtomicU64::new(0)));
+    let my_gen = gen_arc.fetch_add(1, Ordering::SeqCst) + 1;
+    (gen_arc, my_gen)
+}
+
+fn is_active_gen(gen_arc: &AtomicU64, my_gen: u64) -> bool {
+    gen_arc.load(Ordering::Relaxed) == my_gen
+}
+
+fn prune_stale_ships(ships: &mut HashMap<u64, Ship>) {
+    let cutoff = Utc::now() - chrono::Duration::minutes(25);
+    ships.retain(|_, v| v.updated_utc > cutoff);
+}
+
 /// Launch live background API tasks on Native Desktop (tokio multi-thread runtime).
+/// Automatically cancels any previous feed generation when restarted with new keys/relay.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
     let cfg = config.clone();
+    let (gen_arc, my_gen) = bump_generation(&state);
     std::thread::Builder::new()
-        .name("terra-telemetry".into())
+        .name(format!("terra-telemetry-{my_gen}"))
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(3)
                 .enable_all()
                 .build()
                 .expect("tokio telemetry runtime");
-            rt.block_on(native_feed_supervisor(state, cfg));
+            rt.block_on(native_feed_supervisor(state, cfg, gen_arc, my_gen));
         })
         .expect("spawn telemetry thread");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
+async fn native_feed_supervisor(
+    state: SharedTelemetry,
+    cfg: AppConfig,
+    gen_arc: Arc<AtomicU64>,
+    my_gen: u64,
+) {
     let client = reqwest::Client::builder()
-        .user_agent("TERRA-MCTL/0.2 (Real-Time Planetary Observatory; contact=terra-mctl)")
+        .user_agent("TERRA-MCTL/0.2 (+https://github.com/terra-mctl; planetary-observatory)")
         .timeout(std::time::Duration::from_secs(18))
         .gzip(true)
         .build()
         .expect("reqwest client");
 
-    let relay_url = cfg.relay_url.clone();
+    let relay_url = cfg.relay_url.clone().filter(|s| !s.trim().is_empty());
 
-    // 1. Satellites (CelesTrak OMM/GP -> SGP4)
+    // 1. Satellites (CelesTrak GP/OMM -> SGP4, polite 2-hour cadence per CelesTrak policy)
     {
         let client = client.clone();
         let state = state.clone();
         let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
-            loop {
+            while is_active_gen(&gen_arc, my_gen) {
+                let mut rate_limited = false;
                 for &(group, cat) in satellites::CELESTRAK_GROUPS {
+                    if !is_active_gen(&gen_arc, my_gen) {
+                        return;
+                    }
                     let url = satellites::celestrak_url(group, relay.as_deref());
-                    if let Ok(resp) = client.get(&url).send().await {
-                        if resp.status().is_success() {
+                    match client.get(&url).header("Accept", "application/json").send().await {
+                        Ok(resp) if resp.status().is_success() => {
                             if let Ok(body) = resp.text().await {
                                 let parsed = satellites::parse_celestrak_json(&body, cat);
                                 if !parsed.is_empty() {
@@ -376,49 +539,153 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                                 }
                             }
                         }
+                        Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            if code == 403 || code == 429 {
+                                rate_limited = true;
+                            }
+                            if let Ok(mut g) = state.lock() {
+                                g.sat_meta.mark_http_error(code, "CelesTrak");
+                            }
+                            if rate_limited {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.sat_meta.mark_net_error(format!("CelesTrak: {e}"));
+                            }
+                        }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
+                let wait_secs = if rate_limited { 1800 } else { 7200 };
+                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
             }
         });
     }
 
-    // 2. NOAA SWPC OVATION Live Aurora (360x181) + Planetary Kp Index
+    // 2. NOAA SWPC Space Weather Suite (Solar Wind, IMF Mag, GOES X-Ray, R/S/G Scales, OVATION Aurora, Kp, Alerts)
     {
         let client = client.clone();
         let state = state.clone();
+        let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
-            loop {
-                let mut kp = 1.0f32;
-                if let Ok(resp) = client.get(space_weather::kp_index_url()).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(body) = resp.text().await {
-                            if let Some(v) = space_weather::parse_kp_index(&body) {
-                                kp = v;
+            let mut cycle = 0u64;
+            while is_active_gen(&gen_arc, my_gen) {
+                // Fast tiny telemetry every 3 min: Solar Wind, IMF Bz, GOES X-Ray, NOAA Scales
+                let wind_speed = match client.get(space_weather::solar_wind_speed_url()).send().await {
+                    Ok(r) if r.status().is_success() => r
+                        .text()
+                        .await
+                        .ok()
+                        .and_then(|b| space_weather::parse_solar_wind_speed(&b)),
+                    _ => None,
+                };
+                let wind_mag = match client.get(space_weather::solar_wind_mag_url()).send().await {
+                    Ok(r) if r.status().is_success() => r
+                        .text()
+                        .await
+                        .ok()
+                        .and_then(|b| space_weather::parse_solar_wind_mag(&b)),
+                    _ => None,
+                };
+                let xray = match client.get(space_weather::xray_flares_url()).send().await {
+                    Ok(r) if r.status().is_success() => r
+                        .text()
+                        .await
+                        .ok()
+                        .and_then(|b| space_weather::parse_xray_flares_latest(&b)),
+                    _ => None,
+                };
+                let scales = match client.get(space_weather::noaa_scales_url()).send().await {
+                    Ok(r) if r.status().is_success() => r
+                        .text()
+                        .await
+                        .ok()
+                        .and_then(|b| space_weather::parse_noaa_scales(&b)),
+                    _ => None,
+                };
+                if wind_speed.is_some() || wind_mag.is_some() || xray.is_some() || scales.is_some() {
+                    if let Ok(mut g) = state.lock() {
+                        if let Some(spd) = wind_speed {
+                            g.space_weather.solar_wind_kms = Some(spd);
+                        }
+                        if let Some((bt, bz)) = wind_mag {
+                            g.space_weather.imf_bt_nt = Some(bt);
+                            g.space_weather.imf_bz_nt = Some(bz);
+                        }
+                        if let Some((cur, max_c, sat)) = xray {
+                            g.space_weather.xray_class = cur;
+                            g.space_weather.xray_max_class = max_c;
+                            g.space_weather.goes_sat = sat;
+                        }
+                        if let Some((r, rt, s, st, gs, gt)) = scales {
+                            g.space_weather.r_scale = r;
+                            g.space_weather.r_text = rt;
+                            g.space_weather.s_scale = s;
+                            g.space_weather.s_text = st;
+                            g.space_weather.g_scale = gs;
+                            g.space_weather.g_text = gt;
+                        }
+                        g.space_weather.updated_utc = Some(Utc::now());
+                        g.swpc_meta.mark_live("NOAA-SWPC");
+                    }
+                }
+
+                // OVATION Aurora + Planetary Kp + SWPC Alerts (every 3-6 min)
+                if cycle % 2 == 0 {
+                    let mut kp = state.lock().map(|g| g.aurora.kp_index).unwrap_or(1.0);
+                    if let Ok(resp) = client.get(space_weather::kp_index_url()).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                if let Some(v) = space_weather::parse_kp_index(&body) {
+                                    kp = v;
+                                }
                             }
                         }
                     }
-                }
-                if let Ok(resp) = client.get(space_weather::ovation_aurora_url()).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(body) = resp.text().await {
-                            let prev_v = state.lock().map(|g| g.aurora.version).unwrap_or(0);
-                            if let Some(grid) =
-                                space_weather::parse_ovation_aurora(&body, prev_v, kp)
-                            {
+                    match client.get(space_weather::ovation_aurora_url()).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(body) = resp.text().await {
+                                let prev_v = state.lock().map(|g| g.aurora.version).unwrap_or(0);
+                                if let Some(grid) =
+                                    space_weather::parse_ovation_aurora(&body, prev_v, kp)
+                                {
+                                    if let Ok(mut g) = state.lock() {
+                                        g.aurora = grid;
+                                        g.aurora_meta.mark_live("NOAA-OVATION");
+                                    }
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.aurora_meta.mark_http_error(resp.status().as_u16(), "NOAA-OVATION");
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.aurora_meta.mark_net_error(format!("NOAA-OVATION: {e}"));
+                            }
+                        }
+                    }
+
+                    if let Ok(resp) = client.get(space_weather::swpc_alerts_url()).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                let alerts = space_weather::parse_swpc_alerts(&body);
                                 if let Ok(mut g) = state.lock() {
-                                    g.aurora = grid;
-                                    g.aurora_meta.status = FeedStatus::Live;
-                                    g.aurora_meta.source = "NOAA-OVATION".to_string();
-                                    g.aurora_meta.last_updated = Some(Utc::now());
-                                    g.aurora_meta.last_error = None;
+                                    g.swpc_alerts = alerts;
+                                    g.ticker_dirty = true;
                                 }
                             }
                         }
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+
+                cycle = cycle.wrapping_add(1);
+                tokio::time::sleep(std::time::Duration::from_secs(180)).await;
             }
         });
     }
@@ -427,18 +694,28 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
     {
         let client = client.clone();
         let state = state.clone();
+        let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
-            loop {
-                if let Ok(resp) = client.get(space_weather::nasa_dsn_url()).send().await {
-                    if resp.status().is_success() {
+            while is_active_gen(&gen_arc, my_gen) {
+                match client.get(space_weather::nasa_dsn_url()).send().await {
+                    Ok(resp) if resp.status().is_success() => {
                         if let Ok(body) = resp.text().await {
                             let links = space_weather::parse_nasa_dsn_xml(&body);
                             if let Ok(mut g) = state.lock() {
                                 g.dsn_links = links;
-                                g.dsn_meta.status = FeedStatus::Live;
-                                g.dsn_meta.source = "NASA-DSN-NOW".to_string();
-                                g.dsn_meta.last_updated = Some(Utc::now());
+                                g.dsn_meta.mark_live("NASA-DSN-NOW");
+                                g.ticker_dirty = true;
                             }
+                        }
+                    }
+                    Ok(resp) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.dsn_meta.mark_http_error(resp.status().as_u16(), "NASA-DSN");
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.dsn_meta.mark_net_error(format!("NASA-DSN: {e}"));
                         }
                     }
                 }
@@ -447,11 +724,53 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
         });
     }
 
-    // 4. Aircraft ADS-B (OpenSky + ADSB.lol)
+    // 3b. Launch Library 2 Upcoming Orbital Rocket Launches (polite 30-min cadence = 2 req/hr vs 15 req/hr free limit)
     {
         let client = client.clone();
         let state = state.clone();
         let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            while is_active_gen(&gen_arc, my_gen) {
+                let url = space_weather::launches_upcoming_url(relay.as_deref());
+                let mut wait_secs = 1800u64;
+                match client.get(&url).header("Accept", "application/json").send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(body) = resp.text().await {
+                            let launches = space_weather::parse_launch_library_upcoming(&body);
+                            if let Ok(mut g) = state.lock() {
+                                g.launches = launches;
+                                g.launch_meta.mark_live("LAUNCHLIB-2");
+                                g.ticker_dirty = true;
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        if code == 429 {
+                            wait_secs = 3600;
+                        }
+                        if let Ok(mut g) = state.lock() {
+                            g.launch_meta.mark_http_error(code, "LaunchLib2");
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.launch_meta.mark_net_error(format!("LaunchLib2: {e}"));
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+            }
+        });
+    }
+
+    // 4. Aircraft ADS-B (OpenSky 45s polite + 5-min 429 cooldown, ADSB.lol 20s multi-hub)
+    {
+        let client = client.clone();
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
             let hubs: &[(f64, f64)] = &[
                 (51.47, -0.45),
@@ -462,23 +781,42 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                 (1.36, 103.99),
             ];
             let mut hub_idx = 0usize;
-            loop {
+            let mut opensky_cooldown_until = std::time::Instant::now();
+            let mut last_opensky_fetch: Option<std::time::Instant> = None;
+
+            while is_active_gen(&gen_arc, my_gen) {
                 let mut combined: HashMap<String, Aircraft> = HashMap::new();
                 let mut source_label = String::new();
                 let mut got_opensky = false;
+                let now_inst = std::time::Instant::now();
 
-                if let Ok(resp) = client.get(aircraft::opensky_url(relay.as_deref())).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(body) = resp.text().await {
-                            let parsed = aircraft::parse_opensky_states(&body);
-                            if !parsed.is_empty() {
-                                got_opensky = true;
-                                source_label = "OPENSKY".to_string();
-                                for ac in parsed {
-                                    combined.insert(ac.icao24.clone(), ac);
+                let should_poll_opensky = now_inst >= opensky_cooldown_until
+                    && last_opensky_fetch.map_or(true, |t| t.elapsed().as_secs() >= 45);
+
+                if should_poll_opensky {
+                    last_opensky_fetch = Some(now_inst);
+                    match client.get(aircraft::opensky_url(relay.as_deref())).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(body) = resp.text().await {
+                                let parsed = aircraft::parse_opensky_states(&body);
+                                if !parsed.is_empty() {
+                                    got_opensky = true;
+                                    source_label = "OPENSKY".to_string();
+                                    for ac in parsed {
+                                        combined.insert(ac.icao24.clone(), ac);
+                                    }
                                 }
                             }
                         }
+                        Ok(resp) if resp.status().as_u16() == 429 => {
+                            opensky_cooldown_until =
+                                now_inst + std::time::Duration::from_secs(300);
+                            if let Ok(mut g) = state.lock() {
+                                g.air_meta.last_error =
+                                    Some("OpenSky HTTP 429; using ADSB.lol for 5m".to_string());
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
@@ -491,8 +829,14 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                     vec![
                         (aircraft::adsblol_ladd_url(relay.as_deref()), "ADSB.LOL"),
                         (aircraft::adsblol_mil_url(relay.as_deref()), "ADSB.LOL-MIL"),
-                        (aircraft::adsblol_point_url(hlat, hlon, 250, relay.as_deref()), "ADSB.LOL"),
-                        (aircraft::adsblol_point_url(hlat2, hlon2, 250, relay.as_deref()), "ADSB.LOL"),
+                        (
+                            aircraft::adsblol_point_url(hlat, hlon, 250, relay.as_deref()),
+                            "ADSB.LOL",
+                        ),
+                        (
+                            aircraft::adsblol_point_url(hlat2, hlon2, 250, relay.as_deref()),
+                            "ADSB.LOL",
+                        ),
                     ]
                 };
 
@@ -524,46 +868,59 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                             }
                         }
                         g.aircraft = combined.into_values().collect();
-                        g.air_meta.status = FeedStatus::Live;
-                        g.air_meta.source = source_label;
-                        g.air_meta.last_updated = Some(Utc::now());
+                        g.air_meta.mark_live(source_label);
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
             }
         });
     }
 
-    // 5a. Ships AIS (Digitraffic Finland zero-key REST)
+    // 5a. Ships AIS (Digitraffic Finland zero-key REST, 60s cadence + stale pruning)
     {
         let client = client.clone();
         let state = state.clone();
         let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
-            loop {
+            while is_active_gen(&gen_arc, my_gen) {
                 let url = ships::digitraffic_url(relay.as_deref());
-                if let Ok(resp) = client
+                match client
                     .get(&url)
                     .header("Digitraffic-User", "TERRA-MCTL/0.2")
                     .header("Accept", "application/json")
                     .send()
                     .await
                 {
-                    if resp.status().is_success() {
+                    Ok(resp) if resp.status().is_success() => {
                         if let Ok(body) = resp.text().await {
                             let parsed = ships::parse_digitraffic_ais(&body);
                             if !parsed.is_empty() {
                                 if let Ok(mut g) = state.lock() {
+                                    prune_stale_ships(&mut g.ships);
                                     for s in parsed {
                                         g.ships.insert(s.mmsi, s);
                                     }
-                                    g.ship_meta.status = FeedStatus::Live;
-                                    if !g.ship_meta.source.contains("OPENWATERS") {
-                                        g.ship_meta.source = "DIGITRAFFIC-AIS".to_string();
-                                    }
-                                    g.ship_meta.last_updated = Some(Utc::now());
+                                    let src = if g.ship_meta.source.contains("AISSTREAM")
+                                        || g.ship_meta.source.contains("OPENWATERS")
+                                    {
+                                        g.ship_meta.source.clone()
+                                    } else {
+                                        "DIGITRAFFIC-AIS".to_string()
+                                    };
+                                    g.ship_meta.mark_live(src);
                                 }
                             }
+                        }
+                    }
+                    Ok(resp) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.ship_meta.mark_http_error(resp.status().as_u16(), "Digitraffic");
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.ship_meta.mark_net_error(format!("Digitraffic: {e}"));
                         }
                     }
                 }
@@ -572,9 +929,10 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
         });
     }
 
-    // 5b. Ships AIS (Open Waters AIS WebSocket — works anonymously with zero key, or upgraded with token!)
+    // 5b. Ships AIS (Open Waters AIS WebSocket — works anonymously, expanded globally with token)
     {
         let state = state.clone();
+        let gen_arc = gen_arc.clone();
         let ow_key = cfg
             .openwaters_api_key
             .clone()
@@ -589,52 +947,152 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
             } else {
                 "wss://ais.openwaters.io/v1/stream".to_string()
             };
+            let mut backoff_secs = 5u64;
 
-            loop {
+            while is_active_gen(&gen_arc, my_gen) {
                 if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&ws_url).await {
                     let sub = ocean::openwaters_subscribe_json(ow_key.is_some());
                     if ws.send(Message::Text(sub.into())).await.is_ok() {
-                        while let Some(Ok(msg)) = ws.next().await {
-                            let txt = match msg {
-                                Message::Text(t) => Some(t.to_string()),
-                                Message::Binary(b) => String::from_utf8(b.to_vec()).ok(),
-                                _ => None,
-                            };
-                            if let Some(s) = txt {
-                                if let Some(ship) = ocean::parse_openwaters_ais_message(&s) {
-                                    if let Ok(mut g) = state.lock() {
-                                        if g.ships.len() > 15_000 {
-                                            let cutoff = Utc::now() - chrono::Duration::minutes(20);
-                                            g.ships.retain(|_, v| v.updated_utc > cutoff);
+                        backoff_secs = 5;
+                        while is_active_gen(&gen_arc, my_gen) {
+                            let next_msg = tokio::time::timeout(
+                                std::time::Duration::from_secs(45),
+                                ws.next(),
+                            )
+                            .await;
+                            match next_msg {
+                                Ok(Some(Ok(msg))) => {
+                                    let txt = match msg {
+                                        Message::Text(t) => Some(t.to_string()),
+                                        Message::Binary(b) => String::from_utf8(b.to_vec()).ok(),
+                                        Message::Ping(p) => {
+                                            let _ = ws.send(Message::Pong(p)).await;
+                                            None
                                         }
-                                        g.ships.insert(ship.mmsi, ship);
-                                        g.ship_meta.status = FeedStatus::Live;
-                                        g.ship_meta.source = "OPENWATERS+DIGITRAFFIC".to_string();
-                                        g.ship_meta.last_updated = Some(Utc::now());
+                                        Message::Close(_) => break,
+                                        _ => None,
+                                    };
+                                    if let Some(s) = txt {
+                                        if let Some(ship) = ocean::parse_openwaters_ais_message(&s) {
+                                            if let Ok(mut g) = state.lock() {
+                                                if g.ships.len() > 15_000 {
+                                                    prune_stale_ships(&mut g.ships);
+                                                }
+                                                g.ships.insert(ship.mmsi, ship);
+                                                let src = if g.ship_meta.source.contains("AISSTREAM") {
+                                                    "AISSTREAM+OPENWATERS".to_string()
+                                                } else {
+                                                    "OPENWATERS+DIGITRAFFIC".to_string()
+                                                };
+                                                g.ship_meta.mark_live(src);
+                                            }
+                                        }
                                     }
+                                }
+                                Ok(Some(Err(_))) | Ok(None) => break,
+                                Err(_) => {
+                                    // Idle timeout: verify generation and keep waiting
+                                    continue;
                                 }
                             }
                         }
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                if !is_active_gen(&gen_arc, my_gen) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(60);
             }
         });
     }
 
-    // 6. Ocean Science Fleet (NOAA NDBC 810 Buoys + 38 DART Tsunami Stations + Argovis Robotic Floats + IOOS Gliders)
+    // 5c. Ships AIS (AISStream.io Global Live WebSocket when AISSTREAM_API_KEY / --aisstream-key is provided)
+    if let Some(ais_key) = cfg
+        .aisstream_api_key
+        .clone()
+        .or_else(|| std::env::var("AISSTREAM_API_KEY").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let state = state.clone();
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+
+            let ws_url = "wss://stream.aisstream.io/v0/stream";
+            let sub_payload = ships::aisstream_subscription_json(&ais_key);
+            let mut backoff_secs = 5u64;
+
+            while is_active_gen(&gen_arc, my_gen) {
+                match tokio_tungstenite::connect_async(ws_url).await {
+                    Ok((mut ws, _)) => {
+                        if ws.send(Message::Text(sub_payload.clone().into())).await.is_ok() {
+                            backoff_secs = 5;
+                            while is_active_gen(&gen_arc, my_gen) {
+                                let next_msg = tokio::time::timeout(
+                                    std::time::Duration::from_secs(45),
+                                    ws.next(),
+                                )
+                                .await;
+                                match next_msg {
+                                    Ok(Some(Ok(msg))) => {
+                                        let txt = match msg {
+                                            Message::Text(t) => Some(t.to_string()),
+                                            Message::Binary(b) => String::from_utf8(b.to_vec()).ok(),
+                                            Message::Ping(p) => {
+                                                let _ = ws.send(Message::Pong(p)).await;
+                                                None
+                                            }
+                                            Message::Close(_) => break,
+                                            _ => None,
+                                        };
+                                        if let Some(s) = txt {
+                                            if let Some(ship) = ships::parse_aisstream_message(&s) {
+                                                if let Ok(mut g) = state.lock() {
+                                                    if g.ships.len() > 18_000 {
+                                                        prune_stale_ships(&mut g.ships);
+                                                    }
+                                                    g.ships.insert(ship.mmsi, ship);
+                                                    g.ship_meta.mark_live("AISSTREAM-GLOBAL");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(Some(Err(_))) | Ok(None) => break,
+                                    Err(_) => continue,
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.ship_meta.last_error = Some(format!("AISStream WS: {e}"));
+                        }
+                    }
+                }
+                if !is_active_gen(&gen_arc, my_gen) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+        });
+    }
+
+    // 6. Ocean Science Fleet (NOAA NDBC Buoys + DART Tsunami Stations + Argovis Argo Floats + IOOS Gliders, 10m cadence)
     {
         let client = client.clone();
         let state = state.clone();
         let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
         let argo_key = cfg
             .argovis_api_key
             .clone()
             .or_else(|| std::env::var("ARGOVIS_API_KEY").ok())
             .filter(|s| !s.trim().is_empty());
         tokio::spawn(async move {
-            loop {
-                // NDBC active stations + latest obs
+            while is_active_gen(&gen_arc, my_gen) {
                 let mut stations = Vec::new();
                 if let Ok(resp) = client
                     .get(ocean::ndbc_stations_url(relay.as_deref()))
@@ -648,14 +1106,20 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                     }
                 }
                 let mut obs = Vec::new();
-                if let Ok(resp) = client
-                    .get(ocean::ndbc_obs_url(relay.as_deref()))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
+                match client.get(ocean::ndbc_obs_url(relay.as_deref())).send().await {
+                    Ok(resp) if resp.status().is_success() => {
                         if let Ok(txt) = resp.text().await {
                             obs = ocean::parse_ndbc_latest_obs(&txt);
+                        }
+                    }
+                    Ok(resp) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.buoy_meta.mark_http_error(resp.status().as_u16(), "NDBC");
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.buoy_meta.mark_net_error(format!("NDBC: {e}"));
                         }
                     }
                 }
@@ -663,9 +1127,7 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                 if !merged.is_empty() {
                     if let Ok(mut g) = state.lock() {
                         g.buoys = merged;
-                        g.buoy_meta.status = FeedStatus::Live;
-                        g.buoy_meta.source = "NOAA-NDBC+DART".to_string();
-                        g.buoy_meta.last_updated = Some(Utc::now());
+                        g.buoy_meta.mark_live("NOAA-NDBC+DART");
                     }
                 }
 
@@ -674,18 +1136,26 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                 if let Some(ref k) = argo_key {
                     argo_req = argo_req.header("x-argokey", k);
                 }
-                if let Ok(resp) = argo_req.send().await {
-                    if resp.status().is_success() {
+                match argo_req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
                         if let Ok(body) = resp.text().await {
                             let floats = ocean::parse_argovis_minimal(&body);
                             if !floats.is_empty() {
                                 if let Ok(mut g) = state.lock() {
                                     g.argo_floats = floats;
-                                    g.argo_meta.status = FeedStatus::Live;
-                                    g.argo_meta.source = "ARGOVIS-ARGO".to_string();
-                                    g.argo_meta.last_updated = Some(Utc::now());
+                                    g.argo_meta.mark_live("ARGOVIS-ARGO");
                                 }
                             }
+                        }
+                    }
+                    Ok(resp) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.argo_meta.mark_http_error(resp.status().as_u16(), "Argovis");
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.argo_meta.mark_net_error(format!("Argovis: {e}"));
                         }
                     }
                 }
@@ -709,11 +1179,12 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
         });
     }
 
-    // 7. Earth Events, Seismic, Severe Weather, Internet Outages & GPS Jamming
+    // 7. Earth Events, Seismic, Severe Weather, NHC Cyclones, NOAA Tsunamis, Outages & GPSJam
     {
         let client = client.clone();
         let state = state.clone();
         let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
         let firms_key = cfg
             .nasa_firms_key
             .clone()
@@ -732,44 +1203,64 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
 
         tokio::spawn(async move {
             let mut cycle = 0u64;
-            loop {
-                // USGS Earthquakes (24h)
-                if let Ok(resp) = client.get(events::usgs_quakes_url()).send().await {
-                    if resp.status().is_success() {
+            while is_active_gen(&gen_arc, my_gen) {
+                // USGS Earthquakes (every 60s)
+                match client.get(events::usgs_quakes_url()).send().await {
+                    Ok(resp) if resp.status().is_success() => {
                         if let Ok(body) = resp.text().await {
                             let quakes = events::parse_usgs_earthquakes(&body);
                             if let Ok(mut g) = state.lock() {
                                 g.earthquakes = quakes;
-                                g.quake_meta.status = FeedStatus::Live;
-                                g.quake_meta.source = "USGS-24H".to_string();
-                                g.quake_meta.last_updated = Some(Utc::now());
+                                g.quake_meta.mark_live("USGS-24H");
+                                g.ticker_dirty = true;
                             }
+                        }
+                    }
+                    Ok(resp) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.quake_meta.mark_http_error(resp.status().as_u16(), "USGS");
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = state.lock() {
+                            g.quake_meta.mark_net_error(format!("USGS: {e}"));
                         }
                     }
                 }
 
-                // NOAA NWS Extreme/Severe Alerts (with polygons)
-                if let Ok(resp) = client
-                    .get(events::nws_alerts_url())
-                    .header("Accept", "application/geo+json")
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(body) = resp.text().await {
-                            let warnings = events::parse_nws_alerts(&body);
+                // NOAA NWS Extreme/Severe Alerts (every 2 min)
+                if cycle % 2 == 0 {
+                    match client
+                        .get(events::nws_alerts_url())
+                        .header("Accept", "application/geo+json")
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(body) = resp.text().await {
+                                let warnings = events::parse_nws_alerts(&body);
+                                if let Ok(mut g) = state.lock() {
+                                    g.weather_warnings = warnings;
+                                    g.weather_meta.mark_live("NOAA-NWS");
+                                    g.ticker_dirty = true;
+                                }
+                            }
+                        }
+                        Ok(resp) => {
                             if let Ok(mut g) = state.lock() {
-                                g.weather_warnings = warnings;
-                                g.weather_meta.status = FeedStatus::Live;
-                                g.weather_meta.source = "NOAA-NWS".to_string();
-                                g.weather_meta.last_updated = Some(Utc::now());
+                                g.weather_meta.mark_http_error(resp.status().as_u16(), "NOAA-NWS");
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.weather_meta.mark_net_error(format!("NOAA-NWS: {e}"));
                             }
                         }
                     }
                 }
 
-                // Global Disasters: NASA EONET + USGS Volcanoes + GDACS + optional FIRMS/ACLED (every 5 min)
-                if cycle % 3 == 0 {
+                // Global Disasters: USGS Volcanoes + NASA EONET + GDACS + NOAA NHC Cyclones + NOAA Tsunamis + FIRMS/ACLED (every 5 min)
+                if cycle % 5 == 0 {
                     let mut all_events = Vec::new();
                     if let Ok(resp) = client.get(events::usgs_volcanoes_url()).send().await {
                         if resp.status().is_success() {
@@ -785,68 +1276,132 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                             }
                         }
                     }
-                    if let Ok(resp) = client.get(events::gdacs_url()).send().await {
+                    if let Ok(resp) = client.get(events::gdacs_url(relay.as_deref())).send().await {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
                                 all_events.extend(events::parse_gdacs_geojson(&body));
                             }
                         }
                     }
-                    if let Some(ref fk) = firms_key {
-                        if let Ok(resp) = client.get(events::nasa_firms_url(fk)).send().await {
-                            if resp.status().is_success() {
-                                if let Ok(body) = resp.text().await {
-                                    all_events.extend(events::parse_nasa_firms_csv(&body));
-                                }
-                            }
-                        }
-                    }
-                    if let (Some(ref ak), Some(ref em)) = (&acled_key, &acled_email) {
-                        if let Ok(resp) = client.get(events::acled_url(ak, em)).send().await {
-                            if resp.status().is_success() {
-                                if let Ok(body) = resp.text().await {
-                                    all_events.extend(events::parse_acled_json(&body));
-                                }
-                            }
-                        }
-                    }
-                    if !all_events.is_empty() {
-                        if let Ok(mut g) = state.lock() {
-                            g.global_events = all_events;
-                            g.events_meta.status = FeedStatus::Live;
-                            g.events_meta.source = "EONET+GDACS+USGS".to_string();
-                            g.events_meta.last_updated = Some(Utc::now());
-                        }
-                    }
-
-                    // Georgia Tech IODA Internet Outages
                     if let Ok(resp) = client
-                        .get(events::ioda_outages_url(Utc::now()))
+                        .get(events::nhc_storms_url(relay.as_deref()))
                         .send()
                         .await
                     {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
+                                all_events.extend(events::parse_nhc_current_storms(&body));
+                            }
+                        }
+                    }
+                    if let Ok(resp) = client
+                        .get(events::tsunami_ntwc_url(relay.as_deref()))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                all_events.extend(events::parse_tsunami_atom_xml(&body, "NTWC"));
+                            }
+                        }
+                    }
+                    if let Ok(resp) = client
+                        .get(events::tsunami_ptwc_url(relay.as_deref()))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                all_events.extend(events::parse_tsunami_atom_xml(&body, "PTWC"));
+                            }
+                        }
+                    }
+                    if cycle % 10 == 0 {
+                        if let Some(ref fk) = firms_key {
+                            if let Ok(resp) = client
+                                .get(events::nasa_firms_url(fk, relay.as_deref()))
+                                .send()
+                                .await
+                            {
+                                if resp.status().is_success() {
+                                    if let Ok(body) = resp.text().await {
+                                        all_events.extend(events::parse_nasa_firms_csv(&body));
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(ref ak), Some(ref em)) = (&acled_key, &acled_email) {
+                            if let Ok(resp) = client
+                                .get(events::acled_url(ak, em, relay.as_deref()))
+                                .send()
+                                .await
+                            {
+                                if resp.status().is_success() {
+                                    if let Ok(body) = resp.text().await {
+                                        all_events.extend(events::parse_acled_json(&body));
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Ok(g) = state.lock() {
+                        // Preserve FIRMS/ACLED events between 10-min refreshes
+                        for prev in &g.global_events {
+                            if matches!(
+                                prev.category,
+                                DisasterKind::ThermalHotspot
+                                    | DisasterKind::Conflict
+                                    | DisasterKind::Explosion
+                            ) {
+                                all_events.push(prev.clone());
+                            }
+                        }
+                    }
+
+                    if !all_events.is_empty() {
+                        if let Ok(mut g) = state.lock() {
+                            g.global_events = all_events;
+                            g.events_meta.mark_live("EONET+GDACS+NOAA");
+                            g.ticker_dirty = true;
+                        }
+                    }
+
+                    // Georgia Tech IODA Internet Outages (5m)
+                    match client
+                        .get(events::ioda_outages_url(Utc::now(), relay.as_deref()))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            if let Ok(body) = resp.text().await {
                                 let outages = events::parse_ioda_outages(&body);
                                 if let Ok(mut g) = state.lock() {
                                     g.internet_outages = outages;
-                                    g.outage_meta.status = FeedStatus::Live;
-                                    g.outage_meta.source = "IODA-GATECH".to_string();
-                                    g.outage_meta.last_updated = Some(Utc::now());
+                                    g.outage_meta.mark_live("IODA-GATECH");
+                                    g.ticker_dirty = true;
                                 }
+                            }
+                        }
+                        Ok(resp) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.outage_meta.mark_http_error(resp.status().as_u16(), "IODA");
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.outage_meta.mark_net_error(format!("IODA: {e}"));
                             }
                         }
                     }
                 }
 
                 // GPSJam GNSS Electronic Warfare Interference (hourly)
-                if cycle % 30 == 0 {
-                    if let Ok(resp) = client
+                if cycle % 60 == 0 {
+                    match client
                         .get(events::gpsjam_manifest_url(relay.as_deref()))
                         .send()
                         .await
                     {
-                        if resp.status().is_success() {
+                        Ok(resp) if resp.status().is_success() => {
                             if let Ok(manifest) = resp.text().await {
                                 if let Some(latest_date) =
                                     events::parse_gpsjam_manifest_latest(&manifest)
@@ -859,13 +1414,485 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                                                 let zones = events::parse_gpsjam_h3_csv(&csv);
                                                 if let Ok(mut g) = state.lock() {
                                                     g.gps_jam_zones = zones;
-                                                    g.gpsjam_meta.status = FeedStatus::Live;
-                                                    g.gpsjam_meta.source =
-                                                        format!("GPSJAM-{latest_date}");
-                                                    g.gpsjam_meta.last_updated = Some(Utc::now());
+                                                    g.gpsjam_meta
+                                                        .mark_live(format!("GPSJAM-{latest_date}"));
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.gpsjam_meta.mark_http_error(resp.status().as_u16(), "GPSJam");
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.gpsjam_meta.mark_net_error(format!("GPSJam: {e}"));
+                            }
+                        }
+                    }
+                }
+
+                cycle = cycle.wrapping_add(1);
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+    }
+
+    // 8. Real-Time Lightning (Blitzortung LZW WebSocket with ws1/ws7/ws8 failover & backoff)
+    {
+        let state = state.clone();
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+
+            const WS_URLS: &[&str] = &[
+                "wss://ws1.blitzortung.org/",
+                "wss://ws7.blitzortung.org/",
+                "wss://ws8.blitzortung.org/",
+            ];
+            let mut url_idx = 0usize;
+            let mut backoff_secs = 5u64;
+
+            while is_active_gen(&gen_arc, my_gen) {
+                let ws_url = WS_URLS[url_idx % WS_URLS.len()];
+                if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url).await {
+                    if ws.send(Message::Text("{\"a\":111}".into())).await.is_ok() {
+                        backoff_secs = 5;
+                        if let Ok(mut g) = state.lock() {
+                            g.lightning_meta.mark_live("BLITZORTUNG-WS");
+                        }
+                        while is_active_gen(&gen_arc, my_gen) {
+                            let next_msg = tokio::time::timeout(
+                                std::time::Duration::from_secs(30),
+                                ws.next(),
+                            )
+                            .await;
+                            match next_msg {
+                                Ok(Some(Ok(Message::Text(encoded)))) => {
+                                    let decoded = space_weather::decompress_blitzortung_lzw(&encoded);
+                                    let now_sec =
+                                        state.lock().map(|g| g.elapsed_sec).unwrap_or(0.0);
+                                    if let Some(strike) =
+                                        space_weather::parse_blitzortung_json(&decoded, now_sec)
+                                    {
+                                        if let Ok(mut g) = state.lock() {
+                                            g.prune_expired_lightning();
+                                            g.lightning.push_back(strike);
+                                            while g.lightning.len() > 220 {
+                                                g.lightning.pop_front();
+                                            }
+                                            g.lightning_meta.mark_live("BLITZORTUNG-WS");
+                                        }
+                                    }
+                                }
+                                Ok(Some(Ok(Message::Ping(p)))) => {
+                                    let _ = ws.send(Message::Pong(p)).await;
+                                }
+                                Ok(Some(Ok(Message::Close(_))))
+                                | Ok(Some(Err(_)))
+                                | Ok(None) => break,
+                                _ => continue,
+                            }
+                        }
+                    }
+                }
+                url_idx = url_idx.wrapping_add(1);
+                if !is_active_gen(&gen_arc, my_gen) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(45);
+            }
+        });
+    }
+
+    // Keep tokio runtime alive until superseded by a newer feed generation
+    while is_active_gen(&gen_arc, my_gen) {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// WASM Browser & Wallpaper Engine Web live feed launcher:
+/// Uses CORS-native feeds directly + live browser WebSockets (Open Waters, AISStream, Blitzortung) +
+/// optional local `terra-relay` for non-CORS endpoints (OpenSky, ADSB.lol, Digitraffic, NDBC, NHC,
+/// Tsunami, IODA, GDACS, GPSJam, LaunchLib2, FIRMS, ACLED).
+#[cfg(target_arch = "wasm32")]
+pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
+    use wasm_bindgen_futures::spawn_local;
+
+    let (gen_arc, my_gen) = bump_generation(&state);
+    let relay_url = config.relay_url.clone().filter(|s| !s.trim().is_empty());
+    let ow_key = config.openwaters_api_key.clone().filter(|s| !s.trim().is_empty());
+    let ais_key = config.aisstream_api_key.clone().filter(|s| !s.trim().is_empty());
+    let firms_key = config.nasa_firms_key.clone().filter(|s| !s.trim().is_empty());
+    let acled_key = config.acled_api_key.clone().filter(|s| !s.trim().is_empty());
+    let acled_email = config.acled_email.clone().filter(|s| !s.trim().is_empty());
+    let argo_key = config.argovis_api_key.clone().filter(|s| !s.trim().is_empty());
+
+    // 1. Satellites (CelesTrak via relay or direct, polite 2h cadence)
+    {
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            while is_active_gen(&gen_arc, my_gen) {
+                for &(group, cat) in satellites::CELESTRAK_GROUPS {
+                    if !is_active_gen(&gen_arc, my_gen) {
+                        return;
+                    }
+                    let url = satellites::celestrak_url(group, relay.as_deref());
+                    match wasm_fetch_text(&url, &[]).await {
+                        Ok(text) => {
+                            let parsed = satellites::parse_celestrak_json(&text, cat);
+                            if !parsed.is_empty() {
+                                if let Ok(mut g) = state.lock() {
+                                    merge_satellites(&mut g.satellites, parsed);
+                                    g.sat_meta.status = FeedStatus::Propagated;
+                                    g.sat_meta.source = "CELESTRAK+SGP4".to_string();
+                                    g.sat_meta.last_updated = Some(Utc::now());
+                                    g.sat_meta.last_error = None;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.sat_meta.mark_net_error(format!("CelesTrak: {e}"));
+                            }
+                        }
+                    }
+                    gloo_timers::future::TimeoutFuture::new(500).await;
+                }
+                gloo_timers::future::TimeoutFuture::new(7_200_000).await;
+            }
+        });
+    }
+
+    // 2. NOAA SWPC Space Weather Suite + NASA DSN (all CORS *!)
+    {
+        let state = state.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            let mut cycle = 0u64;
+            while is_active_gen(&gen_arc, my_gen) {
+                // NASA DSN every 30s
+                if let Ok(xml) = wasm_fetch_text(&space_weather::nasa_dsn_url(), &[]).await {
+                    let links = space_weather::parse_nasa_dsn_xml(&xml);
+                    if let Ok(mut g) = state.lock() {
+                        g.dsn_links = links;
+                        g.dsn_meta.mark_live("NASA-DSN-NOW");
+                        g.ticker_dirty = true;
+                    }
+                }
+
+                // Solar Wind, IMF Mag, X-Ray, Scales every 3 min
+                if cycle % 6 == 0 {
+                    let wind_spd = wasm_fetch_text(&space_weather::solar_wind_speed_url(), &[])
+                        .await
+                        .ok()
+                        .and_then(|t| space_weather::parse_solar_wind_speed(&t));
+                    let wind_mag = wasm_fetch_text(&space_weather::solar_wind_mag_url(), &[])
+                        .await
+                        .ok()
+                        .and_then(|t| space_weather::parse_solar_wind_mag(&t));
+                    let xray = wasm_fetch_text(&space_weather::xray_flares_url(), &[])
+                        .await
+                        .ok()
+                        .and_then(|t| space_weather::parse_xray_flares_latest(&t));
+                    let scales = wasm_fetch_text(&space_weather::noaa_scales_url(), &[])
+                        .await
+                        .ok()
+                        .and_then(|t| space_weather::parse_noaa_scales(&t));
+                    if wind_spd.is_some() || wind_mag.is_some() || xray.is_some() || scales.is_some()
+                    {
+                        if let Ok(mut g) = state.lock() {
+                            if let Some(s) = wind_spd {
+                                g.space_weather.solar_wind_kms = Some(s);
+                            }
+                            if let Some((bt, bz)) = wind_mag {
+                                g.space_weather.imf_bt_nt = Some(bt);
+                                g.space_weather.imf_bz_nt = Some(bz);
+                            }
+                            if let Some((cur, max_c, sat)) = xray {
+                                g.space_weather.xray_class = cur;
+                                g.space_weather.xray_max_class = max_c;
+                                g.space_weather.goes_sat = sat;
+                            }
+                            if let Some((r, rt, s, st, gs, gt)) = scales {
+                                g.space_weather.r_scale = r;
+                                g.space_weather.r_text = rt;
+                                g.space_weather.s_scale = s;
+                                g.space_weather.s_text = st;
+                                g.space_weather.g_scale = gs;
+                                g.space_weather.g_text = gt;
+                            }
+                            g.space_weather.updated_utc = Some(Utc::now());
+                            g.swpc_meta.mark_live("NOAA-SWPC");
+                        }
+                    }
+                }
+
+                // OVATION Aurora + Kp + SWPC Alerts every 5 min
+                if cycle % 10 == 0 {
+                    let mut kp = state.lock().map(|g| g.aurora.kp_index).unwrap_or(1.0);
+                    if let Ok(txt) = wasm_fetch_text(&space_weather::kp_index_url(), &[]).await {
+                        if let Some(v) = space_weather::parse_kp_index(&txt) {
+                            kp = v;
+                        }
+                    }
+                    if let Ok(txt) =
+                        wasm_fetch_text(&space_weather::ovation_aurora_url(), &[]).await
+                    {
+                        let prev_v = state.lock().map(|g| g.aurora.version).unwrap_or(0);
+                        if let Some(grid) = space_weather::parse_ovation_aurora(&txt, prev_v, kp) {
+                            if let Ok(mut g) = state.lock() {
+                                g.aurora = grid;
+                                g.aurora_meta.mark_live("NOAA-OVATION");
+                            }
+                        }
+                    }
+                    if let Ok(txt) = wasm_fetch_text(&space_weather::swpc_alerts_url(), &[]).await {
+                        let alerts = space_weather::parse_swpc_alerts(&txt);
+                        if let Ok(mut g) = state.lock() {
+                            g.swpc_alerts = alerts;
+                            g.ticker_dirty = true;
+                        }
+                    }
+                }
+
+                cycle = cycle.wrapping_add(1);
+                gloo_timers::future::TimeoutFuture::new(30_000).await;
+            }
+        });
+    }
+
+    // 3. Earth, Ocean, Disasters, Aviation, Ships & EW (CORS-* direct + relay-backed full parity)
+    {
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            let mut cycle = 0u64;
+            while is_active_gen(&gen_arc, my_gen) {
+                // USGS Earthquakes (60s)
+                if let Ok(txt) = wasm_fetch_text(&events::usgs_quakes_url(), &[]).await {
+                    let quakes = events::parse_usgs_earthquakes(&txt);
+                    if let Ok(mut g) = state.lock() {
+                        g.earthquakes = quakes;
+                        g.quake_meta.mark_live("USGS-24H");
+                        g.ticker_dirty = true;
+                    }
+                }
+
+                // NOAA NWS Severe Alerts (CORS *, every 2 min)
+                if cycle % 2 == 0 {
+                    if let Ok(txt) = wasm_fetch_text(
+                        &events::nws_alerts_url(),
+                        &[("Accept", "application/geo+json")],
+                    )
+                    .await
+                    {
+                        let warnings = events::parse_nws_alerts(&txt);
+                        if let Ok(mut g) = state.lock() {
+                            g.weather_warnings = warnings;
+                            g.weather_meta.mark_live("NOAA-NWS");
+                            g.ticker_dirty = true;
+                        }
+                    }
+                }
+
+                // Relay-backed Aviation & Digitraffic Ships every 60s
+                if let Some(ref r) = relay {
+                    if let Ok(ac_txt) =
+                        wasm_fetch_text(&aircraft::opensky_url(Some(r)), &[]).await
+                    {
+                        let acs = aircraft::parse_opensky_states(&ac_txt);
+                        if !acs.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                g.aircraft = acs;
+                                g.air_meta.mark_live("OPENSKY");
+                            }
+                        }
+                    } else if let Ok(mil_txt) =
+                        wasm_fetch_text(&aircraft::adsblol_mil_url(Some(r)), &[]).await
+                    {
+                        let acs = aircraft::parse_adsblol_v2(&mil_txt, "ADSB.LOL-MIL");
+                        if !acs.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                g.aircraft = acs;
+                                g.air_meta.mark_live("ADSB.LOL");
+                            }
+                        }
+                    }
+                    if let Ok(ship_txt) =
+                        wasm_fetch_text(&ships::digitraffic_url(Some(r)), &[]).await
+                    {
+                        let parsed = ships::parse_digitraffic_ais(&ship_txt);
+                        if !parsed.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                prune_stale_ships(&mut g.ships);
+                                for s in parsed {
+                                    g.ships.insert(s.mmsi, s);
+                                }
+                                g.ship_meta.mark_live("DIGITRAFFIC-AIS");
+                            }
+                        }
+                    }
+                }
+
+                // Disasters, Tsunamis, NHC, IODA, Optional FIRMS/ACLED (every 5 min)
+                if cycle % 5 == 0 {
+                    let mut evs = Vec::new();
+                    if let Ok(txt) = wasm_fetch_text(&events::usgs_volcanoes_url(), &[]).await {
+                        evs.extend(events::parse_usgs_volcanoes(&txt));
+                    }
+                    if let Ok(txt) = wasm_fetch_text(&events::nasa_eonet_url(), &[]).await {
+                        evs.extend(events::parse_nasa_eonet(&txt));
+                    }
+                    if let Some(ref r) = relay {
+                        if let Ok(txt) = wasm_fetch_text(&events::gdacs_url(Some(r)), &[]).await {
+                            evs.extend(events::parse_gdacs_geojson(&txt));
+                        }
+                        if let Ok(txt) =
+                            wasm_fetch_text(&events::nhc_storms_url(Some(r)), &[]).await
+                        {
+                            evs.extend(events::parse_nhc_current_storms(&txt));
+                        }
+                        if let Ok(txt) =
+                            wasm_fetch_text(&events::tsunami_ntwc_url(Some(r)), &[]).await
+                        {
+                            evs.extend(events::parse_tsunami_atom_xml(&txt, "NTWC"));
+                        }
+                        if let Ok(txt) =
+                            wasm_fetch_text(&events::tsunami_ptwc_url(Some(r)), &[]).await
+                        {
+                            evs.extend(events::parse_tsunami_atom_xml(&txt, "PTWC"));
+                        }
+                        if let Ok(txt) =
+                            wasm_fetch_text(&events::ioda_outages_url(Utc::now(), Some(r)), &[])
+                                .await
+                        {
+                            let outages = events::parse_ioda_outages(&txt);
+                            if let Ok(mut g) = state.lock() {
+                                g.internet_outages = outages;
+                                g.outage_meta.mark_live("IODA-GATECH");
+                                g.ticker_dirty = true;
+                            }
+                        }
+                    }
+                    if let Some(ref fk) = firms_key {
+                        if let Ok(txt) =
+                            wasm_fetch_text(&events::nasa_firms_url(fk, relay.as_deref()), &[])
+                                .await
+                        {
+                            evs.extend(events::parse_nasa_firms_csv(&txt));
+                        }
+                    }
+                    if let (Some(ref ak), Some(ref em)) = (&acled_key, &acled_email) {
+                        if let Ok(txt) =
+                            wasm_fetch_text(&events::acled_url(ak, em, relay.as_deref()), &[]).await
+                        {
+                            evs.extend(events::parse_acled_json(&txt));
+                        }
+                    }
+                    if !evs.is_empty() {
+                        if let Ok(mut g) = state.lock() {
+                            g.global_events = evs;
+                            g.events_meta.mark_live("EONET+USGS+NOAA");
+                            g.ticker_dirty = true;
+                        }
+                    }
+                }
+
+                // Ocean Science (every 10 min)
+                if cycle % 10 == 0 {
+                    let argo_hdrs: Vec<(&str, &str)> = argo_key
+                        .as_deref()
+                        .map(|k| vec![("x-argokey", k)])
+                        .unwrap_or_default();
+                    if let Ok(txt) =
+                        wasm_fetch_text(&ocean::argovis_url(Utc::now()), &argo_hdrs).await
+                    {
+                        let floats = ocean::parse_argovis_minimal(&txt);
+                        if !floats.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                g.argo_floats = floats;
+                                g.argo_meta.mark_live("ARGOVIS-ARGO");
+                            }
+                        }
+                    }
+                    if let Ok(txt) = wasm_fetch_text(&ocean::ioos_gliders_url(Utc::now()), &[]).await
+                    {
+                        let gliders = ocean::parse_ioos_gliders_json(&txt);
+                        if !gliders.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                g.gliders = gliders;
+                            }
+                        }
+                    }
+                    if let Some(ref r) = relay {
+                        if let Ok(obs_txt) =
+                            wasm_fetch_text(&ocean::ndbc_obs_url(Some(r)), &[]).await
+                        {
+                            let obs = ocean::parse_ndbc_latest_obs(&obs_txt);
+                            let st = if let Ok(xml) =
+                                wasm_fetch_text(&ocean::ndbc_stations_url(Some(r)), &[]).await
+                            {
+                                ocean::parse_ndbc_activestations_xml(&xml)
+                            } else {
+                                Vec::new()
+                            };
+                            let merged = ocean::merge_buoys(obs, st);
+                            if !merged.is_empty() {
+                                if let Ok(mut g) = state.lock() {
+                                    g.buoys = merged;
+                                    g.buoy_meta.mark_live("NOAA-NDBC+DART");
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Launch Library 2 (every 30 min via relay)
+                if cycle % 30 == 0 {
+                    if let Some(ref r) = relay {
+                        if let Ok(txt) =
+                            wasm_fetch_text(&space_weather::launches_upcoming_url(Some(r)), &[])
+                                .await
+                        {
+                            let launches = space_weather::parse_launch_library_upcoming(&txt);
+                            if let Ok(mut g) = state.lock() {
+                                g.launches = launches;
+                                g.launch_meta.mark_live("LAUNCHLIB-2");
+                                g.ticker_dirty = true;
+                            }
+                        }
+                    }
+                }
+
+                // GPSJam EW Zones (every 60 min via relay)
+                if cycle % 60 == 0 {
+                    if let Some(ref r) = relay {
+                        if let Ok(manifest) =
+                            wasm_fetch_text(&events::gpsjam_manifest_url(Some(r)), &[]).await
+                        {
+                            if let Some(latest_date) =
+                                events::parse_gpsjam_manifest_latest(&manifest)
+                            {
+                                if let Ok(csv) = wasm_fetch_text(
+                                    &events::gpsjam_day_url(&latest_date, Some(r)),
+                                    &[],
+                                )
+                                .await
+                                {
+                                    let zones = events::parse_gpsjam_h3_csv(&csv);
+                                    if let Ok(mut g) = state.lock() {
+                                        g.gps_jam_zones = zones;
+                                        g.gpsjam_meta.mark_live(format!("GPSJAM-{latest_date}"));
                                     }
                                 }
                             }
@@ -874,244 +1901,188 @@ async fn native_feed_supervisor(state: SharedTelemetry, cfg: AppConfig) {
                 }
 
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(90)).await;
-            }
-        });
-    }
-
-    // 8. Real-Time Lightning (Blitzortung LZW WebSocket)
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            use futures_util::{SinkExt, StreamExt};
-            use tokio_tungstenite::tungstenite::Message;
-
-            loop {
-                if let Ok((mut ws, _)) =
-                    tokio_tungstenite::connect_async("wss://ws1.blitzortung.org/").await
-                {
-                    if ws.send(Message::Text("{\"a\":111}".into())).await.is_ok() {
-                        if let Ok(mut g) = state.lock() {
-                            g.lightning_meta.status = FeedStatus::Live;
-                            g.lightning_meta.source = "BLITZORTUNG-WS".to_string();
-                        }
-                        while let Some(Ok(msg)) = ws.next().await {
-                            if let Message::Text(encoded) = msg {
-                                let decoded = space_weather::decompress_blitzortung_lzw(&encoded);
-                                let now_sec = state.lock().map(|g| g.elapsed_sec).unwrap_or(0.0);
-                                if let Some(strike) =
-                                    space_weather::parse_blitzortung_json(&decoded, now_sec)
-                                {
-                                    if let Ok(mut g) = state.lock() {
-                                        g.lightning.push_back(strike);
-                                        while g.lightning.len() > 220 {
-                                            g.lightning.pop_front();
-                                        }
-                                        g.lightning_meta.status = FeedStatus::Live;
-                                        g.lightning_meta.last_updated = Some(Utc::now());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-            }
-        });
-    }
-
-    futures_util::future::pending::<()>().await;
-}
-
-/// WASM Browser & Wallpaper Engine Web live feed launcher (uses CORS-native feeds + optional terra-relay).
-#[cfg(target_arch = "wasm32")]
-pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
-    use wasm_bindgen_futures::spawn_local;
-
-    let relay_url = config.relay_url.clone();
-
-    // 1. Satellites (CelesTrak CORS *)
-    {
-        let state = state.clone();
-        let relay = relay_url.clone();
-        spawn_local(async move {
-            loop {
-                for &(group, cat) in satellites::CELESTRAK_GROUPS {
-                    let url = satellites::celestrak_url(group, relay.as_deref());
-                    if let Ok(text) = wasm_fetch_text(&url).await {
-                        let parsed = satellites::parse_celestrak_json(&text, cat);
-                        if !parsed.is_empty() {
-                            if let Ok(mut g) = state.lock() {
-                                merge_satellites(&mut g.satellites, parsed);
-                                g.sat_meta.status = FeedStatus::Propagated;
-                                g.sat_meta.source = "CELESTRAK+SGP4".to_string();
-                                g.sat_meta.last_updated = Some(Utc::now());
-                            }
-                        }
-                    }
-                    gloo_timers::future::TimeoutFuture::new(300).await;
-                }
-                gloo_timers::future::TimeoutFuture::new(1_800_000).await;
-            }
-        });
-    }
-
-    // 2. NOAA OVATION Aurora + Kp + NASA DSN (all CORS *!)
-    {
-        let state = state.clone();
-        spawn_local(async move {
-            loop {
-                let mut kp = 1.0f32;
-                if let Ok(txt) = wasm_fetch_text(&space_weather::kp_index_url()).await {
-                    if let Some(v) = space_weather::parse_kp_index(&txt) {
-                        kp = v;
-                    }
-                }
-                if let Ok(txt) = wasm_fetch_text(&space_weather::ovation_aurora_url()).await {
-                    let prev_v = state.lock().map(|g| g.aurora.version).unwrap_or(0);
-                    if let Some(grid) = space_weather::parse_ovation_aurora(&txt, prev_v, kp) {
-                        if let Ok(mut g) = state.lock() {
-                            g.aurora = grid;
-                            g.aurora_meta.status = FeedStatus::Live;
-                            g.aurora_meta.source = "NOAA-OVATION".to_string();
-                            g.aurora_meta.last_updated = Some(Utc::now());
-                        }
-                    }
-                }
-                if let Ok(xml) = wasm_fetch_text(&space_weather::nasa_dsn_url()).await {
-                    let links = space_weather::parse_nasa_dsn_xml(&xml);
-                    if let Ok(mut g) = state.lock() {
-                        g.dsn_links = links;
-                        g.dsn_meta.status = FeedStatus::Live;
-                        g.dsn_meta.source = "NASA-DSN-NOW".to_string();
-                        g.dsn_meta.last_updated = Some(Utc::now());
-                    }
-                }
                 gloo_timers::future::TimeoutFuture::new(60_000).await;
             }
         });
     }
 
-    // 3. Earth, Ocean & Outage CORS-* feeds (USGS, EONET, GDACS, NWS, Argovis, IOOS Gliders, IODA)
+    // 4. WASM Live WebSockets: Open Waters AIS + Optional AISStream.io + Blitzortung Lightning (or relay poll)
     {
-        let state = state.clone();
-        let relay = relay_url.clone();
-        spawn_local(async move {
-            loop {
-                if let Ok(txt) = wasm_fetch_text(&events::usgs_quakes_url()).await {
-                    let quakes = events::parse_usgs_earthquakes(&txt);
-                    if let Ok(mut g) = state.lock() {
-                        g.earthquakes = quakes;
-                        g.quake_meta.status = FeedStatus::Live;
-                        g.quake_meta.source = "USGS-24H".to_string();
-                        g.quake_meta.last_updated = Some(Utc::now());
+        let ow_url = if let Some(ref k) = ow_key {
+            format!("wss://ais.openwaters.io/v1/stream?token={k}")
+        } else {
+            "wss://ais.openwaters.io/v1/stream".to_string()
+        };
+        let ow_sub = ocean::openwaters_subscribe_json(ow_key.is_some());
+        let st_ow = state.clone();
+        let gen_ow = gen_arc.clone();
+        wasm_spawn_ws(ow_url, ow_sub, gen_ow, my_gen, move |txt| {
+            if let Some(ship) = ocean::parse_openwaters_ais_message(&txt) {
+                if let Ok(mut g) = st_ow.lock() {
+                    if g.ships.len() > 15_000 {
+                        prune_stale_ships(&mut g.ships);
                     }
+                    g.ships.insert(ship.mmsi, ship);
+                    g.ship_meta.mark_live("OPENWATERS-WS");
                 }
-                if let Ok(txt) = wasm_fetch_text(&ocean::argovis_url(Utc::now())).await {
-                    let floats = ocean::parse_argovis_minimal(&txt);
-                    if !floats.is_empty() {
-                        if let Ok(mut g) = state.lock() {
-                            g.argo_floats = floats;
-                            g.argo_meta.status = FeedStatus::Live;
-                            g.argo_meta.source = "ARGOVIS-ARGO".to_string();
-                            g.argo_meta.last_updated = Some(Utc::now());
-                        }
-                    }
-                }
-                if let Ok(txt) = wasm_fetch_text(&ocean::ioos_gliders_url(Utc::now())).await {
-                    let gliders = ocean::parse_ioos_gliders_json(&txt);
-                    if !gliders.is_empty() {
-                        if let Ok(mut g) = state.lock() {
-                            g.gliders = gliders;
-                        }
-                    }
-                }
-                let mut evs = Vec::new();
-                if let Ok(txt) = wasm_fetch_text(&events::usgs_volcanoes_url()).await {
-                    evs.extend(events::parse_usgs_volcanoes(&txt));
-                }
-                if let Ok(txt) = wasm_fetch_text(&events::nasa_eonet_url()).await {
-                    evs.extend(events::parse_nasa_eonet(&txt));
-                }
-                if let Ok(txt) = wasm_fetch_text(&events::gdacs_url()).await {
-                    evs.extend(events::parse_gdacs_geojson(&txt));
-                }
-                if !evs.is_empty() {
-                    if let Ok(mut g) = state.lock() {
-                        g.global_events = evs;
-                        g.events_meta.status = FeedStatus::Live;
-                        g.events_meta.source = "EONET+GDACS+USGS".to_string();
-                        g.events_meta.last_updated = Some(Utc::now());
-                    }
-                }
-                if let Ok(txt) = wasm_fetch_text(&events::ioda_outages_url(Utc::now())).await {
-                    let outages = events::parse_ioda_outages(&txt);
-                    if let Ok(mut g) = state.lock() {
-                        g.internet_outages = outages;
-                        g.outage_meta.status = FeedStatus::Live;
-                        g.outage_meta.source = "IODA-GATECH".to_string();
-                        g.outage_meta.last_updated = Some(Utc::now());
-                    }
-                }
-                if let Some(ref r) = relay {
-                    if let Ok(obs_txt) = wasm_fetch_text(&ocean::ndbc_obs_url(Some(r))).await {
-                        let obs = ocean::parse_ndbc_latest_obs(&obs_txt);
-                        let st = if let Ok(xml) =
-                            wasm_fetch_text(&ocean::ndbc_stations_url(Some(r))).await
-                        {
-                            ocean::parse_ndbc_activestations_xml(&xml)
-                        } else {
-                            Vec::new()
-                        };
-                        let merged = ocean::merge_buoys(obs, st);
-                        if !merged.is_empty() {
-                            if let Ok(mut g) = state.lock() {
-                                g.buoys = merged;
-                                g.buoy_meta.status = FeedStatus::Live;
-                                g.buoy_meta.source = "NOAA-NDBC+DART".to_string();
-                                g.buoy_meta.last_updated = Some(Utc::now());
-                            }
-                        }
-                    }
-                    if let Ok(ac_txt) = wasm_fetch_text(&aircraft::opensky_url(Some(r))).await {
-                        let acs = aircraft::parse_opensky_states(&ac_txt);
-                        if !acs.is_empty() {
-                            if let Ok(mut g) = state.lock() {
-                                g.aircraft = acs;
-                                g.air_meta.status = FeedStatus::Live;
-                                g.air_meta.source = "OPENSKY".to_string();
-                                g.air_meta.last_updated = Some(Utc::now());
-                            }
-                        }
-                    }
-                    if let Ok(ship_txt) = wasm_fetch_text(&ships::digitraffic_url(Some(r))).await {
-                        let ships = ships::parse_digitraffic_ais(&ship_txt);
-                        if !ships.is_empty() {
-                            if let Ok(mut g) = state.lock() {
-                                for s in ships {
-                                    g.ships.insert(s.mmsi, s);
-                                }
-                                g.ship_meta.status = FeedStatus::Live;
-                                g.ship_meta.source = "DIGITRAFFIC-AIS".to_string();
-                                g.ship_meta.last_updated = Some(Utc::now());
-                            }
-                        }
-                    }
-                }
-                gloo_timers::future::TimeoutFuture::new(120_000).await;
             }
         });
+    }
+
+    if let Some(k) = ais_key {
+        let sub = ships::aisstream_subscription_json(&k);
+        let st_ais = state.clone();
+        let gen_ais = gen_arc.clone();
+        wasm_spawn_ws(
+            "wss://stream.aisstream.io/v0/stream".to_string(),
+            sub,
+            gen_ais,
+            my_gen,
+            move |txt| {
+                if let Some(ship) = ships::parse_aisstream_message(&txt) {
+                    if let Ok(mut g) = st_ais.lock() {
+                        if g.ships.len() > 18_000 {
+                            prune_stale_ships(&mut g.ships);
+                        }
+                        g.ships.insert(ship.mmsi, ship);
+                        g.ship_meta.mark_live("AISSTREAM-GLOBAL");
+                    }
+                }
+            },
+        );
+    }
+
+    if let Some(r) = relay_url {
+        // Poll local relay's live Blitzortung lightning buffer every 2s
+        let state = state.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            let mut last_seen_id = 0u64;
+            let url = format!("{}/api/lightning/recent", r.trim_end_matches('/'));
+            while is_active_gen(&gen_arc, my_gen) {
+                if let Ok(txt) = wasm_fetch_text(&url, &[]).await {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        if let Some(arr) = val.get("strikes").and_then(|v| v.as_array()) {
+                            if let Ok(mut g) = state.lock() {
+                                g.prune_expired_lightning();
+                                let now_sec = g.elapsed_sec;
+                                for item in arr {
+                                    let id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                                    if id <= last_seen_id {
+                                        continue;
+                                    }
+                                    last_seen_id = id;
+                                    if let (Some(lat), Some(lon)) = (
+                                        item.get("lat").and_then(|v| v.as_f64()),
+                                        item.get("lon").and_then(|v| v.as_f64()),
+                                    ) {
+                                        g.lightning.push_back(LightningStrike {
+                                            id,
+                                            lat_deg: lat,
+                                            lon_deg: lon,
+                                            received_sec: now_sec,
+                                            obs_utc: Utc::now(),
+                                        });
+                                    }
+                                }
+                                while g.lightning.len() > 220 {
+                                    g.lightning.pop_front();
+                                }
+                                g.lightning_meta.mark_live("BLITZORTUNG-RELAY");
+                            }
+                        }
+                    }
+                }
+                gloo_timers::future::TimeoutFuture::new(2_000).await;
+            }
+        });
+    } else {
+        // Direct browser WebSocket to Blitzortung when running standalone without relay
+        let st_lt = state.clone();
+        let gen_lt = gen_arc.clone();
+        wasm_spawn_ws(
+            "wss://ws1.blitzortung.org/".to_string(),
+            "{\"a\":111}".to_string(),
+            gen_lt,
+            my_gen,
+            move |encoded| {
+                let decoded = space_weather::decompress_blitzortung_lzw(&encoded);
+                let now_sec = st_lt.lock().map(|g| g.elapsed_sec).unwrap_or(0.0);
+                if let Some(strike) = space_weather::parse_blitzortung_json(&decoded, now_sec) {
+                    if let Ok(mut g) = st_lt.lock() {
+                        g.prune_expired_lightning();
+                        g.lightning.push_back(strike);
+                        while g.lightning.len() > 220 {
+                            g.lightning.pop_front();
+                        }
+                        g.lightning_meta.mark_live("BLITZORTUNG-WS");
+                    }
+                }
+            },
+        );
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn wasm_fetch_text(url: &str) -> Result<String, String> {
+fn wasm_spawn_ws<F>(
+    url: String,
+    subscribe_msg: String,
+    gen_arc: Arc<AtomicU64>,
+    my_gen: u64,
+    on_text: F,
+) where
+    F: Fn(String) + 'static,
+{
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+
+    let Ok(ws) = web_sys::WebSocket::new(&url) else {
+        return;
+    };
+    let ws_open = ws.clone();
+    let sub_clone = subscribe_msg;
+    let gen_open = gen_arc.clone();
+    let onopen = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        if !is_active_gen(&gen_open, my_gen) {
+            let _ = ws_open.close();
+            return;
+        }
+        let _ = ws_open.send_with_str(&sub_clone);
+    });
+    ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+    onopen.forget();
+
+    let ws_msg = ws.clone();
+    let gen_msg = gen_arc;
+    let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+        if !is_active_gen(&gen_msg, my_gen) {
+            let _ = ws_msg.close();
+            return;
+        }
+        if let Some(txt) = e.data().as_string() {
+            on_text(txt);
+        }
+    });
+    ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+    onmessage.forget();
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn wasm_fetch_text(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
     let opts = web_sys::RequestInit::new();
     opts.set_method("GET");
     opts.set_mode(web_sys::RequestMode::Cors);
+
+    if !headers.is_empty() {
+        let hdrs = web_sys::Headers::new().map_err(|e| format!("{e:?}"))?;
+        for &(k, v) in headers {
+            let _ = hdrs.set(k, v);
+        }
+        opts.set_headers(&hdrs);
+    }
 
     let req = web_sys::Request::new_with_str_and_init(url, &opts)
         .map_err(|e| format!("{e:?}"))?;

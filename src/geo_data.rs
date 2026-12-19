@@ -56,6 +56,8 @@ pub struct LandingStation {
     pub lat: f64,
     pub lon: f64,
     pub is_ixp: bool,
+    pub pos_globe: [f32; 3],
+    pub pos_flat: [f32; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -473,6 +475,8 @@ fn build_landing_stations(bytes: &[u8]) -> Vec<LandingStation> {
             lat,
             lon,
             is_ixp: true,
+            pos_globe: geodetic_to_world_vec3(lat, lon, 4_400.0).to_array(),
+            pos_flat: geodetic_to_flat_vec2(lat, lon).to_array(),
         });
     }
 
@@ -491,11 +495,15 @@ fn build_landing_stations(bytes: &[u8]) -> Vec<LandingStation> {
                     .and_then(|v| v.as_array())
                 {
                     if coords.len() >= 2 {
+                        let lon = coords[0].as_f64().unwrap_or(0.0);
+                        let lat = coords[1].as_f64().unwrap_or(0.0);
                         stations.push(LandingStation {
                             name,
-                            lon: coords[0].as_f64().unwrap_or(0.0),
-                            lat: coords[1].as_f64().unwrap_or(0.0),
+                            lon,
+                            lat,
                             is_ixp: false,
+                            pos_globe: geodetic_to_world_vec3(lat, lon, 4_400.0).to_array(),
+                            pos_flat: geodetic_to_flat_vec2(lat, lon).to_array(),
                         });
                     }
                 }

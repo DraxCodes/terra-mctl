@@ -44,6 +44,124 @@ impl WorldAnchor {
     }
 }
 
+/// Precomputed per-frame camera projection & ellipsoid-occlusion state.
+/// Built ONCE per frame via `PlanetCamera::frame(vw, vh)` to avoid recomputing
+/// `view_proj_mat4()` across 25,000+ entities, picking checks, and HUD callouts.
+#[derive(Debug, Clone, Copy)]
+pub struct CameraFrame {
+    pub vp: Mat4,
+    pub eye: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    eye_scaled: DVec3,
+    eye_c_term: f64,
+    pub morph: f32,
+    pub aspect: f32,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+}
+
+impl CameraFrame {
+    const INV_B: f64 = 1.0 / WGS84_B_NORM;
+    const OCCLUDE_R2: f64 = 0.9975 * 0.9975;
+
+    #[inline]
+    pub fn is_occluded_by_earth(&self, point: DVec3) -> bool {
+        if self.morph > 0.45 {
+            return false;
+        }
+        let p = DVec3::new(point.x, point.y * Self::INV_B, point.z);
+        let d = p - self.eye_scaled;
+        let a = d.length_squared();
+        if a < 1e-12 {
+            return false;
+        }
+        let b = 2.0 * self.eye_scaled.dot(d);
+        let disc = b * b - 4.0 * a * self.eye_c_term;
+        if disc <= 0.0 {
+            return false;
+        }
+        let sqrt_d = disc.sqrt();
+        let inv_2a = 0.5 / a;
+        let t1 = (-b - sqrt_d) * inv_2a;
+        let t2 = (-b + sqrt_d) * inv_2a;
+        (t1 > 0.001 && t1 < 0.992) || (t2 > 0.001 && t2 < 0.992)
+    }
+
+    #[inline]
+    pub fn project_to_screen(&self, pos_globe: Vec3, pos_flat: Vec2) -> Option<(Vec2, f32)> {
+        if self.morph < 0.45 && self.is_occluded_by_earth(pos_globe.as_dvec3()) {
+            return None;
+        }
+        let pos = if self.morph <= 0.0001 {
+            pos_globe
+        } else {
+            pos_globe.lerp(Vec3::new(pos_flat.x, pos_flat.y, 0.002), self.morph)
+        };
+        let clip = self.vp * pos.extend(1.0);
+        if clip.w <= 0.001 {
+            return None;
+        }
+        let inv_w = 1.0 / clip.w;
+        let ndc_x = clip.x * inv_w;
+        let ndc_y = clip.y * inv_w;
+        let ndc_z = clip.z * inv_w;
+        if ndc_x.abs() > 1.08 || ndc_y.abs() > 1.08 || ndc_z < 0.0 || ndc_z > 1.0 {
+            return None;
+        }
+        let sx = (ndc_x * 0.5 + 0.5) * self.viewport_w;
+        let sy = (1.0 - (ndc_y * 0.5 + 0.5)) * self.viewport_h;
+        Some((Vec2::new(sx, sy), ndc_z))
+    }
+
+    #[inline]
+    pub fn project_heading_rad(
+        &self,
+        lat_deg: f64,
+        lon_deg: f64,
+        heading_deg: f64,
+        pos_globe: Vec3,
+        pos_flat: Vec2,
+    ) -> f32 {
+        if self.morph > 0.75 {
+            return -(heading_deg as f32).to_radians();
+        }
+        let (east, north, _) = enu_basis(lat_deg, lon_deg);
+        let h_rad = heading_deg.to_radians();
+        let tangent = (north * h_rad.cos() + east * h_rad.sin()).as_vec3();
+        let p0 = if self.morph <= 0.0001 {
+            pos_globe
+        } else {
+            pos_globe.lerp(Vec3::new(pos_flat.x, pos_flat.y, 0.002), self.morph)
+        };
+        let p1 = if self.morph <= 0.0001 {
+            pos_globe + tangent * 0.015
+        } else {
+            (pos_globe + tangent * 0.015).lerp(
+                Vec3::new(
+                    pos_flat.x + (h_rad.sin() as f32) * 0.015,
+                    pos_flat.y + (h_rad.cos() as f32) * 0.015,
+                    0.002,
+                ),
+                self.morph,
+            )
+        };
+        let c0 = self.vp * p0.extend(1.0);
+        let c1 = self.vp * p1.extend(1.0);
+        if c0.w.abs() < 1e-4 || c1.w.abs() < 1e-4 {
+            return -(heading_deg as f32).to_radians();
+        }
+        let ndc0 = c0.truncate() / c0.w;
+        let ndc1 = c1.truncate() / c1.w;
+        let dx = (ndc1.x - ndc0.x) * self.aspect;
+        let dy = ndc1.y - ndc0.y;
+        if dx * dx + dy * dy < 1e-10 {
+            return -(heading_deg as f32).to_radians();
+        }
+        -dx.atan2(dy)
+    }
+}
+
 pub struct PlanetCamera {
     /// Center target latitude / longitude in degrees
     pub lat_deg: f64,
@@ -294,6 +412,26 @@ impl PlanetCamera {
         let up = right.cross(fwd).normalize();
 
         (vp, eye.as_vec3(), right.as_vec3(), up.as_vec3())
+    }
+
+    /// Precompute a reusable per-frame camera projection & occlusion handle.
+    pub fn frame(&self, viewport_w: f32, viewport_h: f32) -> CameraFrame {
+        let (vp, eye, right, up) = self.view_proj_mat4();
+        let eye_d = eye.as_dvec3();
+        let eye_scaled = DVec3::new(eye_d.x, eye_d.y * CameraFrame::INV_B, eye_d.z);
+        let eye_c_term = eye_scaled.length_squared() - CameraFrame::OCCLUDE_R2;
+        CameraFrame {
+            vp,
+            eye,
+            right,
+            up,
+            eye_scaled,
+            eye_c_term,
+            morph: self.morph,
+            aspect: self.aspect as f32,
+            viewport_w,
+            viewport_h,
+        }
     }
 
     /// Exact ray-vs-WGS-84-ellipsoid occlusion check: returns `true` if `point` is occluded by Earth from `eye`.

@@ -80,6 +80,49 @@ pub struct LightningStrike {
     pub obs_utc: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SpaceWeatherSummary {
+    pub solar_wind_kms: Option<f32>,
+    pub imf_bt_nt: Option<f32>,
+    pub imf_bz_nt: Option<f32>,
+    pub xray_class: String,
+    pub xray_max_class: String,
+    pub goes_sat: Option<u32>,
+    pub r_scale: u8,
+    pub s_scale: u8,
+    pub g_scale: u8,
+    pub r_text: String,
+    pub s_text: String,
+    pub g_text: String,
+    pub updated_utc: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpaceWeatherAlert {
+    pub product_id: String,
+    pub title: String,
+    pub detail: String,
+    pub issue_utc: DateTime<Utc>,
+    pub severity_rank: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct OrbitalLaunch {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub status_abbrev: String,
+    pub status_name: String,
+    pub net_utc: DateTime<Utc>,
+    pub pad_name: String,
+    pub location_name: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub orbit_abbrev: String,
+    pub mission_desc: String,
+    pub url: String,
+}
+
 /// Parse NOAA SWPC OVATION Aurora JSON (`ovation_aurora_latest.json`) into a strict
 /// 360×181 equirectangular probability grid without normalizing against frame max.
 pub fn parse_ovation_aurora(json: &str, prev_version: u64, kp_index: f32) -> Option<AuroraGrid> {
@@ -541,6 +584,327 @@ pub fn nasa_dsn_url() -> String {
     "https://eyes.nasa.gov/dsn/data/dsn.xml".to_string()
 }
 
+pub fn solar_wind_speed_url() -> String {
+    "https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json".to_string()
+}
+
+pub fn solar_wind_mag_url() -> String {
+    "https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json".to_string()
+}
+
+pub fn xray_flares_url() -> String {
+    "https://services.swpc.noaa.gov/json/goes/primary/xray-flares-latest.json".to_string()
+}
+
+pub fn noaa_scales_url() -> String {
+    "https://services.swpc.noaa.gov/products/noaa-scales.json".to_string()
+}
+
+pub fn swpc_alerts_url() -> String {
+    "https://services.swpc.noaa.gov/products/alerts.json".to_string()
+}
+
+pub fn launches_upcoming_url(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/space/launches", r.trim_end_matches('/'))
+    } else {
+        "https://ll.thespacedevs.com/2.2.0/launch/upcoming/?limit=12".to_string()
+    }
+}
+
+fn parse_flexible_f32(v: &Value) -> Option<f32> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|x| x.is_finite())
+        .map(|x| x as f32)
+}
+
+fn parse_flexible_u8(v: &Value) -> Option<u8> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        .and_then(|n| u8::try_from(n).ok())
+}
+
+/// Parse NOAA SWPC `solar-wind-speed.json` (`[{"proton_speed": 408, ...}]` or `{"WindSpeed":"408"}`).
+pub fn parse_solar_wind_speed(json: &str) -> Option<f32> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let obj = root
+        .as_array()
+        .and_then(|a| a.last())
+        .unwrap_or(&root);
+    obj.get("proton_speed")
+        .or_else(|| obj.get("WindSpeed"))
+        .or_else(|| obj.get("speed"))
+        .and_then(parse_flexible_f32)
+}
+
+/// Parse NOAA SWPC `solar-wind-mag-field.json` -> `(Bt nT, Bz GSM nT)`.
+pub fn parse_solar_wind_mag(json: &str) -> Option<(f32, f32)> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let obj = root
+        .as_array()
+        .and_then(|a| a.last())
+        .unwrap_or(&root);
+    let bt = obj
+        .get("bt")
+        .or_else(|| obj.get("Bt"))
+        .and_then(parse_flexible_f32)?;
+    let bz = obj
+        .get("bz_gsm")
+        .or_else(|| obj.get("Bz"))
+        .and_then(parse_flexible_f32)?;
+    Some((bt, bz))
+}
+
+/// Parse NOAA SWPC GOES `xray-flares-latest.json` -> `(current_class, max_class, goes_satellite)`.
+pub fn parse_xray_flares_latest(json: &str) -> Option<(String, String, Option<u32>)> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let obj = root
+        .as_array()
+        .and_then(|a| a.last())
+        .unwrap_or(&root);
+    let current = obj
+        .get("current_class")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let max_cls = obj
+        .get("max_class")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let sat = obj
+        .get("satellite")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    Some((current, max_cls, sat))
+}
+
+/// Parse NOAA SWPC `noaa-scales.json` key `"0"` (current observed R / S / G scales).
+pub fn parse_noaa_scales(json: &str) -> Option<(u8, String, u8, String, u8, String)> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let cur = root.get("0")?;
+    let read_scale = |k: &str| -> (u8, String) {
+        let entry = cur.get(k);
+        let scale = entry
+            .and_then(|e| e.get("Scale"))
+            .and_then(parse_flexible_u8)
+            .unwrap_or(0);
+        let text = entry
+            .and_then(|e| e.get("Text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("none")
+            .to_string();
+        (scale, text)
+    };
+    let (r, rt) = read_scale("R");
+    let (s, st) = read_scale("S");
+    let (g, gt) = read_scale("G");
+    Some((r, rt, s, st, g, gt))
+}
+
+/// Parse NOAA SWPC `alerts.json`, returning up to 6 recent alerts/warnings/watches.
+pub fn parse_swpc_alerts(json: &str) -> Vec<SpaceWeatherAlert> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(items) = root.as_array() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in items.iter().take(12) {
+        let product_id = item
+            .get("product_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("SWPC")
+            .trim()
+            .to_string();
+        let raw_msg = item
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if raw_msg.trim().is_empty() {
+            continue;
+        }
+        let issue_utc = item
+            .get("issue_datetime")
+            .and_then(|v| v.as_str())
+            .and_then(|s| {
+                chrono::NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S%.f")
+                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(s.trim(), "%Y-%m-%d %H:%M:%S"))
+                    .ok()
+                    .map(|dt| dt.and_utc())
+            })
+            .unwrap_or_else(Utc::now);
+
+        // Extract the primary ALERT/WARNING/WATCH headline line from the SWPC bulletin
+        let mut title = String::new();
+        let mut detail = String::new();
+        for line in raw_msg.lines() {
+            let l = line.trim();
+            if l.is_empty()
+                || l.starts_with("Space Weather Message Code:")
+                || l.starts_with("Serial Number:")
+                || l.starts_with("Issue Time:")
+            {
+                continue;
+            }
+            if title.is_empty() {
+                title = l.to_string();
+            } else if detail.is_empty() && !l.starts_with("http") {
+                detail = l.to_string();
+                break;
+            }
+        }
+        if title.is_empty() {
+            continue;
+        }
+        let up = title.to_ascii_uppercase();
+        let severity_rank = if up.contains("EXTREME") || up.contains("X-CLASS") || up.contains("G5") || up.contains("G4") {
+            92
+        } else if up.contains("ALERT:") || up.contains("WARNING:") || up.contains("STORM") {
+            76
+        } else if up.contains("WATCH:") {
+            64
+        } else {
+            52
+        };
+
+        out.push(SpaceWeatherAlert {
+            product_id,
+            title,
+            detail,
+            issue_utc,
+            severity_rank,
+        });
+        if out.len() >= 6 {
+            break;
+        }
+    }
+    out
+}
+
+/// Parse Launch Library 2 `/2.2.0/launch/upcoming/` JSON into georeferenced `OrbitalLaunch` items.
+pub fn parse_launch_library_upcoming(json: &str) -> Vec<OrbitalLaunch> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(results) = root.get("results").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(results.len());
+    for item in results {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(pad) = item.get("pad") else {
+            continue;
+        };
+        let lat_deg = pad
+            .get("latitude")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()));
+        let lon_deg = pad
+            .get("longitude")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()));
+        let (Some(lat_deg), Some(lon_deg)) = (lat_deg, lon_deg) else {
+            continue;
+        };
+        if !lat_deg.is_finite()
+            || !lon_deg.is_finite()
+            || lat_deg.abs() > 90.0
+            || lon_deg.abs() > 180.0
+        {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Orbital Launch")
+            .trim()
+            .to_string();
+        let provider = item
+            .get("launch_service_provider")
+            .and_then(|p| p.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Spaceflight")
+            .trim()
+            .to_string();
+        let status_abbrev = item
+            .get("status")
+            .and_then(|s| s.get("abbrev"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("TBD")
+            .trim()
+            .to_string();
+        let status_name = item
+            .get("status")
+            .and_then(|s| s.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&status_abbrev)
+            .trim()
+            .to_string();
+        let net_utc = item
+            .get("net")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        let pad_name = pad
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Launch Pad")
+            .trim()
+            .to_string();
+        let location_name = pad
+            .get("location")
+            .and_then(|l| l.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let orbit_abbrev = item
+            .get("mission")
+            .and_then(|m| m.get("orbit"))
+            .and_then(|o| o.get("abbrev"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("ORBIT")
+            .trim()
+            .to_string();
+        let mission_desc = item
+            .get("mission")
+            .and_then(|m| m.get("description"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let url = pad
+            .get("wiki_url")
+            .or_else(|| item.get("url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        out.push(OrbitalLaunch {
+            id: id.to_string(),
+            name,
+            provider,
+            status_abbrev,
+            status_name,
+            net_utc,
+            pad_name,
+            location_name,
+            lat_deg,
+            lon_deg,
+            orbit_abbrev,
+            mission_desc,
+            url,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,5 +1024,44 @@ mod tests {
         assert!((strike.lat_deg - 48.1234).abs() < 1e-6);
         assert!((strike.lon_deg - 11.5678).abs() < 1e-6);
         assert!((strike.received_sec - 42.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_swpc_solar_wind_xray_scales_and_launches() {
+        assert_eq!(
+            parse_solar_wind_speed(r#"[{"proton_speed": 408, "time_tag": "2026-12-19T19:03:00Z"}]"#),
+            Some(408.0)
+        );
+        assert_eq!(
+            parse_solar_wind_mag(r#"[{"bt": 7, "bz_gsm": -4.5, "time_tag": "2026-12-19T19:04:00Z"}]"#),
+            Some((7.0, -4.5))
+        );
+        let (cur, max_c, sat) = parse_xray_flares_latest(
+            r#"[{"satellite": 18, "current_class": "M1.4", "max_class": "M2.1"}]"#,
+        )
+        .unwrap();
+        assert_eq!(cur, "M1.4");
+        assert_eq!(max_c, "M2.1");
+        assert_eq!(sat, Some(18));
+
+        let (r, _, s, _, g, gt) = parse_noaa_scales(
+            r#"{"0":{"R":{"Scale":"1","Text":"minor"},"S":{"Scale":"0","Text":"none"},"G":{"Scale":"2","Text":"moderate"}}}"#,
+        )
+        .unwrap();
+        assert_eq!((r, s, g), (1, 0, 2));
+        assert_eq!(gt, "moderate");
+
+        let alerts = parse_swpc_alerts(
+            r#"[{"product_id":"A20F","issue_datetime":"2026-12-19 14:57:31.720","message":"Space Weather Message Code: WATA20\r\nSerial Number: 1145\r\nIssue Time: 2026 Dec 19 1457 UTC\r\n\r\nWATCH: Geomagnetic Storm Category G2 Predicted\r\nHighest Storm Level Predicted: G2"}]"#,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].title.contains("G2"));
+
+        let ll = r#"{"results":[{"id":"l1","name":"Falcon 9 | Starlink","net":"2026-12-20T12:00:00Z","status":{"abbrev":"Go","name":"Go for Launch"},"launch_service_provider":{"name":"SpaceX"},"pad":{"name":"SLC-40","latitude":"28.5619","longitude":"-80.5774","location":{"name":"Cape Canaveral, FL"}},"mission":{"orbit":{"abbrev":"LEO"},"description":"Broadband payload"}}]}"#;
+        let launches = parse_launch_library_upcoming(ll);
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].provider, "SpaceX");
+        assert_eq!(launches[0].orbit_abbrev, "LEO");
+        assert!((launches[0].lat_deg - 28.5619).abs() < 1e-4);
     }
 }

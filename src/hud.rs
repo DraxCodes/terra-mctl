@@ -10,14 +10,14 @@ use chrono::{DateTime, Utc};
 use egui::{
     Align, Align2, Area, Button, CollapsingHeader, Color32, Context, CornerRadius, FontId, Frame,
     Grid, Hyperlink, Id, LayerId, Layout, Margin, Order, Painter, Pos2, Rect, RichText, ScrollArea,
-    Sense, Slider, Stroke, StrokeKind, TopBottomPanel, Ui, Vec2, Visuals,
+    Sense, Slider, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Vec2, Visuals,
 };
 
 use crate::camera::PlanetCamera;
 use crate::config::{AppConfig, LayerPreset, ProjectionMode, StyleTheme};
 use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::{HUBBLE_NORAD_ID, ISS_NORAD_ID, TIANGONG_NORAD_ID};
-use crate::feeds::{FeedStatus, SelectedTarget, TelemetryState, TickerAlert};
+use crate::feeds::{FeedMeta, FeedStatus, SelectedTarget, TelemetryState};
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{
     geodetic_to_flat_vec2, geodetic_to_world_vec3, julian_date, subsolar_point,
@@ -31,6 +31,7 @@ pub struct HudAction {
     pub theme_changed: Option<StyleTheme>,
     pub projection_changed: Option<ProjectionMode>,
     pub preset_applied: Option<LayerPreset>,
+    pub reconnect_feeds: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -63,12 +64,12 @@ impl HudPalette {
         let [ar, ag, ab] = theme.accent_rgb();
         let [br, bg, bb, ba] = theme.hud_bg_rgba();
         let accent = Color32::from_rgb(ar, ag, ab);
-        let bg_col = Color32::from_rgba_unmultiplied(br, bg, bb, ba);
+        let bg_col = Color32::from_rgba_unmultiplied(br, bg, bb, ba.saturating_add(14).min(242));
         let bg_deep = Color32::from_rgba_unmultiplied(
             br.saturating_sub(2),
             bg.saturating_sub(2),
             bb.saturating_sub(2),
-            ba.saturating_add(24),
+            ba.saturating_add(28).min(248),
         );
         let bg_hover = Color32::from_rgba_unmultiplied(
             br.saturating_add(ar / 7),
@@ -93,8 +94,8 @@ impl HudPalette {
                 accent_bright: Color32::from_rgb(150, 255, 195),
                 border: Color32::from_rgba_unmultiplied(ar, ag, ab, 145),
                 border_dim: Color32::from_rgba_unmultiplied(ar, ag, ab, 55),
-                text: Color32::from_rgb(198, 255, 218),
-                text_dim: Color32::from_rgb(102, 178, 130),
+                text: Color32::from_rgb(208, 255, 224),
+                text_dim: Color32::from_rgb(126, 202, 152),
                 ok: Color32::from_rgb(76, 255, 146),
                 warn: Color32::from_rgb(255, 206, 68),
                 err: Color32::from_rgb(255, 92, 92),
@@ -116,8 +117,8 @@ impl HudPalette {
                 accent_bright: Color32::from_rgb(255, 224, 136),
                 border: Color32::from_rgba_unmultiplied(ar, ag, ab, 145),
                 border_dim: Color32::from_rgba_unmultiplied(ar, ag, ab, 58),
-                text: Color32::from_rgb(255, 228, 176),
-                text_dim: Color32::from_rgb(186, 136, 68),
+                text: Color32::from_rgb(255, 232, 186),
+                text_dim: Color32::from_rgb(212, 158, 86),
                 ok: Color32::from_rgb(182, 236, 94),
                 warn: Color32::from_rgb(255, 192, 56),
                 err: Color32::from_rgb(255, 98, 72),
@@ -139,8 +140,8 @@ impl HudPalette {
                 accent_bright: Color32::from_rgb(142, 255, 176),
                 border: Color32::from_rgba_unmultiplied(ar, ag, ab, 140),
                 border_dim: Color32::from_rgba_unmultiplied(ar, ag, ab, 52),
-                text: Color32::from_rgb(176, 255, 196),
-                text_dim: Color32::from_rgb(76, 168, 102),
+                text: Color32::from_rgb(190, 255, 208),
+                text_dim: Color32::from_rgb(104, 198, 132),
                 ok: Color32::from_rgb(32, 255, 112),
                 warn: Color32::from_rgb(218, 255, 76),
                 err: Color32::from_rgb(255, 84, 84),
@@ -162,8 +163,8 @@ impl HudPalette {
                 accent_bright: Color32::from_rgb(172, 226, 255),
                 border: Color32::from_rgba_unmultiplied(ar, ag, ab, 125),
                 border_dim: Color32::from_rgba_unmultiplied(150, 175, 205, 48),
-                text: Color32::from_rgb(230, 238, 248),
-                text_dim: Color32::from_rgb(138, 156, 178),
+                text: Color32::from_rgb(236, 242, 250),
+                text_dim: Color32::from_rgb(160, 178, 200),
                 ok: Color32::from_rgb(72, 224, 152),
                 warn: Color32::from_rgb(255, 196, 76),
                 err: Color32::from_rgb(255, 98, 106),
@@ -185,8 +186,8 @@ impl HudPalette {
                 accent_bright: Color32::from_rgb(190, 232, 255),
                 border: Color32::from_rgba_unmultiplied(ar, ag, ab, 120),
                 border_dim: Color32::from_rgba_unmultiplied(140, 178, 214, 46),
-                text: Color32::from_rgb(232, 240, 250),
-                text_dim: Color32::from_rgb(136, 158, 184),
+                text: Color32::from_rgb(238, 244, 252),
+                text_dim: Color32::from_rgb(158, 180, 206),
                 ok: Color32::from_rgb(88, 236, 166),
                 warn: Color32::from_rgb(255, 204, 86),
                 err: Color32::from_rgb(255, 96, 102),
@@ -208,8 +209,8 @@ impl HudPalette {
                 accent_bright: Color32::from_rgb(174, 252, 252),
                 border: Color32::from_rgba_unmultiplied(ar, ag, ab, 145),
                 border_dim: Color32::from_rgba_unmultiplied(ar, ag, ab, 58),
-                text: Color32::from_rgb(206, 248, 252),
-                text_dim: Color32::from_rgb(106, 178, 188),
+                text: Color32::from_rgb(214, 250, 254),
+                text_dim: Color32::from_rgb(128, 202, 212),
                 ok: Color32::from_rgb(82, 248, 194),
                 warn: Color32::from_rgb(255, 202, 82),
                 err: Color32::from_rgb(255, 102, 98),
@@ -268,7 +269,13 @@ pub fn draw_hud(
     let pal = HudPalette::for_theme(config.theme);
     let now = Utc::now();
 
-    apply_hud_visuals(ctx, &pal);
+    // Only rebuild egui Visuals when the active visual theme changes (saves per-frame allocations)
+    let visuals_theme_id = Id::new("terra_hud_visuals_theme");
+    let prev_theme = ctx.data_mut(|d| d.get_temp::<Option<StyleTheme>>(visuals_theme_id).flatten());
+    if prev_theme != Some(config.theme) {
+        apply_hud_visuals(ctx, &pal);
+        ctx.data_mut(|d| d.insert_temp(visuals_theme_id, Some(config.theme)));
+    }
 
     let screen = ctx.screen_rect();
     let ppp = ctx.pixels_per_point().max(0.5_f32);
@@ -306,7 +313,7 @@ pub fn draw_hud(
     );
 
     // 3. Top Mission-Control Header Bar
-    draw_top_bar(ctx, config, camera, telemetry, &pal, now, fps, &mut action);
+    draw_top_bar(ctx, config, camera, telemetry, &pal, now, fps, hud_w, &mut action);
 
     // 4. Bottom Function-Key Bar (outermost bottom edge)
     draw_bottom_fkey_bar(ctx, config, telemetry, &pal, &mut action);
@@ -316,10 +323,10 @@ pub fn draw_hud(
         draw_bottom_alert_ticker(ctx, telemetry, &pal, now, &mut action);
     }
 
-    // 6. Left 252pt Collapsible Categorized Layer Browser
-    draw_left_layer_browser(ctx, config, telemetry, geo, &pal, hud_h, &mut action);
+    // 6. Left 280pt Collapsible Categorized Layer Browser & Settings/API Keys
+    draw_left_layer_browser(ctx, config, telemetry, geo, &pal, now, hud_h, &mut action);
 
-    // 7. Right 280pt Contextual Target Inspector (auto-hidden when telemetry.selected is None)
+    // 7. Right 300pt Contextual Target Inspector (auto-hidden when telemetry.selected is None)
     if telemetry.selected.is_some() {
         draw_right_target_inspector(ctx, telemetry, geo, &pal, now, hud_h, &mut action);
     }
@@ -422,9 +429,10 @@ fn draw_screen_callouts(
         Pos2::new((hud_w - 14.0_f32).max(24.0_f32), (hud_h - bottom_pad).max(44.0_f32)),
     );
     let mut placed_labels: Vec<Rect> = Vec::with_capacity(14);
+    let cam = camera.frame(viewport_w, viewport_h);
 
     let project_pt = |pos_globe: glam::Vec3, pos_flat: glam::Vec2| -> Option<Pos2> {
-        let (px, _) = camera.project_to_screen(pos_globe, pos_flat, viewport_w, viewport_h)?;
+        let (px, _) = cam.project_to_screen(pos_globe, pos_flat)?;
         let pt = Pos2::new(px.x / ppp, px.y / ppp);
         bounds.contains(pt).then_some(pt)
     };
@@ -583,6 +591,36 @@ fn draw_screen_callouts(
                 ) {
                     eq_labeled += 1;
                     routine_count += 1;
+                }
+            }
+        }
+    }
+
+    // Priority 5: Next upcoming Orbital Rocket Launch pad when config.layers.launches is on
+    if config.layers.launches && routine_count < MAX_ROUTINE_CALLOUTS {
+        let selected_launch_id = match telemetry.selected {
+            Some(SelectedTarget::OrbitalLaunch(ref id)) => Some(id.as_str()),
+            _ => None,
+        };
+        if let Some(l) = telemetry.launches.first() {
+            if selected_launch_id != Some(l.id.as_str()) {
+                let pos_globe = geodetic_to_world_vec3(l.lat_deg, l.lon_deg, 1_500.0_f64);
+                let pos_flat = geodetic_to_flat_vec2(l.lat_deg, l.lon_deg);
+                if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                    let sub = format!("{} · {}", format_countdown(l.net_utc, now), l.status_abbrev);
+                    let _ = draw_tactical_callout(
+                        &painter,
+                        pt,
+                        6.0_f32,
+                        pal.ok,
+                        &format!("LAUNCH // {}", truncate_label(&l.name, 20)),
+                        Some(&sub),
+                        false,
+                        false,
+                        pal,
+                        bounds,
+                        &mut placed_labels,
+                    );
                 }
             }
         }
@@ -916,6 +954,28 @@ fn draw_selected_target_callout<F>(
                 }
             }
         }
+        SelectedTarget::OrbitalLaunch(id) => {
+            if let Some(l) = telemetry.launches.iter().find(|l| &l.id == id) {
+                let pos_globe = geodetic_to_world_vec3(l.lat_deg, l.lon_deg, 1_500.0_f64);
+                let pos_flat = geodetic_to_flat_vec2(l.lat_deg, l.lon_deg);
+                if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                    let sub = format!("{} · {}", format_countdown(l.net_utc, now), l.pad_name);
+                    draw_tactical_callout(
+                        painter,
+                        pt,
+                        8.5_f32,
+                        pal.ok,
+                        &truncate_label(&l.name, 24),
+                        Some(&truncate_label(&sub, 28)),
+                        true,
+                        true,
+                        pal,
+                        bounds,
+                        placed_labels,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -948,8 +1008,8 @@ fn draw_tactical_callout(
     bounds: Rect,
     placed_labels: &mut Vec<Rect>,
 ) -> bool {
-    let title_font = FontId::monospace(10.0_f32);
-    let sub_font = FontId::monospace(8.5_f32);
+    let title_font = FontId::monospace(10.5_f32);
+    let sub_font = FontId::monospace(9.0_f32);
     let title_galley = painter.layout_no_wrap(title.to_string(), title_font, color);
     let sub_galley = subtitle.map(|s| painter.layout_no_wrap(s.to_string(), sub_font, pal.text));
 
@@ -1126,6 +1186,7 @@ fn draw_top_bar(
     pal: &HudPalette,
     now: DateTime<Utc>,
     fps: f32,
+    hud_w: f32,
     action: &mut HudAction,
 ) {
     let frame = Frame::new()
@@ -1140,13 +1201,18 @@ fn draw_top_bar(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0_f32;
 
-                // Status beacon + Mission Title
+                // Status beacon + Mission Title (compact on narrower viewports)
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0_f32), Sense::hover());
                 ui.painter()
                     .rect_filled(dot_rect, CornerRadius::ZERO, pal.accent);
+                let title_str = if hud_w >= 1220.0_f32 {
+                    "TERRA-MCTL // 1:1 WGS-84 PLANETARY OBSERVATORY"
+                } else {
+                    "TERRA-MCTL // WGS-84"
+                };
                 ui.label(
-                    RichText::new("TERRA-MCTL // 1:1 WGS-84 PLANETARY OBSERVATORY")
-                        .font(FontId::monospace(11.0_f32))
+                    RichText::new(title_str)
+                        .font(FontId::monospace(11.5_f32))
                         .color(pal.accent_bright)
                         .strong(),
                 );
@@ -1157,13 +1223,13 @@ fn draw_top_bar(
                     // Clickable Active Theme Pill
                     let theme_pill = Button::new(
                         RichText::new(config.theme.label())
-                            .font(FontId::monospace(9.5_f32))
+                            .font(FontId::monospace(10.0_f32))
                             .color(pal.accent_bright),
                     )
                     .fill(pal.bg_active)
                     .stroke(Stroke::new(1.0_f32, pal.accent))
                     .corner_radius(CornerRadius::same(1))
-                    .min_size(Vec2::new(0.0_f32, 17.0_f32));
+                    .min_size(Vec2::new(0.0_f32, 18.0_f32));
                     if ui
                         .add(theme_pill)
                         .on_hover_text("Click to cycle visual style [1-6]")
@@ -1182,13 +1248,13 @@ fn draw_top_bar(
                     };
                     let proj_pill = Button::new(
                         RichText::new(proj_label)
-                            .font(FontId::monospace(9.5_f32))
+                            .font(FontId::monospace(10.0_f32))
                             .color(pal.text),
                     )
                     .fill(pal.bg_deep)
                     .stroke(Stroke::new(1.0_f32, pal.border))
                     .corner_radius(CornerRadius::same(1))
-                    .min_size(Vec2::new(0.0_f32, 17.0_f32));
+                    .min_size(Vec2::new(0.0_f32, 18.0_f32));
                     if ui
                         .add(proj_pill)
                         .on_hover_text("Toggle 3D WGS-84 Globe / 2D MCTL Flat Map [Tab]")
@@ -1214,7 +1280,7 @@ fn draw_top_bar(
                     };
                     ui.label(
                         RichText::new(format!("{:.0} FPS", fps.clamp(0.0_f32, 999.0_f32)))
-                            .font(FontId::monospace(10.0_f32))
+                            .font(FontId::monospace(10.5_f32))
                             .color(fps_col),
                     );
 
@@ -1224,13 +1290,48 @@ fn draw_top_bar(
                     let alt_km = camera.altitude_km().round() as u64;
                     ui.label(
                         RichText::new(format!("ALT {} km", format_commas_u64(alt_km)))
-                            .font(FontId::monospace(10.0_f32))
+                            .font(FontId::monospace(10.5_f32))
                             .color(pal.text),
                     );
 
                     draw_vsep(ui, pal);
 
-                    // Planetary Kp Index
+                    // Live NOAA SWPC Solar Wind & GOES X-Ray (shown when wide enough)
+                    if hud_w >= 1120.0_f32 {
+                        let sw = &telemetry.space_weather;
+                        if !sw.xray_class.is_empty() {
+                            let xr_col = if sw.xray_class.starts_with('X') {
+                                pal.err
+                            } else if sw.xray_class.starts_with('M') {
+                                pal.warn
+                            } else {
+                                pal.info
+                            };
+                            ui.label(
+                                RichText::new(format!("XRAY {}", sw.xray_class))
+                                    .font(FontId::monospace(10.0_f32))
+                                    .color(xr_col),
+                            );
+                            draw_vsep(ui, pal);
+                        }
+                        if let Some(spd) = sw.solar_wind_kms {
+                            let sw_col = if spd >= 650.0_f32 {
+                                pal.err
+                            } else if spd >= 500.0_f32 {
+                                pal.warn
+                            } else {
+                                pal.text
+                            };
+                            ui.label(
+                                RichText::new(format!("SW {:.0}km/s", spd))
+                                    .font(FontId::monospace(10.0_f32))
+                                    .color(sw_col),
+                            );
+                            draw_vsep(ui, pal);
+                        }
+                    }
+
+                    // Planetary Kp Index + R/S/G storm scale alert when elevated
                     let kp = telemetry.aurora.kp_index;
                     let kp_col = if kp >= 5.0_f32 {
                         pal.err
@@ -1239,42 +1340,50 @@ fn draw_top_bar(
                     } else {
                         pal.ok
                     };
+                    let sw = &telemetry.space_weather;
+                    let kp_text = if sw.g_scale > 0 || sw.r_scale > 0 || sw.s_scale > 0 {
+                        format!("Kp {:.1} R{}S{}G{}", kp, sw.r_scale, sw.s_scale, sw.g_scale)
+                    } else {
+                        format!("Kp {:.1}", kp)
+                    };
                     ui.label(
-                        RichText::new(format!("Kp {:.1}", kp))
-                            .font(FontId::monospace(10.0_f32))
+                        RichText::new(kp_text)
+                            .font(FontId::monospace(10.5_f32))
                             .color(kp_col),
                     );
 
-                    draw_vsep(ui, pal);
+                    if hud_w >= 1340.0_f32 {
+                        draw_vsep(ui, pal);
 
-                    // Subsolar Point
-                    let (sun_lat, sun_lon, _) = subsolar_point(now);
-                    ui.label(
-                        RichText::new(format!(
-                            "SUN {} {}",
-                            format_lat_short(sun_lat),
-                            format_lon_short(sun_lon)
-                        ))
-                        .font(FontId::monospace(10.0_f32))
-                        .color(pal.text_dim),
-                    );
-
-                    draw_vsep(ui, pal);
-
-                    // Julian Date
-                    let jd = julian_date(now);
-                    ui.label(
-                        RichText::new(format!("JD {:.3}", jd))
+                        // Subsolar Point
+                        let (sun_lat, sun_lon, _) = subsolar_point(now);
+                        ui.label(
+                            RichText::new(format!(
+                                "SUN {} {}",
+                                format_lat_short(sun_lat),
+                                format_lon_short(sun_lon)
+                            ))
                             .font(FontId::monospace(10.0_f32))
                             .color(pal.text_dim),
-                    );
+                        );
+
+                        draw_vsep(ui, pal);
+
+                        // Julian Date
+                        let jd = julian_date(now);
+                        ui.label(
+                            RichText::new(format!("JD {:.3}", jd))
+                                .font(FontId::monospace(10.0_f32))
+                                .color(pal.text_dim),
+                        );
+                    }
 
                     draw_vsep(ui, pal);
 
                     // Live HH:MM:SS UTC
                     ui.label(
                         RichText::new(format!("{} UTC", now.format("%H:%M:%S")))
-                            .font(FontId::monospace(10.5_f32))
+                            .font(FontId::monospace(11.0_f32))
                             .color(pal.accent_bright)
                             .strong(),
                     );
@@ -1298,12 +1407,14 @@ fn draw_top_bar(
 // 4. LEFT 252pt COLLAPSIBLE CATEGORIZED LAYER BROWSER
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn draw_left_layer_browser(
     ctx: &Context,
     config: &mut AppConfig,
     telemetry: &mut TelemetryState,
     geo: &GeoDataset,
     pal: &HudPalette,
+    now: DateTime<Utc>,
     hud_h: f32,
     action: &mut HudAction,
 ) {
@@ -1314,14 +1425,14 @@ fn draw_left_layer_browser(
         ctx.data_mut(|d| d.get_temp::<Option<LayerPreset>>(preset_id).unwrap_or(Some(LayerPreset::AllLive)));
 
     let bottom_reserve = if config.wallpaper_mode {
-        76.0_f32
+        78.0_f32
     } else {
-        104.0_f32
+        108.0_f32
     };
     let max_body_h = (hud_h - bottom_reserve).max(120.0_f32);
 
     let area_resp = Area::new(Id::new("terra_left_layer_browser"))
-        .anchor(Align2::LEFT_TOP, Vec2::new(8.0_f32, 35.0_f32))
+        .anchor(Align2::LEFT_TOP, Vec2::new(8.0_f32, 36.0_f32))
         .order(Order::Middle)
         .interactable(true)
         .show(ctx, |ui| {
@@ -1332,15 +1443,15 @@ fn draw_left_layer_browser(
                 .inner_margin(Margin::symmetric(8, 6));
 
             panel_frame.show(ui, |ui| {
-                // 236pt inner + 16pt horizontal margin = exact 252pt outer panel width
-                ui.set_width(236.0_f32);
+                // 264pt inner + 16pt horizontal margin = clean 280pt outer panel width
+                ui.set_width(264.0_f32);
                 ui.spacing_mut().item_spacing.y = 5.0_f32;
 
                 // Header + [−] Collapse Toggle
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("SYS // LAYER BROWSER")
-                            .font(FontId::monospace(10.5_f32))
+                            .font(FontId::monospace(11.0_f32))
                             .color(pal.accent_bright)
                             .strong(),
                     );
@@ -1348,7 +1459,7 @@ fn draw_left_layer_browser(
                         let toggle_txt = if collapsed { "[+]" } else { "[−]" };
                         let btn = Button::new(
                             RichText::new(toggle_txt)
-                                .font(FontId::monospace(9.5_f32))
+                                .font(FontId::monospace(10.0_f32))
                                 .color(pal.text_dim),
                         )
                         .fill(Color32::TRANSPARENT)
@@ -1370,12 +1481,12 @@ fn draw_left_layer_browser(
                     .num_columns(3)
                     .spacing(Vec2::new(4.0_f32, 3.0_f32))
                     .show(ui, |ui| {
-                        let btn_w = 76.0_f32;
+                        let btn_w = 85.0_f32;
                         for (i, &preset) in LayerPreset::ALL.iter().enumerate() {
                             let is_active = active_preset == Some(preset);
                             let btn = Button::new(
                                 RichText::new(preset.label())
-                                    .font(FontId::monospace(9.0_f32))
+                                    .font(FontId::monospace(9.5_f32))
                                     .color(if is_active {
                                         pal.accent_bright
                                     } else {
@@ -1389,7 +1500,7 @@ fn draw_left_layer_browser(
                                 if is_active { pal.accent } else { pal.border_dim },
                             ))
                             .corner_radius(CornerRadius::same(1))
-                            .min_size(Vec2::new(btn_w, 18.0_f32));
+                            .min_size(Vec2::new(btn_w, 19.0_f32));
 
                             if ui.add(btn).clicked() {
                                 config.layers.apply_preset(preset);
@@ -1404,23 +1515,24 @@ fn draw_left_layer_browser(
 
                 draw_hsep(ui, pal);
 
-                // 7 Collapsible Layer Groups
+                // 8 Collapsible Layer & Settings Groups
                 ScrollArea::vertical()
                     .id_salt("terra_left_layers_scroll")
-                    .max_height((max_body_h - 68.0_f32).max(100.0_f32))
+                    .max_height((max_body_h - 70.0_f32).max(100.0_f32))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0_f32;
 
                         // ---- 1. SPACE ----
                         let space_hdr = format!(
-                            "SPACE  [{} SAT · {} DSN]",
+                            "SPACE  [{} SAT · {} DSN · {} LCH]",
                             telemetry.satellites.len(),
-                            telemetry.dsn_links.len()
+                            telemetry.dsn_links.len(),
+                            telemetry.launches.len()
                         );
                         CollapsingHeader::new(
                             RichText::new(space_hdr)
-                                .font(FontId::monospace(9.5_f32))
+                                .font(FontId::monospace(10.0_f32))
                                 .color(pal.accent_bright)
                                 .strong(),
                         )
@@ -1428,19 +1540,19 @@ fn draw_left_layer_browser(
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "Satellites",
                                 &mut config.layers.satellites,
                                 &format_commas_u64(telemetry.satellites.len() as u64),
-                                telemetry.sat_meta.status.tag(),
-                                pal.status_color(telemetry.sat_meta.status),
+                                &telemetry.sat_meta,
+                                now,
                                 pal,
                             );
 
                             // Quick ISS / Tiangong / Hubble select
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0_f32;
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
                                 let quick_sats = [
                                     ("ISS", ISS_NORAD_ID),
                                     ("TIANGONG", TIANGONG_NORAD_ID),
@@ -1452,7 +1564,7 @@ fn draw_left_layer_browser(
                                         == Some(SelectedTarget::Satellite(norad_id));
                                     let btn = Button::new(
                                         RichText::new(label)
-                                            .font(FontId::monospace(8.5_f32))
+                                            .font(FontId::monospace(9.0_f32))
                                             .color(if is_sel {
                                                 pal.iss_col
                                             } else if exists {
@@ -1468,7 +1580,7 @@ fn draw_left_layer_browser(
                                         if is_sel { pal.iss_col } else { pal.border_dim },
                                     ))
                                     .corner_radius(CornerRadius::same(1))
-                                    .min_size(Vec2::new(68.0_f32, 16.0_f32));
+                                    .min_size(Vec2::new(78.0_f32, 18.0_f32));
 
                                     if ui.add_enabled(exists, btn).clicked() {
                                         let sel = SelectedTarget::Satellite(norad_id);
@@ -1484,24 +1596,67 @@ fn draw_left_layer_browser(
                             });
 
                             layer_simple_row(ui, "Orbits", &mut config.layers.orbits, None, pal);
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "OVATION Aurora",
                                 &mut config.layers.aurora,
                                 &format!("{}% Kp{:.1}", telemetry.aurora.max_prob, telemetry.aurora.kp_index),
-                                telemetry.aurora_meta.status.tag(),
-                                pal.status_color(telemetry.aurora_meta.status),
+                                &telemetry.aurora_meta,
+                                now,
                                 pal,
                             );
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "NASA DSN Beams",
                                 &mut config.layers.dsn_beams,
                                 &format!("{} DISH", telemetry.dsn_links.len()),
-                                telemetry.dsn_meta.status.tag(),
-                                pal.status_color(telemetry.dsn_meta.status),
+                                &telemetry.dsn_meta,
+                                now,
                                 pal,
                             );
+                            layer_feed_row_meta(
+                                ui,
+                                "Orbital Launches",
+                                &mut config.layers.launches,
+                                &format_commas_u64(telemetry.launches.len() as u64),
+                                &telemetry.launch_meta,
+                                now,
+                                pal,
+                            );
+
+                            // Compact Live Space Weather Strip (Solar Wind / IMF Bz / GOES X-Ray / R-S-G)
+                            let sw = &telemetry.space_weather;
+                            if sw.solar_wind_kms.is_some() || !sw.xray_class.is_empty() {
+                                Frame::new()
+                                    .fill(pal.bg_deep)
+                                    .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                                    .corner_radius(CornerRadius::same(1))
+                                    .inner_margin(Margin::symmetric(5, 3))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let spd = sw
+                                            .solar_wind_kms
+                                            .map(|v| format!("{:.0}km/s", v))
+                                            .unwrap_or_else(|| "--".to_string());
+                                        let bz = sw
+                                            .imf_bz_nt
+                                            .map(|v| format!("Bz {:+.0}nT", v))
+                                            .unwrap_or_else(|| "Bz --".to_string());
+                                        let xr = if sw.xray_class.is_empty() {
+                                            "--".to_string()
+                                        } else {
+                                            sw.xray_class.clone()
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "SW {spd} · {bz} · X {xr} · R{}S{}G{}",
+                                                sw.r_scale, sw.s_scale, sw.g_scale
+                                            ))
+                                            .font(FontId::monospace(8.5_f32))
+                                            .color(pal.info),
+                                        );
+                                    });
+                            }
                         });
 
                         // ---- 2. AVIATION & SEA ----
@@ -1520,22 +1675,22 @@ fn draw_left_layer_browser(
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "ADS-B Aircraft",
                                 &mut config.layers.aircraft,
                                 &format_commas_u64(telemetry.aircraft.len() as u64),
-                                telemetry.air_meta.status.tag(),
-                                pal.status_color(telemetry.air_meta.status),
+                                &telemetry.air_meta,
+                                now,
                                 pal,
                             );
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "AIS Ships",
                                 &mut config.layers.ships,
                                 &format_commas_u64(telemetry.ships.len() as u64),
-                                telemetry.ship_meta.status.tag(),
-                                pal.status_color(telemetry.ship_meta.status),
+                                &telemetry.ship_meta,
+                                now,
                                 pal,
                             );
                             layer_simple_row(
@@ -1557,7 +1712,7 @@ fn draw_left_layer_browser(
                         );
                         CollapsingHeader::new(
                             RichText::new(ocean_hdr)
-                                .font(FontId::monospace(9.5_f32))
+                                .font(FontId::monospace(10.0_f32))
                                 .color(pal.accent_bright)
                                 .strong(),
                         )
@@ -1565,13 +1720,13 @@ fn draw_left_layer_browser(
                         .default_open(false)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "NDBC Buoys",
                                 &mut config.layers.ocean_buoys,
                                 &format_commas_u64(ndbc_cnt as u64),
-                                telemetry.buoy_meta.status.tag(),
-                                pal.status_color(telemetry.buoy_meta.status),
+                                &telemetry.buoy_meta,
+                                now,
                                 pal,
                             );
                             layer_feed_row(
@@ -1583,13 +1738,13 @@ fn draw_left_layer_browser(
                                 pal.warn,
                                 pal,
                             );
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "Argo Floats",
                                 &mut config.layers.argo_floats,
                                 &format_commas_u64(telemetry.argo_floats.len() as u64),
-                                telemetry.argo_meta.status.tag(),
-                                pal.status_color(telemetry.argo_meta.status),
+                                &telemetry.argo_meta,
+                                now,
                                 pal,
                             );
                             layer_feed_row(
@@ -1611,7 +1766,7 @@ fn draw_left_layer_browser(
                         );
                         CollapsingHeader::new(
                             RichText::new(wx_hdr)
-                                .font(FontId::monospace(9.5_f32))
+                                .font(FontId::monospace(10.0_f32))
                                 .color(pal.accent_bright)
                                 .strong(),
                         )
@@ -1619,31 +1774,31 @@ fn draw_left_layer_browser(
                         .default_open(false)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "USGS Quakes",
                                 &mut config.layers.earthquakes,
                                 &format_commas_u64(telemetry.earthquakes.len() as u64),
-                                telemetry.quake_meta.status.tag(),
-                                pal.status_color(telemetry.quake_meta.status),
+                                &telemetry.quake_meta,
+                                now,
                                 pal,
                             );
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "Lightning",
                                 &mut config.layers.lightning,
                                 &format_commas_u64(telemetry.lightning.len() as u64),
-                                telemetry.lightning_meta.status.tag(),
-                                pal.status_color(telemetry.lightning_meta.status),
+                                &telemetry.lightning_meta,
+                                now,
                                 pal,
                             );
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "NWS Severe",
                                 &mut config.layers.severe_weather,
                                 &format_commas_u64(telemetry.weather_warnings.len() as u64),
-                                telemetry.weather_meta.status.tag(),
-                                pal.status_color(telemetry.weather_meta.status),
+                                &telemetry.weather_meta,
+                                now,
                                 pal,
                             );
                         });
@@ -1683,13 +1838,13 @@ fn draw_left_layer_browser(
                         .default_open(false)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
-                                "EONET/GDACS/VSC",
+                                "Hazards & Tsunami",
                                 &mut config.layers.disasters,
                                 &format_commas_u64(disaster_cnt as u64),
-                                telemetry.events_meta.status.tag(),
-                                pal.status_color(telemetry.events_meta.status),
+                                &telemetry.events_meta,
+                                now,
                                 pal,
                             );
                             let firms_badge = if firms_cnt > 0 {
@@ -1760,22 +1915,22 @@ fn draw_left_layer_browser(
                                 pal.net_col,
                                 pal,
                             );
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "IODA Outages",
                                 &mut config.layers.internet_outages,
                                 &format_commas_u64(telemetry.internet_outages.len() as u64),
-                                telemetry.outage_meta.status.tag(),
-                                pal.status_color(telemetry.outage_meta.status),
+                                &telemetry.outage_meta,
+                                now,
                                 pal,
                             );
-                            layer_feed_row(
+                            layer_feed_row_meta(
                                 ui,
                                 "GPSJam EW Zones",
                                 &mut config.layers.gps_jamming,
                                 &format_commas_u64(telemetry.gps_jam_zones.len() as u64),
-                                telemetry.gpsjam_meta.status.tag(),
-                                pal.status_color(telemetry.gpsjam_meta.status),
+                                &telemetry.gpsjam_meta,
+                                now,
                                 pal,
                             );
                         });
@@ -1797,7 +1952,7 @@ fn draw_left_layer_browser(
                                 .num_columns(2)
                                 .spacing(Vec2::new(4.0_f32, 3.0_f32))
                                 .show(ui, |ui| {
-                                    let w = 104.0_f32;
+                                    let w = 118.0_f32;
                                     layer_chip(ui, "Continents", &mut config.layers.continents, w, pal);
                                     layer_chip(ui, "Coastlines", &mut config.layers.coastlines, w, pal);
                                     ui.end_row();
@@ -1812,7 +1967,7 @@ fn draw_left_layer_browser(
                             // 2x3 Theme Switcher [1-6]
                             ui.label(
                                 RichText::new("VISUAL STYLE [1-6]")
-                                    .font(FontId::monospace(8.5_f32))
+                                    .font(FontId::monospace(9.0_f32))
                                     .color(pal.text_dim),
                             );
                             let style_short: [(StyleTheme, &str); 6] = [
@@ -1827,14 +1982,14 @@ fn draw_left_layer_browser(
                                 .num_columns(2)
                                 .spacing(Vec2::new(4.0_f32, 3.0_f32))
                                 .show(ui, |ui| {
-                                    let btn_w = 104.0_f32;
+                                    let btn_w = 118.0_f32;
                                     for (i, &(theme, label)) in style_short.iter().enumerate() {
                                         let active = config.theme == theme;
                                         let [tr, tg, tb] = theme.accent_rgb();
                                         let swatch = Color32::from_rgb(tr, tg, tb);
                                         let btn = Button::new(
                                             RichText::new(label)
-                                                .font(FontId::monospace(9.0_f32))
+                                                .font(FontId::monospace(9.5_f32))
                                                 .color(if active {
                                                     pal.accent_bright
                                                 } else {
@@ -1847,7 +2002,7 @@ fn draw_left_layer_browser(
                                             if active { swatch } else { pal.border_dim },
                                         ))
                                         .corner_radius(CornerRadius::same(1))
-                                        .min_size(Vec2::new(btn_w, 19.0_f32));
+                                        .min_size(Vec2::new(btn_w, 20.0_f32));
 
                                         let resp = ui.add(btn);
                                         let bar = Rect::from_min_max(
@@ -1866,15 +2021,15 @@ fn draw_left_layer_browser(
                                     }
                                 });
 
-                            // Post-FX & Pulse Sliders
+                            // Post-FX, Rotation & Pulse Sliders
                             Frame::new()
                                 .fill(pal.bg_deep)
                                 .stroke(Stroke::new(1.0_f32, pal.border_dim))
                                 .corner_radius(CornerRadius::same(1))
-                                .inner_margin(Margin::symmetric(5, 4))
+                                .inner_margin(Margin::symmetric(6, 5))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 3.0_f32;
+                                    ui.spacing_mut().item_spacing.y = 4.0_f32;
                                     if config.layers.crt_fx {
                                         draw_compact_slider(
                                             ui,
@@ -1898,19 +2053,65 @@ fn draw_left_layer_browser(
                                         0.0_f32..=2.5_f32,
                                         pal,
                                     );
+                                    draw_compact_slider(
+                                        ui,
+                                        "SPIN ",
+                                        &mut config.auto_rotate_speed,
+                                        0.0_f32..=0.20_f32,
+                                        pal,
+                                    );
                                 });
 
                             // Camera quick actions
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0_f32;
-                                if compact_toggle_btn(ui, "AUTO-ROT", config.auto_rotate, 104.0_f32, pal) {
+                                if compact_toggle_btn(ui, "AUTO-ROT", config.auto_rotate, 118.0_f32, pal) {
                                     config.auto_rotate = !config.auto_rotate;
                                 }
-                                if compact_toggle_btn(ui, "RESET VIEW", false, 104.0_f32, pal) {
+                                if compact_toggle_btn(ui, "RESET VIEW", false, 118.0_f32, pal) {
                                     telemetry.track_iss = false;
                                     action.reset_view = true;
                                 }
                             });
+                        });
+
+                        // ---- 8. API KEYS & RELAY (In-App Live Configuration) ----
+                        let configured_keys = [
+                            config.openwaters_api_key.is_some(),
+                            config.aisstream_api_key.is_some(),
+                            config.nasa_firms_key.is_some(),
+                            config.acled_api_key.is_some() && config.acled_email.is_some(),
+                            config.argovis_api_key.is_some(),
+                        ]
+                        .iter()
+                        .filter(|&&b| b)
+                        .count();
+                        CollapsingHeader::new(
+                            RichText::new(format!("API KEYS & RELAY  [{configured_keys}/5]"))
+                                .font(FontId::monospace(10.0_f32))
+                                .color(pal.accent_bright)
+                                .strong(),
+                        )
+                        .id_salt("grp_api_keys")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0_f32;
+                            ui.label(
+                                RichText::new("Optional free keys unlock extra global feeds:")
+                                    .font(FontId::monospace(8.5_f32))
+                                    .color(pal.text_dim),
+                            );
+                            draw_opt_key_input(ui, "OpenWaters AIS", &mut config.openwaters_api_key, true, pal);
+                            draw_opt_key_input(ui, "AISStream.io", &mut config.aisstream_api_key, true, pal);
+                            draw_opt_key_input(ui, "NASA FIRMS Key", &mut config.nasa_firms_key, true, pal);
+                            draw_opt_key_input(ui, "ACLED API Key", &mut config.acled_api_key, true, pal);
+                            draw_opt_key_input(ui, "ACLED Email", &mut config.acled_email, false, pal);
+                            draw_opt_key_input(ui, "Argovis Key", &mut config.argovis_api_key, true, pal);
+                            draw_opt_key_input(ui, "Local Relay URL", &mut config.relay_url, false, pal);
+
+                            if compact_toggle_btn(ui, "APPLY & RECONNECT FEEDS", true, 244.0_f32, pal) {
+                                action.reconnect_feeds = true;
+                            }
                         });
                     });
             });
@@ -1930,6 +2131,85 @@ fn draw_left_layer_browser(
     );
 }
 
+fn layer_feed_row_meta(
+    ui: &mut Ui,
+    label: &str,
+    enabled: &mut bool,
+    count_str: &str,
+    meta: &FeedMeta,
+    now: DateTime<Utc>,
+    pal: &HudPalette,
+) {
+    let badge_col = pal.status_color(meta.status);
+    let age_str = meta.last_updated.map_or_else(
+        || "never".to_string(),
+        |t| {
+            let secs = (now - t).num_seconds().max(0);
+            if secs < 60 {
+                format!("{secs}s ago")
+            } else {
+                format!("{}m ago", secs / 60)
+            }
+        },
+    );
+    let hover = match &meta.last_error {
+        Some(err) => format!("Source: {}\nUpdated: {}\nNote: {}", meta.source, age_str, err),
+        None => format!("Source: {}\nUpdated: {}", meta.source, age_str),
+    };
+    let resp = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0_f32;
+        let prefix = if *enabled { "■" } else { "□" };
+        let btn = Button::new(
+            RichText::new(format!("{prefix} {label}"))
+                .font(FontId::monospace(9.5_f32))
+                .color(if *enabled { pal.text } else { pal.text_dim }),
+        )
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE);
+        if ui.add(btn).clicked() {
+            *enabled = !*enabled;
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0_f32;
+            draw_provenance_badge(ui, meta.status.tag(), badge_col);
+            ui.label(
+                RichText::new(count_str)
+                    .font(FontId::monospace(9.0_f32))
+                    .color(if *enabled { pal.accent_bright } else { pal.text_dim }),
+            );
+        });
+    });
+    resp.response.on_hover_text(hover);
+}
+
+fn draw_opt_key_input(
+    ui: &mut Ui,
+    label: &str,
+    slot: &mut Option<String>,
+    is_secret: bool,
+    pal: &HudPalette,
+) {
+    let mut buf = slot.clone().unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .font(FontId::monospace(8.5_f32))
+                .color(pal.text_dim),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let te = TextEdit::singleline(&mut buf)
+                .password(is_secret)
+                .desired_width(136.0_f32)
+                .font(FontId::monospace(9.0_f32));
+            if ui.add(te).changed() {
+                let trimmed = buf.trim().to_string();
+                *slot = if trimmed.is_empty() { None } else { Some(trimmed) };
+            }
+        });
+    });
+}
+
 fn layer_feed_row(
     ui: &mut Ui,
     label: &str,
@@ -1944,7 +2224,7 @@ fn layer_feed_row(
         let prefix = if *enabled { "■" } else { "□" };
         let btn = Button::new(
             RichText::new(format!("{prefix} {label}"))
-                .font(FontId::monospace(9.0_f32))
+                .font(FontId::monospace(9.5_f32))
                 .color(if *enabled { pal.text } else { pal.text_dim }),
         )
         .fill(Color32::TRANSPARENT)
@@ -1954,11 +2234,11 @@ fn layer_feed_row(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0_f32;
+            ui.spacing_mut().item_spacing.x = 4.0_f32;
             draw_provenance_badge(ui, badge, badge_col);
             ui.label(
                 RichText::new(count_str)
-                    .font(FontId::monospace(8.5_f32))
+                    .font(FontId::monospace(9.0_f32))
                     .color(if *enabled { pal.accent_bright } else { pal.text_dim }),
             );
         });
@@ -1977,7 +2257,7 @@ fn layer_simple_row(
         let prefix = if *enabled { "■" } else { "□" };
         let btn = Button::new(
             RichText::new(format!("{prefix} {label}"))
-                .font(FontId::monospace(9.0_f32))
+                .font(FontId::monospace(9.5_f32))
                 .color(if *enabled { pal.text } else { pal.text_dim }),
         )
         .fill(Color32::TRANSPARENT)
@@ -1989,7 +2269,7 @@ fn layer_simple_row(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(t)
-                        .font(FontId::monospace(8.0_f32))
+                        .font(FontId::monospace(8.5_f32))
                         .color(pal.text_dim),
                 );
             });
@@ -1999,17 +2279,17 @@ fn layer_simple_row(
 
 fn draw_provenance_badge(ui: &mut Ui, text: &str, color: Color32) {
     Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26))
+        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30))
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140),
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150),
         ))
         .corner_radius(CornerRadius::same(1))
-        .inner_margin(Margin::symmetric(3, 0))
+        .inner_margin(Margin::symmetric(4, 1))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
-                    .font(FontId::monospace(7.5_f32))
+                    .font(FontId::monospace(8.0_f32))
                     .color(color)
                     .strong(),
             );
@@ -2099,8 +2379,8 @@ fn draw_right_target_inspector(
                 .inner_margin(Margin::symmetric(8, 6));
 
             panel_frame.show(ui, |ui| {
-                // 264pt inner + 16pt horizontal margin = exact 280pt outer panel width
-                ui.set_width(264.0_f32);
+                // 284pt inner + 16pt horizontal margin = clean 300pt outer panel width
+                ui.set_width(284.0_f32);
                 ui.spacing_mut().item_spacing.y = 5.0_f32;
 
                 // Header with [FLY TO] and [×] Close
@@ -2188,6 +2468,7 @@ fn target_kind_header(sel: &SelectedTarget) -> &'static str {
         SelectedTarget::WeatherWarning(_) => "TGT // SEVERE WEATHER",
         SelectedTarget::InternetOutage(_) => "TGT // INTERNET OUTAGE",
         SelectedTarget::DsnDish(_) => "TGT // NASA DSN LINK",
+        SelectedTarget::OrbitalLaunch(_) => "TGT // ORBITAL LAUNCH",
     }
 }
 
@@ -2695,6 +2976,43 @@ fn draw_target_details(
                 );
             });
         }
+        SelectedTarget::OrbitalLaunch(id) => {
+            let Some(l) = telemetry.launches.iter().find(|l| &l.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let st_col = if l.status_abbrev.eq_ignore_ascii_case("Go")
+                || l.status_abbrev.eq_ignore_ascii_case("Success")
+            {
+                pal.ok
+            } else {
+                pal.warn
+            };
+            draw_inspector_title(ui, &l.name, &l.status_abbrev, st_col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "PROVIDER", &truncate_label(&l.provider, 22), pal.accent_bright, pal);
+                kv_row(ui, "COUNTDOWN", &format_countdown(l.net_utc, now), pal.ok, pal);
+                kv_row(
+                    ui,
+                    "NET UTC",
+                    &l.net_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
+                    pal.text,
+                    pal,
+                );
+                kv_row(ui, "STATUS", &truncate_label(&l.status_name, 22), st_col, pal);
+                kv_row(ui, "ORBIT", &l.orbit_abbrev, pal.info, pal);
+                kv_row(ui, "PAD", &truncate_label(&l.pad_name, 22), pal.text, pal);
+                if !l.location_name.is_empty() {
+                    kv_row(ui, "SITE", &truncate_label(&l.location_name, 22), pal.text_dim, pal);
+                }
+                kv_row(ui, "LATITUDE", &format_lat_deg(l.lat_deg), pal.text, pal);
+                kv_row(ui, "LONGITUDE", &format_lon_deg(l.lon_deg), pal.text, pal);
+            });
+            if !l.mission_desc.is_empty() {
+                draw_summary_box(ui, "MISSION BRIEF", &l.mission_desc, pal);
+            }
+            draw_http_hyperlink(ui, "OPEN LAUNCH PAD INFO ↗", &l.url, pal);
+        }
     }
 }
 
@@ -2734,13 +3052,13 @@ fn kv_row(ui: &mut Ui, key: &str, val: &str, val_col: Color32, pal: &HudPalette)
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(key)
-                .font(FontId::monospace(8.5_f32))
+                .font(FontId::monospace(9.0_f32))
                 .color(pal.text_dim),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(val)
-                    .font(FontId::monospace(9.0_f32))
+                    .font(FontId::monospace(9.5_f32))
                     .color(val_col),
             );
         });
@@ -2804,20 +3122,21 @@ fn draw_bottom_alert_ticker(
     now: DateTime<Utc>,
     action: &mut HudAction,
 ) {
-    let alerts: Vec<TickerAlert> = telemetry.build_ticker_alerts();
+    let elapsed_sec = telemetry.elapsed_sec;
+    let alerts_len = telemetry.cached_ticker_alerts().len();
     let state_id = Id::new("terra_ticker_state");
     let mut state = ctx.data_mut(|d| d.get_temp::<TickerState>(state_id).unwrap_or_default());
 
-    let dt = (telemetry.elapsed_sec - state.last_elapsed).clamp(0.0_f32, 0.5_f32);
-    state.last_elapsed = telemetry.elapsed_sec;
+    let dt = (elapsed_sec - state.last_elapsed).clamp(0.0_f32, 0.5_f32);
+    state.last_elapsed = elapsed_sec;
 
-    if !alerts.is_empty() {
-        state.index %= alerts.len();
+    if alerts_len > 0 {
+        state.index %= alerts_len;
         if !state.paused {
             state.accum_sec += dt;
             if state.accum_sec >= 6.0_f32 {
                 state.accum_sec = 0.0_f32;
-                state.index = (state.index + 1) % alerts.len();
+                state.index = (state.index + 1) % alerts_len;
             }
         }
     } else {
@@ -2825,78 +3144,79 @@ fn draw_bottom_alert_ticker(
         state.accum_sec = 0.0_f32;
     }
 
+    let current_alert = telemetry.cached_ticker_alerts().get(state.index).cloned();
+
     let frame = Frame::new()
         .fill(pal.bg_deep)
         .inner_margin(Margin::symmetric(10, 3))
         .stroke(Stroke::NONE);
 
     let resp = TopBottomPanel::bottom("terra_alert_ticker")
-        .exact_height(26.0_f32)
+        .exact_height(28.0_f32)
         .frame(frame)
         .show_separator_line(false)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
 
-                if alerts.is_empty() {
+                let Some(alert) = current_alert else {
                     ui.label(
                         RichText::new("ALERT TICKER")
-                            .font(FontId::monospace(9.0_f32))
+                            .font(FontId::monospace(9.5_f32))
                             .color(pal.accent)
                             .strong(),
                     );
                     draw_vsep(ui, pal);
                     ui.label(
                         RichText::new(
-                            "ALL NOMINAL // MONITORING USGS · NOAA-NWS · EONET · GDACS · IODA · NASA-DSN",
+                            "ALL NOMINAL // MONITORING USGS · NOAA-NWS · NHC · TSUNAMI · SWPC · EONET · GDACS · IODA · DSN",
                         )
-                        .font(FontId::monospace(9.0_f32))
+                        .font(FontId::monospace(9.5_f32))
                         .color(pal.text_dim),
                     );
                     return;
-                }
+                };
 
                 // Manual step buttons [‹] [›]
                 let prev_btn = Button::new(
                     RichText::new("[‹]")
-                        .font(FontId::monospace(9.5_f32))
+                        .font(FontId::monospace(10.0_f32))
                         .color(pal.text),
                 )
                 .fill(pal.bg)
                 .stroke(Stroke::new(1.0_f32, pal.border_dim))
                 .corner_radius(CornerRadius::same(1))
-                .min_size(Vec2::new(20.0_f32, 17.0_f32));
+                .min_size(Vec2::new(22.0_f32, 18.0_f32));
                 if ui.add(prev_btn).on_hover_text("Previous alert").clicked() {
-                    state.index = (state.index + alerts.len() - 1) % alerts.len();
+                    state.index = (state.index + alerts_len - 1) % alerts_len;
                     state.accum_sec = 0.0_f32;
                 }
 
                 let next_btn = Button::new(
                     RichText::new("[›]")
-                        .font(FontId::monospace(9.5_f32))
+                        .font(FontId::monospace(10.0_f32))
                         .color(pal.text),
                 )
                 .fill(pal.bg)
                 .stroke(Stroke::new(1.0_f32, pal.border_dim))
                 .corner_radius(CornerRadius::same(1))
-                .min_size(Vec2::new(20.0_f32, 17.0_f32));
+                .min_size(Vec2::new(22.0_f32, 18.0_f32));
                 if ui.add(next_btn).on_hover_text("Next alert").clicked() {
-                    state.index = (state.index + 1) % alerts.len();
+                    state.index = (state.index + 1) % alerts_len;
                     state.accum_sec = 0.0_f32;
                 }
 
                 let idx_label = if state.paused {
-                    format!("{}/{} HOLD", state.index + 1, alerts.len())
+                    format!("{}/{} HOLD", state.index + 1, alerts_len)
                 } else {
-                    format!("{}/{}", state.index + 1, alerts.len())
+                    format!("{}/{}", state.index + 1, alerts_len)
                 };
                 ui.label(
                     RichText::new(idx_label)
-                        .font(FontId::monospace(8.5_f32))
+                        .font(FontId::monospace(9.0_f32))
                         .color(pal.text_dim),
                 );
 
-                let alert = &alerts[state.index];
                 let sev_col = pal.severity_color(alert.severity_rank);
 
                 // Severity badge
@@ -2905,14 +3225,14 @@ fn draw_bottom_alert_ticker(
                 // Headline + Detail
                 ui.label(
                     RichText::new(truncate_label(&alert.headline, 54))
-                        .font(FontId::monospace(9.5_f32))
+                        .font(FontId::monospace(10.0_f32))
                         .color(pal.accent_bright)
                         .strong(),
                 );
                 if !alert.detail.is_empty() {
                     ui.label(
                         RichText::new(format!("— {}", truncate_label(&alert.detail, 36)))
-                            .font(FontId::monospace(9.0_f32))
+                            .font(FontId::monospace(9.5_f32))
                             .color(pal.text),
                     );
                 }
@@ -2923,14 +3243,14 @@ fn draw_bottom_alert_ticker(
                     // [FOCUS] button: selects target & sets action.fly_to
                     let focus_btn = Button::new(
                         RichText::new("[FOCUS]")
-                            .font(FontId::monospace(9.0_f32))
+                            .font(FontId::monospace(9.5_f32))
                             .color(pal.accent_bright)
                             .strong(),
                     )
                     .fill(pal.bg_active)
                     .stroke(Stroke::new(1.0_f32, pal.accent))
                     .corner_radius(CornerRadius::same(1))
-                    .min_size(Vec2::new(0.0_f32, 17.0_f32));
+                    .min_size(Vec2::new(0.0_f32, 18.0_f32));
                     if ui
                         .add(focus_btn)
                         .on_hover_text("Select alert target and fly camera to location")
@@ -2941,16 +3261,18 @@ fn draw_bottom_alert_ticker(
                         action.fly_to = Some(alert.target.clone());
                     }
 
-                    // Source + age
-                    let age_min = (now - alert.time_utc).num_minutes().max(0);
-                    let age_str = if age_min < 60 {
-                        format!("{}m ago", age_min)
+                    // Source + age / countdown
+                    let diff_min = (now - alert.time_utc).num_minutes();
+                    let age_str = if diff_min < 0 {
+                        format_countdown(alert.time_utc, now)
+                    } else if diff_min < 60 {
+                        format!("{}m ago", diff_min)
                     } else {
-                        format!("{}h ago", age_min / 60)
+                        format!("{}h ago", diff_min / 60)
                     };
                     ui.label(
                         RichText::new(format!("{} · {}", alert.source, age_str))
-                            .font(FontId::monospace(8.5_f32))
+                            .font(FontId::monospace(9.0_f32))
                             .color(pal.text_dim),
                     );
                 });
@@ -2994,8 +3316,9 @@ fn draw_bottom_fkey_bar(
         .frame(frame)
         .show_separator_line(false)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.spacing_mut().item_spacing.y = 3.0_f32;
 
                 if fkey_pill(ui, "[1-6]", "STYLE", true, pal) {
                     let next_idx = (config.theme as usize + 1) % StyleTheme::ALL.len();
@@ -3040,13 +3363,15 @@ fn draw_bottom_fkey_bar(
                 let space_on = config.layers.satellites
                     || config.layers.orbits
                     || config.layers.aurora
-                    || config.layers.dsn_beams;
+                    || config.layers.dsn_beams
+                    || config.layers.launches;
                 if fkey_pill(ui, "[F1]", "SPACE", space_on, pal) {
                     let next = !space_on;
                     config.layers.satellites = next;
                     config.layers.orbits = next;
                     config.layers.aurora = next;
                     config.layers.dsn_beams = next;
+                    config.layers.launches = next;
                 }
 
                 if fkey_pill(ui, "[F2]", "AIR", config.layers.aircraft, pal) {
@@ -3117,7 +3442,7 @@ fn fkey_pill(ui: &mut Ui, key: &str, label: &str, active: bool, pal: &HudPalette
     let text = format!("{key} {label}");
     let btn = Button::new(
         RichText::new(text)
-            .font(FontId::monospace(9.0_f32))
+            .font(FontId::monospace(9.5_f32))
             .color(if active { pal.accent_bright } else { pal.text_dim }),
     )
     .fill(if active { pal.bg_active } else { pal.bg_deep })
@@ -3126,8 +3451,24 @@ fn fkey_pill(ui: &mut Ui, key: &str, label: &str, active: bool, pal: &HudPalette
         if active { pal.border } else { pal.border_dim },
     ))
     .corner_radius(CornerRadius::same(1))
-    .min_size(Vec2::new(0.0_f32, 17.0_f32));
+    .min_size(Vec2::new(0.0_f32, 18.0_f32));
     ui.add(btn).clicked()
+}
+
+fn format_countdown(net_utc: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (net_utc - now).num_seconds();
+    let sign = if secs >= 0 { "T-" } else { "T+" };
+    let abs = secs.unsigned_abs();
+    let days = abs / 86_400;
+    let hours = (abs % 86_400) / 3_600;
+    let mins = (abs % 3_600) / 60;
+    if days > 0 {
+        format!("{sign}{days}d {hours:02}h")
+    } else if hours > 0 {
+        format!("{sign}{hours}h {mins:02}m")
+    } else {
+        format!("{sign}{mins}m")
+    }
 }
 
 // ============================================================================

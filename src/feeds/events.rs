@@ -35,6 +35,7 @@ pub enum DisasterKind {
     Wildfire,
     Volcano,
     Cyclone,
+    Tsunami,
     Flood,
     Iceberg,
     ThermalHotspot,
@@ -50,6 +51,7 @@ impl DisasterKind {
             Self::Wildfire => "WILDFIRE",
             Self::Volcano => "VOLCANO",
             Self::Cyclone => "CYCLONE",
+            Self::Tsunami => "TSUNAMI",
             Self::Flood => "FLOOD",
             Self::Iceberg => "ICEBERG",
             Self::ThermalHotspot => "HOTSPOT",
@@ -123,6 +125,12 @@ fn parse_iso_utc(s: &str) -> Option<DateTime<Utc>> {
     let trimmed = s.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
+        return Some(dt.and_utc());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt.and_utc());
     }
     if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         return Some(d.and_hms_opt(0, 0, 0)?.and_utc());
@@ -322,6 +330,7 @@ pub fn parse_usgs_volcanoes(json: &str) -> Vec<GlobalEvent> {
             .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
         let lon_deg = item
             .get("longitude")
+            .or_else(|| item.get("long"))
             .or_else(|| item.get("lon"))
             .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
         let (Some(lat_deg), Some(lon_deg)) = (lat_deg, lon_deg) else {
@@ -333,6 +342,7 @@ pub fn parse_usgs_volcanoes(json: &str) -> Vec<GlobalEvent> {
         let id = item
             .get("vnum")
             .or_else(|| item.get("volcano_id"))
+            .or_else(|| item.get("noticeId"))
             .and_then(|v| {
                 v.as_str()
                     .map(str::to_string)
@@ -340,7 +350,8 @@ pub fn parse_usgs_volcanoes(json: &str) -> Vec<GlobalEvent> {
             })
             .unwrap_or_else(|| format!("volc_{lat_deg:.2}_{lon_deg:.2}"));
         let name = item
-            .get("volcano_name")
+            .get("vName")
+            .or_else(|| item.get("volcano_name"))
             .or_else(|| item.get("volcanoName"))
             .and_then(|v| v.as_str())
             .unwrap_or("Volcano");
@@ -355,8 +366,10 @@ pub fn parse_usgs_volcanoes(json: &str) -> Vec<GlobalEvent> {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let obs = item
-            .get("obs_fullname")
+            .get("noticeSynopsis")
+            .or_else(|| item.get("obs_fullname"))
             .or_else(|| item.get("observatory"))
+            .or_else(|| item.get("obs"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let severity = if color.is_empty() {
@@ -365,13 +378,16 @@ pub fn parse_usgs_volcanoes(json: &str) -> Vec<GlobalEvent> {
             format!("{alert} / {color}")
         };
         let url = item
-            .get("volcano_url")
+            .get("noticeUrl")
+            .or_else(|| item.get("volcano_url"))
             .or_else(|| item.get("v_url"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
         let time_utc = item
-            .get("sent_utc")
+            .get("sentUtc")
+            .or_else(|| item.get("sent_utc"))
+            .or_else(|| item.get("alertDate"))
             .or_else(|| item.get("notice_data"))
             .and_then(|v| v.as_str())
             .and_then(parse_iso_utc)
@@ -1153,23 +1169,55 @@ pub fn nasa_eonet_url() -> String {
     "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=100".to_string()
 }
 
-pub fn gdacs_url() -> String {
-    "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?alertlevel=Green;Orange;Red&eventlist=TC;FL;VO;WF;DR".to_string()
+pub fn gdacs_url(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/events/gdacs", r.trim_end_matches('/'))
+    } else {
+        "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?alertlevel=Green;Orange;Red&eventlist=TC;FL;VO;WF;DR".to_string()
+    }
 }
 
 pub fn nws_alerts_url() -> String {
     "https://api.weather.gov/alerts/active?status=actual&severity=Extreme,Severe,Moderate".to_string()
 }
 
-pub fn ioda_outages_url(now: DateTime<Utc>) -> String {
-    let from = (now - chrono::Duration::hours(6)).timestamp();
-    let until = now.timestamp();
-    format!("https://api.ioda.inetintel.cc.gatech.edu/v2/outages/alerts?from={from}&until={until}&entityType=country")
+pub fn nhc_storms_url(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/weather/nhc", r.trim_end_matches('/'))
+    } else {
+        "https://www.nhc.noaa.gov/CurrentStorms.json".to_string()
+    }
+}
+
+pub fn tsunami_ntwc_url(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/ocean/tsunami-ntwc", r.trim_end_matches('/'))
+    } else {
+        "https://www.tsunami.gov/events/xml/PAAQAtom.xml".to_string()
+    }
+}
+
+pub fn tsunami_ptwc_url(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/ocean/tsunami-ptwc", r.trim_end_matches('/'))
+    } else {
+        "https://www.tsunami.gov/events/xml/PHEBAtom.xml".to_string()
+    }
+}
+
+pub fn ioda_outages_url(now: DateTime<Utc>, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/events/ioda", r.trim_end_matches('/'))
+    } else {
+        let from = (now - chrono::Duration::hours(6)).timestamp();
+        let until = now.timestamp();
+        format!("https://api.ioda.inetintel.cc.gatech.edu/v2/outages/alerts?from={from}&until={until}&entityType=country")
+    }
 }
 
 pub fn gpsjam_manifest_url(relay: Option<&str>) -> String {
     if let Some(r) = relay {
-        format!("{}/api/events/gpsjam-manifest", r.trim_end_matches('/'))
+        format!("{}/api/ew/gpsjam-manifest", r.trim_end_matches('/'))
     } else {
         "https://gpsjam.org/data/manifest.csv".to_string()
     }
@@ -1177,18 +1225,211 @@ pub fn gpsjam_manifest_url(relay: Option<&str>) -> String {
 
 pub fn gpsjam_day_url(date: &str, relay: Option<&str>) -> String {
     if let Some(r) = relay {
-        format!("{}/api/events/gpsjam-day?date={date}", r.trim_end_matches('/'))
+        format!("{}/api/ew/gpsjam?date={date}", r.trim_end_matches('/'))
     } else {
         format!("https://gpsjam.org/data/{date}-h3_4.csv")
     }
 }
 
-pub fn nasa_firms_url(key: &str) -> String {
-    format!("https://firms.modaps.eosdis.nasa.gov/api/area/csv/{key}/VIIRS_SNPP_NRT/world/1")
+pub fn nasa_firms_url(key: &str, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/events/firms?key={key}", r.trim_end_matches('/'))
+    } else {
+        format!("https://firms.modaps.eosdis.nasa.gov/api/area/csv/{key}/VIIRS_SNPP_NRT/world/1")
+    }
 }
 
-pub fn acled_url(key: &str, email: &str) -> String {
-    format!("https://api.acleddata.com/acled/read?key={key}&email={email}&limit=250")
+pub fn acled_url(key: &str, email: &str, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/events/acled?key={key}&email={email}",
+            r.trim_end_matches('/')
+        )
+    } else {
+        format!("https://api.acleddata.com/acled/read?key={key}&email={email}&limit=250")
+    }
+}
+
+/// Parse NOAA NHC `CurrentStorms.json` active tropical cyclones.
+pub fn parse_nhc_current_storms(json: &str) -> Vec<GlobalEvent> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(storms) = root.get("activeStorms").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for s in storms {
+        let lat_deg = s
+            .get("latitudeNumeric")
+            .or_else(|| s.get("lat"))
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()));
+        let lon_deg = s
+            .get("longitudeNumeric")
+            .or_else(|| s.get("lon"))
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()));
+        let (Some(lat_deg), Some(lon_deg)) = (lat_deg, lon_deg) else {
+            continue;
+        };
+        if !valid_lat_lon(lat_deg, lon_deg) {
+            continue;
+        }
+        let id = s
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|x| format!("nhc_{x}"))
+            .unwrap_or_else(|| format!("nhc_{lat_deg:.2}_{lon_deg:.2}"));
+        let name = s
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Tropical Cyclone");
+        let cls = s
+            .get("classification")
+            .and_then(|v| v.as_str())
+            .unwrap_or("TC");
+        let intensity_kt = s
+            .get("intensity")
+            .and_then(|v| v.as_str().and_then(|x| x.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)));
+        let pressure_mb = s
+            .get("pressure")
+            .and_then(|v| v.as_str().and_then(|x| x.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)));
+        let severity = match (intensity_kt, pressure_mb) {
+            (Some(kt), Some(mb)) => format!("{cls} · {kt} kt · {mb} mb"),
+            (Some(kt), None) => format!("{cls} · {kt} kt"),
+            _ => cls.to_string(),
+        };
+        let movement = s
+            .get("movementDir")
+            .and_then(|v| v.as_u64())
+            .map(|d| format!("Heading {d}°"))
+            .unwrap_or_default();
+        let time_utc = s
+            .get("lastUpdate")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_utc)
+            .unwrap_or_else(Utc::now);
+        let url = s
+            .get("publicAdvisory")
+            .and_then(|a| a.get("url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://www.nhc.noaa.gov/")
+            .to_string();
+
+        out.push(GlobalEvent {
+            id,
+            title: format!("{cls} {name}"),
+            category: DisasterKind::Cyclone,
+            lat_deg,
+            lon_deg,
+            severity,
+            time_utc,
+            source: "NOAA-NHC".to_string(),
+            summary: movement,
+            url,
+            verified: true,
+        });
+    }
+    out
+}
+
+fn extract_xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start_idx = xml.find(&open)?;
+    let after_open = xml[start_idx + open.len()..].find('>')?;
+    let body_start = start_idx + open.len() + after_open + 1;
+    let end_rel = xml[body_start..].find(&close)?;
+    Some(xml[body_start..body_start + end_rel].trim())
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Parse NOAA NTWC / PTWC Tsunami Atom XML feeds (`PAAQAtom.xml`, `PHEBAtom.xml`).
+pub fn parse_tsunami_atom_xml(xml: &str, center: &str) -> Vec<GlobalEvent> {
+    let mut out = Vec::new();
+    let feed_title = extract_xml_tag_text(xml, "title").unwrap_or("Tsunami Bulletin");
+    let mut cursor = 0usize;
+
+    while let Some(rel) = xml[cursor..].find("<entry") {
+        let entry_start = cursor + rel;
+        let Some(end_rel) = xml[entry_start..].find("</entry>") else {
+            break;
+        };
+        let entry = &xml[entry_start..entry_start + end_rel + "</entry>".len()];
+        cursor = entry_start + end_rel + "</entry>".len();
+
+        let lat_deg = extract_xml_tag_text(entry, "geo:lat")
+            .and_then(|s| s.parse::<f64>().ok());
+        let lon_deg = extract_xml_tag_text(entry, "geo:long")
+            .or_else(|| extract_xml_tag_text(entry, "geo:lon"))
+            .and_then(|s| s.parse::<f64>().ok());
+        let (Some(lat_deg), Some(lon_deg)) = (lat_deg, lon_deg) else {
+            continue;
+        };
+        if !valid_lat_lon(lat_deg, lon_deg) {
+            continue;
+        }
+        let region = extract_xml_tag_text(entry, "title").unwrap_or("Ocean Basin");
+        let id = extract_xml_tag_text(entry, "id")
+            .map(|s| format!("tsunami_{center}_{s}"))
+            .unwrap_or_else(|| format!("tsunami_{center}_{lat_deg:.2}_{lon_deg:.2}"));
+        let time_utc = extract_xml_tag_text(entry, "updated")
+            .and_then(parse_iso_utc)
+            .unwrap_or_else(Utc::now);
+        let raw_summary = extract_xml_tag_text(entry, "summary").unwrap_or("");
+        let clean_summary = strip_html_tags(raw_summary);
+
+        let low = format!("{feed_title} {clean_summary}").to_ascii_lowercase();
+        let severity = if low.contains("warning") && !low.contains("no tsunami danger") {
+            "WARNING".to_string()
+        } else if low.contains("advisory") {
+            "ADVISORY".to_string()
+        } else if low.contains("watch") {
+            "WATCH".to_string()
+        } else {
+            "INFORMATION".to_string()
+        };
+
+        let url = entry
+            .find("href=\"https://www.tsunami.gov/")
+            .and_then(|i| {
+                let rest = &entry[i + 6..];
+                let end = rest.find('"')?;
+                Some(rest[..end].to_string())
+            })
+            .unwrap_or_else(|| "https://www.tsunami.gov/".to_string());
+
+        out.push(GlobalEvent {
+            id,
+            title: format!("Tsunami ({center}): {region}"),
+            category: DisasterKind::Tsunami,
+            lat_deg,
+            lon_deg,
+            severity,
+            time_utc,
+            source: format!("NOAA-{center}"),
+            summary: clean_summary.chars().take(240).collect(),
+            url,
+            verified: true,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1267,10 +1508,24 @@ mod tests {
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].category, DisasterKind::Cyclone);
 
-        let volc = r#"[{"vnum":"332010","volcano_name":"Kilauea","latitude":19.42,"longitude":-155.28,"alert_level":"WATCH","color_code":"ORANGE"}]"#;
+        let volc = r#"[{"vnum":"311120","vName":"Great Sitkin","lat":52.0765,"long":-176.1109,"alertLevel":"WATCH","colorCode":"ORANGE","sentUtc":"2026-12-18 20:19:40","noticeSynopsis":"Slow eruption of lava","noticeUrl":"https://volcanoes.usgs.gov/test"}]"#;
         let v = parse_usgs_volcanoes(volc);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].category, DisasterKind::Volcano);
+        assert_eq!(v[0].title, "Great Sitkin");
+        assert!((v[0].lon_deg - (-176.1109)).abs() < 1e-4);
+
+        let nhc = r#"{"activeStorms":[{"id":"al052026","name":"HELENE","classification":"HU","intensity":"105","pressure":"958","latitudeNumeric":26.4,"longitudeNumeric":-84.2,"movementDir":15}]}"#;
+        let storms = parse_nhc_current_storms(nhc);
+        assert_eq!(storms.len(), 1);
+        assert_eq!(storms[0].category, DisasterKind::Cyclone);
+        assert!(storms[0].severity.contains("105 kt"));
+
+        let tsunami_xml = r#"<feed><title>Tsunami Warning</title><entry><id>urn:1</id><title>Kuril Islands</title><updated>2026-12-18T13:05:56Z</updated><geo:lat>43.800</geo:lat><geo:long>147.700</geo:long><summary><div>Preliminary Magnitude 7.2</div></summary><link href="https://www.tsunami.gov/test.txt"/></entry></feed>"#;
+        let ts = parse_tsunami_atom_xml(tsunami_xml, "NTWC");
+        assert_eq!(ts.len(), 1);
+        assert_eq!(ts[0].category, DisasterKind::Tsunami);
+        assert_eq!(ts[0].severity, "WARNING");
 
         let firms = "latitude,longitude,bright_ti4,acq_date,acq_time,confidence\n35.1,-118.2,340.5,2026-12-19,0830,h\n";
         let f = parse_nasa_firms_csv(firms);

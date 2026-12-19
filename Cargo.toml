@@ -1,7 +1,8 @@
 [package]
 name = "terra-mctl"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2021"
+default-run = "terra-mctl"
 description = "1:1 WGS-84 real-time planetary telemetry & multi-style globe visualization engine (MCTL / Matrix / Crisp Modern / Orbital) for Desktop, Web/WASM, and Wallpaper Engine."
 license = "MIT"
 
@@ -65,6 +66,8 @@ web-sys = { version = "0.3", features = [
     "RequestMode",
     "Response",
     "WebSocket",
+    "Event",
+    "CloseEvent",
     "MessageEvent",
     "ErrorEvent",
     "BinaryType",
