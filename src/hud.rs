@@ -6,6 +6,8 @@
 //! inspector for all 12 telemetry entity types, a 26pt live alert ticker, and an authentic
 //! bottom function-key bar while keeping the planetary view unobstructed.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use egui::{
     Align, Align2, Area, Button, CollapsingHeader, Color32, Context, CornerRadius, FontId, Frame,
@@ -26,6 +28,7 @@ use crate::geo_data::GeoDataset;
 use crate::geodesy::{
     geodetic_to_flat_vec2, geodetic_to_world_vec3, julian_date, subsolar_point,
 };
+use crate::renderer::resolve_selected_pos;
 
 #[derive(Default, Debug, Clone)]
 pub struct HudAction {
@@ -338,8 +341,12 @@ pub fn draw_hud(
 
     // 8. Pinpoint Aggregated Local Weather Banner when zoomed into neighborhood/street scale (< 320 km)
     if config.layers.weather_badges && camera.altitude_km() < 320.0 && !config.wallpaper_mode {
-        if let Some(ref w) = telemetry.active_weather {
-            draw_pinpoint_weather_banner(ctx, w, &pal, &mut action, &mut telemetry.selected);
+        if let Some(pin) = telemetry.pinpoint_weather.clone() {
+            if draw_pinpoint_weather_banner(ctx, &pin, &pal) {
+                telemetry.selected_weather = Some(pin);
+                telemetry.selected = Some(SelectedTarget::WeatherPoint);
+                action.query_weather = None;
+            }
         }
     }
 
@@ -440,8 +447,12 @@ fn draw_screen_callouts(
         Pos2::new(14.0_f32, 34.0_f32),
         Pos2::new((hud_w - 14.0_f32).max(24.0_f32), (hud_h - bottom_pad).max(44.0_f32)),
     );
-    let mut placed_labels: Vec<Rect> = Vec::with_capacity(14);
+    let mut placed_labels: Vec<Rect> = Vec::with_capacity(48);
     let cam = camera.frame(viewport_w, viewport_h);
+
+    let anchor_mem_id = Id::new("terra_callout_anchor_mem");
+    let mut anchor_mem: HashMap<String, usize> =
+        ctx.data_mut(|d| d.get_temp::<HashMap<String, usize>>(anchor_mem_id).unwrap_or_default());
 
     let project_pt = |pos_globe: glam::Vec3, pos_flat: glam::Vec2| -> Option<Pos2> {
         let (px, _) = cam.project_to_screen(pos_globe, pos_flat)?;
@@ -449,10 +460,141 @@ fn draw_screen_callouts(
         bounds.contains(pt).then_some(pt)
     };
 
-    // Priority 0: Progressive Non-Overlapping Cartographic Labels (Countries -> Cities -> Streets)
+    // Priority 1: Always place SelectedTarget FIRST so weather badges & routine labels yield to it!
+    let selected_is_iss = telemetry.selected == Some(SelectedTarget::Satellite(ISS_NORAD_ID));
+    if let Some(ref sel) = telemetry.selected {
+        if !selected_is_iss {
+            draw_selected_target_callout(
+                &painter,
+                sel,
+                telemetry,
+                geo,
+                now,
+                pal,
+                bounds,
+                &project_pt,
+                &mut placed_labels,
+                &mut anchor_mem,
+            );
+        }
+    }
+
+    // Priority 2: Always label ISS (ZARYA) (altitude km + velocity km/s) before routine badges
+    if let Some(iss) = telemetry.find_satellite(ISS_NORAD_ID) {
+        if iss.valid {
+            let pos_globe = iss.world_pos.as_vec3();
+            let pos_flat = geodetic_to_flat_vec2(iss.lat_deg, iss.lon_deg);
+            if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                let title = if telemetry.track_iss {
+                    "ISS (ZARYA) [LOCK]"
+                } else {
+                    "ISS (ZARYA)"
+                };
+                let sub = format!("ALT {:.0} km  {:.2} km/s", iss.alt_km, iss.speed_kms);
+                draw_tactical_callout(
+                    &painter,
+                    pt,
+                    if selected_is_iss { 9.0_f32 } else { 7.5_f32 },
+                    pal.iss_col,
+                    title,
+                    Some(&sub),
+                    selected_is_iss,
+                    true,
+                    "ISS_ZARYA",
+                    pal,
+                    bounds,
+                    &mut placed_labels,
+                    &mut anchor_mem,
+                );
+            }
+        }
+    }
+
+    // Priority 3: Zoom-Adaptive Regional / City / Local-Area Weather Badges (yield cleanly to SelectedTarget & ISS!)
+    if config.layers.weather_badges {
+        let alt_km = camera.altitude_km();
+        let points: &[crate::feeds::weather::RegionalWeatherPoint] = if alt_km > 7_500.0 {
+            &telemetry.global_weather.zone_badges
+        } else if !telemetry.regional_weather.is_empty() {
+            &telemetry.regional_weather
+        } else {
+            &telemetry.global_weather.zone_badges
+        };
+
+        for pt in points {
+            let g = geodetic_to_world_vec3(pt.lat_deg, pt.lon_deg, 4_700.0);
+            let f = geodetic_to_flat_vec2(pt.lat_deg, pt.lon_deg);
+            let Some(center) = project_pt(g, f) else {
+                continue;
+            };
+            let Some((val_str, pill_col)) = format_weather_badge_value(pt, config.weather_metric) else {
+                continue;
+            };
+
+            let name_sz_font = if alt_km > 7_500.0 { 8.5_f32 } else { 9.5_f32 };
+            let name_txt = truncate_label(&pt.name, 16);
+            let name_galley = painter.layout_no_wrap(
+                name_txt.clone(),
+                FontId::monospace(name_sz_font),
+                Color32::from_rgb(235, 245, 250),
+            );
+            let val_galley = painter.layout_no_wrap(
+                val_str,
+                FontId::monospace(9.5_f32),
+                Color32::from_rgb(6, 12, 16),
+            );
+
+            let pill_pad = Vec2::new(5.5_f32, 1.5_f32);
+            let pill_sz = val_galley.size() + pill_pad * 2.0_f32;
+            let name_sz = name_galley.size();
+            let total_w = name_sz.x.max(pill_sz.x);
+            let total_h = name_sz.y + 2.5_f32 + pill_sz.y;
+            let total_rect = Rect::from_center_size(center, Vec2::new(total_w, total_h));
+            if !bounds.contains_rect(total_rect) {
+                continue;
+            }
+            if placed_labels
+                .iter()
+                .any(|r| r.expand(5.5_f32).intersects(total_rect))
+            {
+                continue;
+            }
+            placed_labels.push(total_rect);
+
+            // Crisp place name with subtle dark pill backing for legibility over bright Doppler radar
+            let name_pos = Pos2::new(center.x - name_sz.x * 0.5_f32, total_rect.top());
+            let name_bg = Rect::from_min_size(name_pos, name_sz).expand2(Vec2::new(3.0_f32, 0.5_f32));
+            painter.rect_filled(
+                name_bg,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(4, 9, 14, 155),
+            );
+            painter.galley(name_pos, name_galley, Color32::from_rgb(238, 246, 252));
+
+            // Sleek tactical color-coded metric pill right below place name
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(center.x - pill_sz.x * 0.5_f32, name_pos.y + name_sz.y + 2.5_f32),
+                pill_sz,
+            );
+            painter.rect_filled(pill_rect, CornerRadius::same(3), pill_col);
+            painter.rect_stroke(
+                pill_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(4, 10, 14, 195)),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                pill_rect.min + pill_pad,
+                val_galley,
+                Color32::from_rgb(6, 12, 16),
+            );
+        }
+    }
+
+    // Priority 4: Progressive Non-Overlapping Cartographic Labels (Countries -> Cities -> Streets)
     if config.layers.map_labels {
         let alt_km = camera.altitude_km();
-        let mut label_rects: Vec<Rect> = Vec::with_capacity(64);
+        let mut label_rects: Vec<Rect> = placed_labels.clone();
         let country_col = Color32::from_rgba_unmultiplied(
             pal.text_dim.r(),
             pal.text_dim.g(),
@@ -497,7 +639,6 @@ fn draw_screen_callouts(
             if draw_dot {
                 painter.circle_filled(pt, 1.6_f32, col);
             }
-            // Subtle dark halo for crisp contrast over sunlit continents & bright data lines
             painter.galley(
                 rect.min + Vec2::new(1.0_f32, 1.0_f32),
                 painter.layout_no_wrap(
@@ -560,139 +701,11 @@ fn draw_screen_callouts(
         }
     }
 
-    // Priority 0b: Zoom-Adaptive Regional / City / Local-Area Weather Badges (IMG_1818 style in TERRA-MCTL palette!)
-    if config.layers.weather_badges {
-        let alt_km = camera.altitude_km();
-        let points: &[crate::feeds::weather::RegionalWeatherPoint] = if alt_km > 7_500.0 {
-            &telemetry.global_weather.zone_badges
-        } else if !telemetry.regional_weather.is_empty() {
-            &telemetry.regional_weather
-        } else {
-            &telemetry.global_weather.zone_badges
-        };
-
-        let mut wx_rects: Vec<Rect> = Vec::with_capacity(32);
-        for pt in points {
-            let g = geodetic_to_world_vec3(pt.lat_deg, pt.lon_deg, 1_500.0);
-            let f = geodetic_to_flat_vec2(pt.lat_deg, pt.lon_deg);
-            let Some(center) = project_pt(g, f) else {
-                continue;
-            };
-            let Some((val_str, pill_col)) = format_weather_badge_value(pt, config.weather_metric) else {
-                continue;
-            };
-
-            let name_galley = painter.layout_no_wrap(
-                truncate_label(&pt.name, 16),
-                FontId::monospace(if alt_km > 7_500.0 { 8.5_f32 } else { 9.5_f32 }),
-                Color32::from_rgb(235, 245, 250),
-            );
-            let val_galley = painter.layout_no_wrap(
-                val_str,
-                FontId::monospace(9.5_f32),
-                Color32::from_rgb(6, 12, 16),
-            );
-
-            let pill_pad = Vec2::new(5.0_f32, 1.5_f32);
-            let pill_sz = val_galley.size() + pill_pad * 2.0_f32;
-            let name_sz = name_galley.size();
-            let total_w = name_sz.x.max(pill_sz.x);
-            let total_h = name_sz.y + 2.0_f32 + pill_sz.y;
-            let total_rect = Rect::from_center_size(center, Vec2::new(total_w, total_h));
-            if !bounds.contains_rect(total_rect) {
-                continue;
-            }
-            if wx_rects.iter().any(|r| r.expand(5.0_f32).intersects(total_rect)) {
-                continue;
-            }
-            wx_rects.push(total_rect);
-            placed_labels.push(total_rect);
-
-            // Crisp place name with dark readability shadow
-            let name_pos = Pos2::new(center.x - name_sz.x * 0.5_f32, total_rect.top());
-            painter.galley(
-                name_pos + Vec2::new(1.0_f32, 1.0_f32),
-                painter.layout_no_wrap(
-                    truncate_label(&pt.name, 16),
-                    FontId::monospace(if alt_km > 7_500.0 { 8.5_f32 } else { 9.5_f32 }),
-                    Color32::from_rgba_unmultiplied(2, 6, 10, 225),
-                ),
-                Color32::from_rgba_unmultiplied(2, 6, 10, 225),
-            );
-            painter.galley(name_pos, name_galley, Color32::from_rgb(235, 245, 250));
-
-            // Sleek tactical color-coded metric pill right below place name
-            let pill_rect = Rect::from_min_size(
-                Pos2::new(center.x - pill_sz.x * 0.5_f32, name_pos.y + name_sz.y + 2.0_f32),
-                pill_sz,
-            );
-            painter.rect_filled(pill_rect, CornerRadius::same(4), pill_col);
-            painter.rect_stroke(
-                pill_rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(4, 10, 14, 180)),
-                StrokeKind::Inside,
-            );
-            painter.galley(
-                pill_rect.min + pill_pad,
-                val_galley,
-                Color32::from_rgb(6, 12, 16),
-            );
-        }
-    }
-
-    // Priority 1: Always label ISS (ZARYA) (altitude km + velocity km/s)
-    let selected_is_iss = telemetry.selected == Some(SelectedTarget::Satellite(ISS_NORAD_ID));
-    if let Some(iss) = telemetry.find_satellite(ISS_NORAD_ID) {
-        if iss.valid {
-            let pos_globe = iss.world_pos.as_vec3();
-            let pos_flat = geodetic_to_flat_vec2(iss.lat_deg, iss.lon_deg);
-            if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                let title = if telemetry.track_iss {
-                    "ISS (ZARYA) [LOCK]"
-                } else {
-                    "ISS (ZARYA)"
-                };
-                let sub = format!("ALT {:.0} km  {:.2} km/s", iss.alt_km, iss.speed_kms);
-                draw_tactical_callout(
-                    &painter,
-                    pt,
-                    if selected_is_iss { 9.0_f32 } else { 7.5_f32 },
-                    pal.iss_col,
-                    title,
-                    Some(&sub),
-                    selected_is_iss,
-                    true,
-                    pal,
-                    bounds,
-                    &mut placed_labels,
-                );
-            }
-        }
-    }
-
-    // Priority 2: Always label telemetry.selected (if any, and not ISS already drawn)
-    if let Some(ref sel) = telemetry.selected {
-        if !selected_is_iss {
-            draw_selected_target_callout(
-                &painter,
-                sel,
-                telemetry,
-                geo,
-                now,
-                pal,
-                bounds,
-                &project_pt,
-                &mut placed_labels,
-            );
-        }
-    }
-
     // Routine callout cap so the globe remains clean & unobstructed
     const MAX_ROUTINE_CALLOUTS: usize = 7;
     let mut routine_count: usize = 0;
 
-    // Priority 3: Active NASA DSN ground stations (GOLDSTONE, MADRID, CANBERRA + top spacecraft)
+    // Priority 5: Active NASA DSN ground stations (GOLDSTONE, MADRID, CANBERRA + top spacecraft)
     if config.layers.dsn_beams && routine_count < MAX_ROUTINE_CALLOUTS {
         let mut complexes: Vec<(&'static str, f64, f64, String, usize)> = Vec::with_capacity(3);
         for link in &telemetry.dsn_links {
@@ -725,7 +738,7 @@ fn draw_screen_callouts(
             if selected_dsn_station == Some(complex) {
                 continue;
             }
-            let pos_globe = geodetic_to_world_vec3(lat, lon, 1_500.0_f64);
+            let pos_globe = geodetic_to_world_vec3(lat, lon, 5_000.0_f64);
             let pos_flat = geodetic_to_flat_vec2(lat, lon);
             if let Some(pt) = project_pt(pos_globe, pos_flat) {
                 let sub = if count > 1 {
@@ -742,9 +755,11 @@ fn draw_screen_callouts(
                     Some(&sub),
                     false,
                     false,
+                    &format!("DSN:{complex}"),
                     pal,
                     bounds,
                     &mut placed_labels,
+                    &mut anchor_mem,
                 ) {
                     routine_count += 1;
                 }
@@ -752,7 +767,7 @@ fn draw_screen_callouts(
         }
     }
 
-    // Priority 4: Up to 4 major M5.0+ earthquakes when config.layers.earthquakes is on
+    // Priority 6: Up to 4 major M5.0+ earthquakes when config.layers.earthquakes is on
     if config.layers.earthquakes && routine_count < MAX_ROUTINE_CALLOUTS {
         let selected_eq_id = match telemetry.selected {
             Some(SelectedTarget::Earthquake(ref id)) => Some(id.as_str()),
@@ -770,7 +785,7 @@ fn draw_screen_callouts(
             if selected_eq_id == Some(q.id.as_str()) {
                 continue;
             }
-            let pos_globe = geodetic_to_world_vec3(q.lat_deg, q.lon_deg, 1_200.0_f64);
+            let pos_globe = geodetic_to_world_vec3(q.lat_deg, q.lon_deg, 4_600.0_f64);
             let pos_flat = geodetic_to_flat_vec2(q.lat_deg, q.lon_deg);
             if let Some(pt) = project_pt(pos_globe, pos_flat) {
                 let title = format!("M{:.1} {}", q.magnitude, truncate_label(&q.place, 18));
@@ -789,9 +804,11 @@ fn draw_screen_callouts(
                     Some(&sub),
                     false,
                     false,
+                    &format!("EQ:{}", q.id),
                     pal,
                     bounds,
                     &mut placed_labels,
+                    &mut anchor_mem,
                 ) {
                     eq_labeled += 1;
                     routine_count += 1;
@@ -800,7 +817,7 @@ fn draw_screen_callouts(
         }
     }
 
-    // Priority 5: Next upcoming Orbital Rocket Launch pad when config.layers.launches is on
+    // Priority 7: Next upcoming Orbital Rocket Launch pad when config.layers.launches is on
     if config.layers.launches && routine_count < MAX_ROUTINE_CALLOUTS {
         let selected_launch_id = match telemetry.selected {
             Some(SelectedTarget::OrbitalLaunch(ref id)) => Some(id.as_str()),
@@ -808,7 +825,7 @@ fn draw_screen_callouts(
         };
         if let Some(l) = telemetry.launches.first() {
             if selected_launch_id != Some(l.id.as_str()) {
-                let pos_globe = geodetic_to_world_vec3(l.lat_deg, l.lon_deg, 1_500.0_f64);
+                let pos_globe = geodetic_to_world_vec3(l.lat_deg, l.lon_deg, 5_000.0_f64);
                 let pos_flat = geodetic_to_flat_vec2(l.lat_deg, l.lon_deg);
                 if let Some(pt) = project_pt(pos_globe, pos_flat) {
                     let sub = format!("{} · {}", format_countdown(l.net_utc, now), l.status_abbrev);
@@ -821,14 +838,21 @@ fn draw_screen_callouts(
                         Some(&sub),
                         false,
                         false,
+                        &format!("LCH:{}", l.id),
                         pal,
                         bounds,
                         &mut placed_labels,
+                        &mut anchor_mem,
                     );
                 }
             }
         }
     }
+
+    if anchor_mem.len() > 96 {
+        anchor_mem.clear();
+    }
+    ctx.data_mut(|d| d.insert_temp(anchor_mem_id, anchor_mem));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -842,463 +866,310 @@ fn draw_selected_target_callout<F>(
     bounds: Rect,
     project_pt: &F,
     placed_labels: &mut Vec<Rect>,
+    anchor_mem: &mut HashMap<String, usize>,
 ) where
     F: Fn(glam::Vec3, glam::Vec2) -> Option<Pos2>,
 {
-    match target {
+    // Single shared WGS-84 world anchor for BOTH GPU corner brackets and HUD reticle (zero parallax!)
+    let Some((pos_globe, pos_flat)) = resolve_selected_pos(target, telemetry, geo, now) else {
+        return;
+    };
+    let Some(pt) = project_pt(pos_globe, pos_flat) else {
+        return;
+    };
+    let target_key = format!("SEL:{target:?}");
+
+    let (radius, color, title, sub): (f32, Color32, String, Option<String>) = match target {
         SelectedTarget::Satellite(id) => {
-            if let Some(sat) = telemetry.find_satellite(*id) {
-                if sat.valid {
-                    let pos_globe = sat.world_pos.as_vec3();
-                    let pos_flat = geodetic_to_flat_vec2(sat.lat_deg, sat.lon_deg);
-                    if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                        let sub = format!(
-                            "NORAD {}  {:.0} km  {:.2} km/s",
-                            sat.norad_id, sat.alt_km, sat.speed_kms
-                        );
-                        draw_tactical_callout(
-                            painter,
-                            pt,
-                            8.5_f32,
-                            pal.accent_bright,
-                            &truncate_label(&sat.name, 22),
-                            Some(&sub),
-                            true,
-                            true,
-                            pal,
-                            bounds,
-                            placed_labels,
-                        );
-                    }
-                }
-            }
+            let Some(sat) = telemetry.find_satellite(*id).filter(|s| s.valid) else {
+                return;
+            };
+            (
+                8.5_f32,
+                pal.accent_bright,
+                truncate_label(&sat.name, 22),
+                Some(format!(
+                    "NORAD {}  {:.0} km  {:.2} km/s",
+                    sat.norad_id, sat.alt_km, sat.speed_kms
+                )),
+            )
         }
         SelectedTarget::Aircraft(icao) => {
-            if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == icao) {
-                let (lat, lon, alt_m) = ac.current_position(now);
-                let pos_globe = geodetic_to_world_vec3(lat, lon, alt_m);
-                let pos_flat = geodetic_to_flat_vec2(lat, lon);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let title = if ac.callsign.is_empty() {
-                        ac.icao24.as_str()
-                    } else {
-                        ac.callsign.as_str()
-                    };
-                    let alt_ft = (alt_m * 3.280_84_f64).round() as i64;
-                    let spd_kt = (ac.velocity_mps / 0.514_444_f64).round() as i64;
-                    let sub = format!("{} ft  {} kt  HDG {:03.0}°", alt_ft, spd_kt, ac.heading_deg);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.0_f32,
-                        pal.air_col,
-                        title,
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == icao) else {
+                return;
+            };
+            let (_, _, alt_m) = ac.current_position(now);
+            let title = if ac.callsign.is_empty() {
+                ac.icao24.clone()
+            } else {
+                ac.callsign.clone()
+            };
+            let alt_ft = (alt_m * 3.280_84_f64).round() as i64;
+            let spd_kt = (ac.velocity_mps / 0.514_444_f64).round() as i64;
+            (
+                8.0_f32,
+                if ac.is_military { pal.err } else { pal.air_col },
+                title,
+                Some(format!(
+                    "{} ft  {} kt  HDG {:03.0}°",
+                    alt_ft, spd_kt, ac.heading_deg
+                )),
+            )
         }
         SelectedTarget::Ship(mmsi) => {
-            if let Some(ship) = telemetry.ships.get(mmsi) {
-                let (lat, lon) = ship.current_position(now);
-                let pos_globe = geodetic_to_world_vec3(lat, lon, 600.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(lat, lon);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let sub = format!("{:.1} kt  COG {:03.0}°", ship.sog_knots, ship.cog_deg);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.0_f32,
-                        pal.ship_col,
-                        &truncate_label(&ship.name, 20),
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(ship) = telemetry.ships.get(mmsi) else {
+                return;
+            };
+            (
+                8.0_f32,
+                match ship.category {
+                    ShipCategory::Military => pal.err,
+                    ShipCategory::Fishing => pal.ok,
+                    _ => pal.ship_col,
+                },
+                truncate_label(&ship.name, 20),
+                Some(format!("{:.1} kt  COG {:03.0}°", ship.sog_knots, ship.cog_deg)),
+            )
         }
         SelectedTarget::Station(idx) => {
-            if let Some(st) = geo.landing_stations.get(*idx) {
-                let pos_globe = geodetic_to_world_vec3(st.lat, st.lon, 900.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(st.lat, st.lon);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let kind = if st.is_ixp {
-                        "TIER-1 IXP"
-                    } else {
-                        "SUBSEA LANDING"
-                    };
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.0_f32,
-                        pal.net_col,
-                        &truncate_label(&st.name, 22),
-                        Some(kind),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(st) = geo.landing_stations.get(*idx) else {
+                return;
+            };
+            let kind = if st.is_ixp {
+                "TIER-1 IXP"
+            } else {
+                "SUBSEA LANDING"
+            };
+            (
+                8.0_f32,
+                pal.net_col,
+                truncate_label(&st.name, 22),
+                Some(kind.to_string()),
+            )
         }
         SelectedTarget::Buoy(id) => {
-            if let Some(b) = telemetry.buoys.iter().find(|b| &b.id == id) {
-                let pos_globe = geodetic_to_world_vec3(b.lat_deg, b.lon_deg, 600.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(b.lat_deg, b.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let title = format!(
-                        "{} {}",
-                        if b.is_dart { "DART" } else { "BUOY" },
-                        b.id
-                    );
-                    let sub = match (b.wave_height_m, b.water_temp_c) {
-                        (Some(w), Some(t)) => format!("WV {:.1}m  WT {:.1}°C", w, t),
-                        (Some(w), None) => format!("WV {:.1}m", w),
-                        (None, Some(t)) => format!("WT {:.1}°C", t),
-                        (None, None) => truncate_label(&b.name, 20),
-                    };
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.0_f32,
-                        if b.is_dart { pal.warn } else { pal.ocean_col },
-                        &title,
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(b) = telemetry.buoys.iter().find(|b| &b.id == id) else {
+                return;
+            };
+            let title = format!("{} {}", if b.is_dart { "DART" } else { "BUOY" }, b.id);
+            let sub = match (b.wave_height_m, b.water_temp_c) {
+                (Some(w), Some(t)) => format!("WV {:.1}m  WT {:.1}°C", w, t),
+                (Some(w), None) => format!("WV {:.1}m", w),
+                (None, Some(t)) => format!("WT {:.1}°C", t),
+                (None, None) => truncate_label(&b.name, 20),
+            };
+            (
+                8.0_f32,
+                if b.is_dart { pal.warn } else { pal.ocean_col },
+                title,
+                Some(sub),
+            )
         }
         SelectedTarget::ArgoFloat(id) => {
-            if let Some(f) = telemetry
+            let Some(f) = telemetry
                 .argo_floats
                 .iter()
                 .find(|f| &f.id == id || &f.wmo_id == id)
-            {
-                let pos_globe = geodetic_to_world_vec3(f.lat_deg, f.lon_deg, 600.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(f.lat_deg, f.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let title = format!("ARGO {}", f.wmo_id);
-                    let sub = match f.cycle_number {
-                        Some(c) => format!("CYCLE #{}", c),
-                        None => "AUTONOMOUS FLOAT".to_string(),
-                    };
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.0_f32,
-                        pal.ocean_col,
-                        &title,
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            else {
+                return;
+            };
+            let sub = match f.cycle_number {
+                Some(c) => format!("CYCLE #{}", c),
+                None => "AUTONOMOUS FLOAT".to_string(),
+            };
+            (8.0_f32, pal.ocean_col, format!("ARGO {}", f.wmo_id), Some(sub))
         }
         SelectedTarget::Glider(id) => {
-            if let Some(g) = telemetry.gliders.iter().find(|g| &g.id == id) {
-                let pos_globe = geodetic_to_world_vec3(g.lat_deg, g.lon_deg, 600.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(g.lat_deg, g.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.0_f32,
-                        pal.ocean_col,
-                        &truncate_label(&g.id, 18),
-                        Some("IOOS GLIDER"),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(g) = telemetry.gliders.iter().find(|g| &g.id == id) else {
+                return;
+            };
+            (
+                8.0_f32,
+                pal.ocean_col,
+                truncate_label(&g.id, 18),
+                Some("IOOS GLIDER".to_string()),
+            )
         }
         SelectedTarget::Earthquake(id) => {
-            if let Some(q) = telemetry.earthquakes.iter().find(|q| &q.id == id) {
-                let pos_globe = geodetic_to_world_vec3(q.lat_deg, q.lon_deg, 1_200.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(q.lat_deg, q.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let title = format!("M{:.1} {}", q.magnitude, truncate_label(&q.place, 18));
-                    let sub = format!("DEPTH {:.1} km", q.depth_km);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.5_f32,
-                        if q.magnitude >= 6.0_f32 {
-                            pal.err
-                        } else {
-                            pal.quake_col
-                        },
-                        &title,
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(q) = telemetry.earthquakes.iter().find(|q| &q.id == id) else {
+                return;
+            };
+            (
+                8.5_f32,
+                if q.magnitude >= 6.0_f32 {
+                    pal.err
+                } else {
+                    pal.quake_col
+                },
+                format!("M{:.1} {}", q.magnitude, truncate_label(&q.place, 18)),
+                Some(format!("DEPTH {:.1} km", q.depth_km)),
+            )
         }
         SelectedTarget::GlobalEvent(id) => {
-            if let Some(ev) = telemetry.global_events.iter().find(|e| &e.id == id) {
-                let pos_globe = geodetic_to_world_vec3(ev.lat_deg, ev.lon_deg, 1_200.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(ev.lat_deg, ev.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let sub = format!("{} · {}", ev.category.label(), ev.source);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.5_f32,
-                        pal.warn,
-                        &truncate_label(&ev.title, 22),
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(ev) = telemetry.global_events.iter().find(|e| &e.id == id) else {
+                return;
+            };
+            (
+                8.5_f32,
+                pal.warn,
+                truncate_label(&ev.title, 22),
+                Some(format!("{} · {}", ev.category.label(), ev.source)),
+            )
         }
         SelectedTarget::WeatherWarning(id) => {
-            if let Some(w) = telemetry.weather_warnings.iter().find(|w| &w.id == id) {
-                let pos_globe = geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 1_500.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(w.lat_deg, w.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let col = if w.event.to_ascii_lowercase().contains("tornado")
-                        || w.severity.eq_ignore_ascii_case("Extreme")
-                    {
-                        pal.err
-                    } else {
-                        pal.warn
-                    };
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.5_f32,
-                        col,
-                        &truncate_label(&w.event, 22),
-                        Some(&truncate_label(&w.area_desc, 22)),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(w) = telemetry.weather_warnings.iter().find(|w| &w.id == id) else {
+                return;
+            };
+            let col = if w.event.to_ascii_lowercase().contains("tornado")
+                || w.severity.eq_ignore_ascii_case("Extreme")
+            {
+                pal.err
+            } else {
+                pal.warn
+            };
+            (
+                8.5_f32,
+                col,
+                truncate_label(&w.event, 22),
+                Some(truncate_label(&w.area_desc, 22)),
+            )
         }
         SelectedTarget::WeatherStation(id) => {
-            if let Some(s) = telemetry.weather_stations.iter().find(|s| &s.icao_id == id) {
-                let pos_globe = geodetic_to_world_vec3(s.lat_deg, s.lon_deg, 1_200.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(s.lat_deg, s.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let temp = s.temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into());
-                    let sub = format!("{temp} · {} · METAR", s.flight_cat);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.0_f32,
-                        pal.info,
-                        &format!("WX // {}", s.icao_id),
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(s) = telemetry.weather_stations.iter().find(|s| &s.icao_id == id) else {
+                return;
+            };
+            let temp = s
+                .temp_c
+                .map(|t| format!("{t:.1}°C"))
+                .unwrap_or_else(|| "--".into());
+            (
+                8.0_f32,
+                pal.info,
+                format!("WX // {}", s.icao_id),
+                Some(format!("{temp} · {} · METAR", s.flight_cat)),
+            )
         }
         SelectedTarget::WeatherPoint => {
-            if let Some(w) = telemetry.active_weather.as_ref() {
-                let pos_globe = geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 1_200.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(w.lat_deg, w.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let temp = w.temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "...".into());
-                    let sub = format!("{temp} · {} SRC · {}%", w.providers.len(), w.confidence_pct);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.5_f32,
-                        pal.info,
-                        &format!("WX // {}", truncate_label(&w.label, 18)),
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(w) = telemetry.selected_weather.as_ref() else {
+                return;
+            };
+            let temp = w
+                .temp_c
+                .map(|t| format!("{t:.1}°C"))
+                .unwrap_or_else(|| "...".into());
+            (
+                8.5_f32,
+                pal.info,
+                format!("WX // {}", truncate_label(&w.label, 18)),
+                Some(format!("{temp} · {} SRC · {}%", w.providers.len(), w.confidence_pct)),
+            )
         }
         SelectedTarget::InternetOutage(id) => {
-            if let Some(out) = telemetry.internet_outages.iter().find(|o| &o.id == id) {
-                let pos_globe = geodetic_to_world_vec3(out.lat_deg, out.lon_deg, 1_200.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(out.lat_deg, out.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let title = format!("IODA // {}", truncate_label(&out.entity_name, 16));
-                    let sub = format!("{} {}", out.datasource.to_uppercase(), out.level.to_uppercase());
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.5_f32,
-                        pal.err,
-                        &title,
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(out) = telemetry.internet_outages.iter().find(|o| &o.id == id) else {
+                return;
+            };
+            (
+                8.5_f32,
+                pal.err,
+                format!("IODA // {}", truncate_label(&out.entity_name, 16)),
+                Some(format!(
+                    "{} {}",
+                    out.datasource.to_uppercase(),
+                    out.level.to_uppercase()
+                )),
+            )
         }
         SelectedTarget::GpsJam(hex) => {
-            if let Some(z) = telemetry.gps_jam_zones.iter().find(|z| &z.hex_id == hex) {
-                let pos_globe = geodetic_to_world_vec3(z.lat_deg, z.lon_deg, 1_400.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(z.lat_deg, z.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let title = format!("GNSS EW // {:.0}% JAM", z.bad_ratio * 100.0);
-                    let sub = format!("H3 {} · {} BAD / {} OK", truncate_label(&z.hex_id, 10), z.bad_count, z.good_count);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.5_f32,
-                        pal.err,
-                        &title,
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(z) = telemetry.gps_jam_zones.iter().find(|z| &z.hex_id == hex) else {
+                return;
+            };
+            (
+                8.5_f32,
+                pal.err,
+                format!("GNSS EW // {:.0}% JAM", z.bad_ratio * 100.0),
+                Some(format!(
+                    "H3 {} · {} BAD / {} OK",
+                    truncate_label(&z.hex_id, 10),
+                    z.bad_count,
+                    z.good_count
+                )),
+            )
         }
         SelectedTarget::DsnDish(dish_name) => {
-            if let Some(d) = telemetry.dsn_links.iter().find(|d| &d.dish_name == dish_name) {
-                let pos_globe = geodetic_to_world_vec3(d.station_lat, d.station_lon, 1_500.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(d.station_lat, d.station_lon);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let title = format!("{} {}", dsn_complex_upper(&d.station_name), d.dish_name);
-                    let sub = format!("LINK ↔ {}", d.spacecraft);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.5_f32,
-                        pal.dsn_col,
-                        &title,
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(d) = telemetry.dsn_links.iter().find(|d| &d.dish_name == dish_name) else {
+                return;
+            };
+            (
+                8.5_f32,
+                pal.dsn_col,
+                format!("{} {}", dsn_complex_upper(&d.station_name), d.dish_name),
+                Some(format!("LINK ↔ {}", d.spacecraft)),
+            )
         }
         SelectedTarget::OrbitalLaunch(id) => {
-            if let Some(l) = telemetry.launches.iter().find(|l| &l.id == id) {
-                let pos_globe = geodetic_to_world_vec3(l.lat_deg, l.lon_deg, 1_500.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(l.lat_deg, l.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let sub = format!("{} · {}", format_countdown(l.net_utc, now), l.pad_name);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.5_f32,
-                        pal.ok,
-                        &truncate_label(&l.name, 24),
-                        Some(&truncate_label(&sub, 28)),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(l) = telemetry.launches.iter().find(|l| &l.id == id) else {
+                return;
+            };
+            let sub = format!("{} · {}", format_countdown(l.net_utc, now), l.pad_name);
+            (
+                8.5_f32,
+                pal.ok,
+                truncate_label(&l.name, 24),
+                Some(truncate_label(&sub, 28)),
+            )
         }
         SelectedTarget::SubmarineCable(idx) => {
-            if let Some(c) = geo.cables.get(*idx) {
-                let pos_globe = glam::Vec3::from_array(c.pos_globe);
-                let pos_flat = glam::Vec2::from_array(c.pos_flat);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let sub = format!(
-                        "{:.0} Tbps · {:.0} km · {} peers",
-                        c.capacity_tbps, c.length_km, c.redundancy_peers
-                    );
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.0_f32,
-                        pal.net_col,
-                        &format!("CABLE // {}", truncate_label(&c.name, 20)),
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(c) = geo.cables.get(*idx) else {
+                return;
+            };
+            (
+                8.0_f32,
+                pal.net_col,
+                format!("CABLE // {}", truncate_label(&c.name, 20)),
+                Some(format!(
+                    "{:.0} Tbps · {:.0} km · {} peers",
+                    c.capacity_tbps, c.length_km, c.redundancy_peers
+                )),
+            )
         }
         SelectedTarget::NewsItem(id) => {
-            if let Some(n) = telemetry.news_items.iter().find(|n| &n.id == id) {
-                let pos_globe = geodetic_to_world_vec3(n.lat_deg, n.lon_deg, 1_500.0_f64);
-                let pos_flat = geodetic_to_flat_vec2(n.lat_deg, n.lon_deg);
-                if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                    let col = if n.is_military_related { pal.err } else { pal.warn };
-                    let tag = if n.is_military_related { "MIL NEWS" } else { "WORLD" };
-                    let sub = format!("{} · {}", n.region_label, n.source);
-                    draw_tactical_callout(
-                        painter,
-                        pt,
-                        8.5_f32,
-                        col,
-                        &format!("{tag} // {}", truncate_label(&n.title, 22)),
-                        Some(&sub),
-                        true,
-                        true,
-                        pal,
-                        bounds,
-                        placed_labels,
-                    );
-                }
-            }
+            let Some(n) = telemetry.news_items.iter().find(|n| &n.id == id) else {
+                return;
+            };
+            let col = if n.is_military_related {
+                pal.err
+            } else {
+                pal.warn
+            };
+            let tag = if n.is_military_related {
+                "MIL NEWS"
+            } else {
+                "WORLD"
+            };
+            (
+                8.5_f32,
+                col,
+                format!("{tag} // {}", truncate_label(&n.title, 22)),
+                Some(format!("{} · {}", n.region_label, n.source)),
+            )
         }
-    }
+    };
+
+    draw_tactical_callout(
+        painter,
+        pt,
+        radius,
+        color,
+        &title,
+        sub.as_deref(),
+        true,
+        true,
+        &target_key,
+        pal,
+        bounds,
+        placed_labels,
+        anchor_mem,
+    );
 }
 
 fn dsn_complex_upper(name: &str) -> &'static str {
@@ -1314,7 +1185,99 @@ fn dsn_complex_upper(name: &str) -> &'static str {
     }
 }
 
-/// Draw a tactical reticle + leader line + monospace label box.
+/// Pure, unit-tested callout placement solver with temporal anchor hysteresis.
+/// Preserves the previously chosen quadrant `(0..4)` as long as it remains inside `bounds`
+/// and free of collisions with higher-priority labels, eliminating scroll-out/scroll-in bounce.
+pub(crate) fn select_callout_rect_with_hysteresis(
+    center: Pos2,
+    radius: f32,
+    box_size: Vec2,
+    bounds: Rect,
+    placed_labels: &[Rect],
+    prev_quadrant: Option<usize>,
+    force_place: bool,
+) -> Option<(Rect, usize)> {
+    let raw_candidates = [
+        Pos2::new(
+            center.x + radius + 11.0_f32,
+            center.y - box_size.y * 0.5_f32 - 4.0_f32,
+        ),
+        Pos2::new(center.x + radius + 11.0_f32, center.y + radius + 4.0_f32),
+        Pos2::new(
+            center.x - radius - 11.0_f32 - box_size.x,
+            center.y - box_size.y * 0.5_f32 - 4.0_f32,
+        ),
+        Pos2::new(
+            center.x - radius - 11.0_f32 - box_size.x,
+            center.y + radius + 4.0_f32,
+        ),
+    ];
+
+    let clamp_rect = |origin: Pos2| -> Rect {
+        Rect::from_min_size(
+            Pos2::new(
+                origin.x.clamp(
+                    bounds.left(),
+                    (bounds.right() - box_size.x).max(bounds.left()),
+                ),
+                origin.y.clamp(
+                    bounds.top(),
+                    (bounds.bottom() - box_size.y).max(bounds.top()),
+                ),
+            ),
+            box_size,
+        )
+    };
+
+    let collides = |r: Rect| -> bool {
+        placed_labels
+            .iter()
+            .any(|existing| existing.expand(3.0_f32).intersects(r))
+    };
+
+    // Build priority order: previously anchored quadrant FIRST, then natural order 0..4
+    let mut order = [0usize, 1, 2, 3];
+    if let Some(prev) = prev_quadrant.filter(|&i| i < 4) {
+        order[0] = prev;
+        let mut slot = 1;
+        for idx in 0..4 {
+            if idx != prev {
+                order[slot] = idx;
+                slot += 1;
+            }
+        }
+    }
+
+    // Pass 1: Prefer an unclipped candidate (within 4pt tolerance) that doesn't collide
+    let loose_bounds = bounds.expand(4.0_f32);
+    for idx in order {
+        let raw_r = Rect::from_min_size(raw_candidates[idx], box_size);
+        if loose_bounds.contains_rect(raw_r) {
+            let clamped = clamp_rect(raw_candidates[idx]);
+            if !collides(clamped) {
+                return Some((clamped, idx));
+            }
+        }
+    }
+
+    // Pass 2: Any clamped candidate that doesn't collide (keeping prev_quadrant first)
+    for idx in order {
+        let clamped = clamp_rect(raw_candidates[idx]);
+        if !collides(clamped) {
+            return Some((clamped, idx));
+        }
+    }
+
+    // Pass 3: If force_place, stay on prev_quadrant (or 0) clamped cleanly inside bounds — never bounce!
+    if force_place {
+        let keep = prev_quadrant.filter(|&i| i < 4).unwrap_or(0);
+        return Some((clamp_rect(raw_candidates[keep]), keep));
+    }
+
+    None
+}
+
+/// Draw a tactical reticle + leader line + monospace label box with temporal anchor hysteresis.
 /// If `force_place` is `false`, skips drawing cleanly when every candidate overlaps an existing label.
 #[allow(clippy::too_many_arguments)]
 fn draw_tactical_callout(
@@ -1326,9 +1289,11 @@ fn draw_tactical_callout(
     subtitle: Option<&str>,
     selected: bool,
     force_place: bool,
+    anchor_key: &str,
     pal: &HudPalette,
     bounds: Rect,
     placed_labels: &mut Vec<Rect>,
+    anchor_mem: &mut HashMap<String, usize>,
 ) -> bool {
     let title_font = FontId::monospace(10.5_f32);
     let sub_font = FontId::monospace(9.0_f32);
@@ -1346,63 +1311,19 @@ fn draw_tactical_callout(
     let pad = Vec2::new(5.0_f32, 3.0_f32);
     let box_size = Vec2::new(content_w, content_h) + pad * 2.0_f32;
 
-    let candidates = [
-        Pos2::new(
-            center.x + radius + 11.0_f32,
-            center.y - box_size.y * 0.5_f32 - 4.0_f32,
-        ),
-        Pos2::new(center.x + radius + 11.0_f32, center.y + radius + 4.0_f32),
-        Pos2::new(
-            center.x - radius - 11.0_f32 - box_size.x,
-            center.y - box_size.y * 0.5_f32 - 4.0_f32,
-        ),
-        Pos2::new(
-            center.x - radius - 11.0_f32 - box_size.x,
-            center.y + radius + 4.0_f32,
-        ),
-    ];
-
-    let mut chosen: Option<Rect> = None;
-    for cand in candidates {
-        let r = Rect::from_min_size(
-            Pos2::new(
-                cand.x.clamp(
-                    bounds.left(),
-                    (bounds.right() - box_size.x).max(bounds.left()),
-                ),
-                cand.y.clamp(
-                    bounds.top(),
-                    (bounds.bottom() - box_size.y).max(bounds.top()),
-                ),
-            ),
-            box_size,
-        );
-        if !placed_labels
-            .iter()
-            .any(|existing| existing.expand(3.0_f32).intersects(r))
-        {
-            chosen = Some(r);
-            break;
-        }
-    }
-
-    let chosen = match chosen {
-        Some(r) => r,
-        None if force_place => Rect::from_min_size(
-            Pos2::new(
-                candidates[0].x.clamp(
-                    bounds.left(),
-                    (bounds.right() - box_size.x).max(bounds.left()),
-                ),
-                candidates[0].y.clamp(
-                    bounds.top(),
-                    (bounds.bottom() - box_size.y).max(bounds.top()),
-                ),
-            ),
-            box_size,
-        ),
-        None => return false,
+    let prev_quad = anchor_mem.get(anchor_key).copied();
+    let Some((chosen, chosen_quad)) = select_callout_rect_with_hysteresis(
+        center,
+        radius,
+        box_size,
+        bounds,
+        placed_labels,
+        prev_quad,
+        force_place,
+    ) else {
+        return false;
     };
+    anchor_mem.insert(anchor_key.to_string(), chosen_quad);
     placed_labels.push(chosen);
 
     // Reticle corner brackets
@@ -3643,7 +3564,7 @@ fn draw_target_details(
         }
         SelectedTarget::WeatherStation(id) => {
             let st = telemetry.weather_stations.iter().find(|s| &s.icao_id == id).cloned();
-            let agg = telemetry.active_weather.clone();
+            let agg = telemetry.selected_weather.clone();
             if let Some(ref w) = agg {
                 draw_aggregated_weather_panel(ui, w, st.as_ref(), pal);
             } else if let Some(ref s) = st {
@@ -3662,7 +3583,7 @@ fn draw_target_details(
             }
         }
         SelectedTarget::WeatherPoint => {
-            if let Some(w) = telemetry.active_weather.clone() {
+            if let Some(w) = telemetry.selected_weather.clone() {
                 draw_aggregated_weather_panel(ui, &w, None, pal);
             } else {
                 draw_missing_target(ui, pal);
@@ -4722,13 +4643,13 @@ fn format_weather_badge_value(
     }
 }
 
+/// Returns `true` if the user clicked `[DETAILS]` to promote the pinpoint banner to `SelectedTarget::WeatherPoint`.
 fn draw_pinpoint_weather_banner(
     ctx: &Context,
     w: &crate::feeds::weather::AggregatedWeather,
     pal: &HudPalette,
-    action: &mut HudAction,
-    selected: &mut Option<SelectedTarget>,
-) {
+) -> bool {
+    let mut clicked_details = false;
     Area::new(Id::new("terra_pinpoint_wx_banner"))
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0_f32, 36.0_f32))
         .order(Order::Middle)
@@ -4786,10 +4707,91 @@ fn draw_pinpoint_weather_banner(
                         .stroke(Stroke::new(1.0_f32, pal.accent))
                         .corner_radius(CornerRadius::same(1));
                         if ui.add(btn).clicked() {
-                            *selected = Some(SelectedTarget::WeatherPoint);
-                            action.query_weather = None;
+                            clicked_details = true;
                         }
                     });
                 });
         });
+    clicked_details
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feeds::weather::AggregatedWeather;
+
+    #[test]
+    fn callout_hysteresis_keeps_anchor_quadrant_and_prevents_bounce() {
+        let bounds = Rect::from_min_max(Pos2::new(10.0, 30.0), Pos2::new(1900.0, 1020.0));
+        let box_sz = Vec2::new(150.0, 32.0);
+        // Initially anchored to left quadrant (2)
+        let (r1, q1) = select_callout_rect_with_hysteresis(
+            Pos2::new(900.0, 500.0),
+            8.5,
+            box_sz,
+            bounds,
+            &[],
+            Some(2),
+            true,
+        )
+        .unwrap();
+        assert_eq!(q1, 2);
+        assert!(r1.right() < 900.0);
+
+        // Even after slight scroll movement where quadrant 0 is also free, hysteresis keeps quadrant 2!
+        let (_r2, q2) = select_callout_rect_with_hysteresis(
+            Pos2::new(880.0, 495.0),
+            8.5,
+            box_sz,
+            bounds,
+            &[],
+            Some(q1),
+            true,
+        )
+        .unwrap();
+        assert_eq!(q2, 2);
+
+        // Only switches away from quadrant 2 when left edge clips it!
+        let (_r3, q3) = select_callout_rect_with_hysteresis(
+            Pos2::new(40.0, 495.0),
+            8.5,
+            box_sz,
+            bounds,
+            &[],
+            Some(2),
+            true,
+        )
+        .unwrap();
+        assert!(q3 == 0 || q3 == 1);
+    }
+
+    #[test]
+    fn selected_weather_and_pinpoint_weather_are_decoupled_and_anchor_matches_renderer() {
+        let mut tele = TelemetryState::new();
+        let geo = GeoDataset::build_embedded();
+        tele.selected_weather = Some(AggregatedWeather::loading_placeholder(
+            "London".into(),
+            51.507,
+            -0.128,
+        ));
+        tele.pinpoint_weather = Some(AggregatedWeather::loading_placeholder(
+            "Sheffield".into(),
+            53.381,
+            -1.470,
+        ));
+        tele.selected = Some(SelectedTarget::WeatherPoint);
+
+        // Changing pinpoint_weather must NEVER move the resolved SelectedTarget::WeatherPoint anchor!
+        let (pg1, pf1) =
+            resolve_selected_pos(&SelectedTarget::WeatherPoint, &tele, &geo, Utc::now()).unwrap();
+        tele.pinpoint_weather = Some(AggregatedWeather::loading_placeholder(
+            "Edinburgh".into(),
+            55.953,
+            -3.188,
+        ));
+        let (pg2, pf2) =
+            resolve_selected_pos(&SelectedTarget::WeatherPoint, &tele, &geo, Utc::now()).unwrap();
+        assert!((pg1 - pg2).length() < 1e-6);
+        assert!((pf1 - pf2).length() < 1e-6);
+    }
 }

@@ -270,7 +270,7 @@ impl PlanetCamera {
         let base_half_h = FLAT_MAP_HALF_HEIGHT
             .max(FLAT_MAP_HALF_WIDTH / self.aspect.max(0.25))
             / 0.94;
-        base_half_h / self.flat_zoom.clamp(0.85, 24.0)
+        base_half_h / self.flat_zoom.clamp(0.85, 36.0)
     }
 
     pub fn orbit_drag(&mut self, dx_px: f32, dy_px: f32, viewport_h: f32) {
@@ -284,21 +284,23 @@ impl PlanetCamera {
                 + (dy_px as f64 * world_per_px) as f32)
                 .clamp(-(FLAT_MAP_HALF_HEIGHT as f32), FLAT_MAP_HALF_HEIGHT as f32);
         } else {
-            let scale = (self.distance - 0.92).max(0.025) * 110.0 / vh;
+            let alt_frac = (self.altitude_km / WGS84_A_KM).max(0.0018);
+            let scale = (alt_frac * 102.0).clamp(0.18, 280.0) / vh;
             self.target_lon_deg -= dx_px as f64 * scale;
             self.target_lat_deg = (self.target_lat_deg + dy_px as f64 * scale).clamp(-85.0, 85.0);
         }
     }
 
     pub fn zoom(&mut self, delta: f32) {
+        let clamped_delta = delta.clamp(-4.0, 4.0) as f64;
         if self.morph > 0.5 {
-            let factor = (delta as f64 * 0.14).exp();
-            self.target_flat_zoom = (self.target_flat_zoom * factor).clamp(0.95, 22.0);
+            let factor = (clamped_delta * 0.14).exp();
+            self.target_flat_zoom = (self.target_flat_zoom * factor).clamp(0.95, 36.0);
             // Keep 3D altitude roughly synced when switching back
             self.target_altitude_km =
                 (14_500.0 / self.target_flat_zoom).clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
         } else {
-            let factor = (-delta as f64 * 0.14).exp();
+            let factor = (-clamped_delta * 0.14).exp();
             self.target_altitude_km =
                 (self.target_altitude_km * factor).clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
         }

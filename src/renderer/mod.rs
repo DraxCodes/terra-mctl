@@ -2169,7 +2169,7 @@ pub fn resolve_selected_pos(
                     geodetic_to_flat_vec2(s.lat_deg, s.lon_deg),
                 )
             }),
-        SelectedTarget::WeatherPoint => telemetry.active_weather.as_ref().map(|w| {
+        SelectedTarget::WeatherPoint => telemetry.selected_weather.as_ref().map(|w| {
             (
                 geodetic_to_world_vec3(w.lat_deg, w.lon_deg, 4_700.0),
                 geodetic_to_flat_vec2(w.lat_deg, w.lon_deg),

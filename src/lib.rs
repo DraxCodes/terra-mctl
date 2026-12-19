@@ -29,7 +29,7 @@ use crate::feeds::ships::ShipCategory;
 use crate::feeds::{
     request_aggregated_weather, request_aircraft_enrichment, request_local_radar,
     request_regional_weather, request_street_labels, spawn_feeds, SelectedTarget, SharedTelemetry,
-    TelemetryState,
+    TelemetryState, WeatherTargetSlot,
 };
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
@@ -231,7 +231,7 @@ impl TerraApp {
                 }
             }
             SelectedTarget::WeatherPoint => {
-                if let Some(w) = tele.active_weather.as_ref() {
+                if let Some(w) = tele.selected_weather.as_ref() {
                     self.camera.fly_to(w.lat_deg, w.lon_deg, 0.0, 3_200.0);
                 }
             }
@@ -372,7 +372,7 @@ impl TerraApp {
                     &tele.regional_weather
                 };
             for pt in pts {
-                let g = geodetic_to_world_vec3(pt.lat_deg, pt.lon_deg, 1_500.0);
+                let g = geodetic_to_world_vec3(pt.lat_deg, pt.lon_deg, 4_700.0);
                 let f = geodetic_to_flat_vec2(pt.lat_deg, pt.lon_deg);
                 if let Some((screen, _)) = cam.project_to_screen(g, f) {
                     let d = screen.distance(click);
@@ -577,7 +577,13 @@ impl TerraApp {
             request_aircraft_enrichment(self.telemetry.clone(), icao, cs);
         }
         if let Some((lbl, lat, lon)) = fetch_wx {
-            request_aggregated_weather(self.telemetry.clone(), lbl, lat, lon);
+            request_aggregated_weather(
+                self.telemetry.clone(),
+                lbl,
+                lat,
+                lon,
+                WeatherTargetSlot::Selected,
+            );
         }
     }
 
@@ -921,7 +927,13 @@ impl TerraApp {
             if let Ok(mut tele) = self.telemetry.lock() {
                 tele.selected = Some(SelectedTarget::WeatherPoint);
             }
-            request_aggregated_weather(self.telemetry.clone(), lbl, lat, lon);
+            request_aggregated_weather(
+                self.telemetry.clone(),
+                lbl,
+                lat,
+                lon,
+                WeatherTargetSlot::Selected,
+            );
         }
     }
 }

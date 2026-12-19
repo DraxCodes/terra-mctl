@@ -63,6 +63,14 @@ impl FeedStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeatherTargetSlot {
+    /// Explicit user click / LOCAL WX / details inspection (never overwritten by auto-pinpoint)
+    Selected,
+    /// Automatic crosshair pinpoint aggregation below 320 km altitude
+    Pinpoint,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectedTarget {
     Satellite(u64),
@@ -181,7 +189,10 @@ pub struct TelemetryState {
     pub weather_meta: FeedMeta,
     pub weather_stations: Vec<WeatherStation>,
     pub weather_stations_meta: FeedMeta,
-    pub active_weather: Option<AggregatedWeather>,
+    /// Explicitly selected weather point (clicked badge / METAR / LOCAL WX / banner DETAILS)
+    pub selected_weather: Option<AggregatedWeather>,
+    /// Automatic crosshair pinpoint weather below 320 km altitude (decoupled from selected_weather)
+    pub pinpoint_weather: Option<AggregatedWeather>,
     pub global_weather: GlobalWeatherGrid,
     pub global_weather_meta: FeedMeta,
     pub global_radar: GlobalRadarGrid,
@@ -251,7 +262,8 @@ impl TelemetryState {
             weather_meta: FeedMeta::default(),
             weather_stations: Vec::new(),
             weather_stations_meta: FeedMeta::default(),
-            active_weather: None,
+            selected_weather: None,
+            pinpoint_weather: None,
             global_weather: GlobalWeatherGrid::empty(),
             global_weather_meta: FeedMeta::default(),
             global_radar: GlobalRadarGrid::empty(),
@@ -2676,17 +2688,23 @@ pub fn request_aircraft_enrichment(state: SharedTelemetry, icao24: String, calls
 /// On-demand Multi-Provider Aggregated Global & Local Weather query for any `(lat, lon)`.
 /// Queries Open-Meteo (ECMWF + NOAA GFS + DWD ICON + 5-day forecast + Air Quality + Marine),
 /// MET Norway, Bright Sky DWD (in Europe), plus blends nearest live METAR station & NOAA NDBC buoy!
-pub fn request_aggregated_weather(state: SharedTelemetry, label: String, lat_deg: f64, lon_deg: f64) {
+pub fn request_aggregated_weather(
+    state: SharedTelemetry,
+    label: String,
+    lat_deg: f64,
+    lon_deg: f64,
+    slot: WeatherTargetSlot,
+) {
     // Capture nearby live ground-truth METAR station & NDBC ocean buoy already in memory (< ~120 km)
     let mut local_samples: Vec<weather::ProviderSample> = Vec::new();
     let mut buoy_marine: Option<weather::MarineWeatherSnapshot> = None;
     {
         let Ok(mut g) = state.lock() else { return };
-        g.active_weather = Some(AggregatedWeather::loading_placeholder(
-            label.clone(),
-            lat_deg,
-            lon_deg,
-        ));
+        let placeholder = AggregatedWeather::loading_placeholder(label.clone(), lat_deg, lon_deg);
+        match slot {
+            WeatherTargetSlot::Selected => g.selected_weather = Some(placeholder),
+            WeatherTargetSlot::Pinpoint => g.pinpoint_weather = Some(placeholder),
+        }
 
         let deg_dist_sq = |a_lat: f64, a_lon: f64| -> f64 {
             let dlat = a_lat - lat_deg;
@@ -2860,7 +2878,10 @@ pub fn request_aggregated_weather(state: SharedTelemetry, label: String, lat_deg
                         label, lat_deg, lon_deg, samples, aq, marine, daily,
                     );
                     if let Ok(mut g) = state.lock() {
-                        g.active_weather = Some(report);
+                        match slot {
+                            WeatherTargetSlot::Selected => g.selected_weather = Some(report),
+                            WeatherTargetSlot::Pinpoint => g.pinpoint_weather = Some(report),
+                        }
                     }
                 });
             })
@@ -2894,7 +2915,10 @@ pub fn request_aggregated_weather(state: SharedTelemetry, label: String, lat_deg
                 label, lat_deg, lon_deg, samples, aq, marine, daily,
             );
             if let Ok(mut g) = state.lock() {
-                g.active_weather = Some(report);
+                match slot {
+                    WeatherTargetSlot::Selected => g.selected_weather = Some(report),
+                    WeatherTargetSlot::Pinpoint => g.pinpoint_weather = Some(report),
+                }
             }
         });
     }
@@ -3238,7 +3262,13 @@ pub fn request_regional_weather(
                         let lbl = center_place_name.unwrap_or_else(|| {
                             format!("{:.2}°, {:.2}°", lat_deg, lon_deg)
                         });
-                        request_aggregated_weather(st_clone, lbl, lat_deg, lon_deg);
+                        request_aggregated_weather(
+                            st_clone,
+                            lbl,
+                            lat_deg,
+                            lon_deg,
+                            WeatherTargetSlot::Pinpoint,
+                        );
                     }
                 });
             })
@@ -3287,7 +3317,13 @@ pub fn request_regional_weather(
             }
             if need_pinpoint {
                 let lbl = center_place_name.unwrap_or_else(|| format!("{:.2}°, {:.2}°", lat_deg, lon_deg));
-                request_aggregated_weather(st_clone, lbl, lat_deg, lon_deg);
+                request_aggregated_weather(
+                    st_clone,
+                    lbl,
+                    lat_deg,
+                    lon_deg,
+                    WeatherTargetSlot::Pinpoint,
+                );
             }
         });
     }
