@@ -7,14 +7,14 @@ use terra_mctl::config::{AppConfig, LayerPreset, ProjectionMode, StyleTheme};
 #[command(name = "terra-mctl", version, about)]
 struct Cli {
     /// Visual style theme: mctl-green, mctl-amber, matrix, crisp-modern, ultra-orbital, nostromo
-    #[arg(short, long, default_value = "mctl-green")]
-    theme: String,
+    #[arg(short, long)]
+    theme: Option<String>,
 
     /// Projection mode: globe | flat
-    #[arg(short, long, default_value = "globe")]
-    projection: String,
+    #[arg(short, long)]
+    projection: Option<String>,
 
-    /// Layer preset: all | weather | storms | aviation | maritime | defense | orbital | infra | seismic | clean
+    /// Layer preset: all | weather | storms | aviation | maritime | defense | orbital | energy | finance | infra | seismic | clean
     #[arg(long)]
     preset: Option<String>,
 
@@ -42,17 +42,33 @@ struct Cli {
     #[arg(long)]
     no_rotate: bool,
 
-    /// Optional free Open Waters AIS token (anonymous works out of the box!)
+    /// Optional free OpenWeatherMap API key for global multi-zoom cloud/precip/wind/temp tiles
+    #[arg(long, env = "OPENWEATHER_API_KEY")]
+    openweather_key: Option<String>,
+
+    /// Optional free Open Waters AIS token (primary long-term global AIS stream; anonymous works too!)
     #[arg(long, env = "OPENWATERS_API_KEY")]
     openwaters_key: Option<String>,
 
-    /// Optional free AISStream.io API key for global real-time AIS WebSocket vessels
-    #[arg(long, env = "AISSTREAM_API_KEY")]
-    aisstream_key: Option<String>,
+    /// Optional free NASA Open API key (upgrades NeoWs Asteroids & DONKI CMEs to 1k/hr)
+    #[arg(long, env = "NASA_API_KEY")]
+    nasa_api_key: Option<String>,
 
     /// Optional free NASA FIRMS MAP_KEY for orbital VIIRS thermal hotspots
     #[arg(long, env = "NASA_FIRMS_KEY")]
     nasa_firms_key: Option<String>,
+
+    /// Optional free OpenAQ v3 API key for live global PM2.5/NO2/O3 air quality sensors
+    #[arg(long, env = "OPENAQ_API_KEY")]
+    openaq_key: Option<String>,
+
+    /// Optional free Cloudflare Radar API token for live global Internet outages
+    #[arg(long, env = "CLOUDFLARE_RADAR_TOKEN")]
+    cloudflare_radar_token: Option<String>,
+
+    /// Optional free FRED API key for live Brent oil & US 10Y Treasury yields
+    #[arg(long, env = "FRED_API_KEY")]
+    fred_key: Option<String>,
 
     /// Optional free ACLED API key for geolocated armed conflict events
     #[arg(long, env = "ACLED_API_KEY")]
@@ -108,13 +124,19 @@ fn main() {
     let cli = Cli::parse();
 
     let mut config = AppConfig::default();
-    if let Some(theme) = StyleTheme::from_name(&cli.theme) {
-        config.theme = theme;
+    config.load_persisted();
+
+    if let Some(ref t) = cli.theme {
+        if let Some(theme) = StyleTheme::from_name(t) {
+            config.theme = theme;
+        }
     }
-    config.projection = match cli.projection.trim().to_ascii_lowercase().as_str() {
-        "flat" | "2d" | "mctl" | "map" => ProjectionMode::FlatMctl,
-        _ => ProjectionMode::Globe3D,
-    };
+    if let Some(ref p) = cli.projection {
+        config.projection = match p.trim().to_ascii_lowercase().as_str() {
+            "flat" | "2d" | "mctl" | "map" => ProjectionMode::FlatMctl,
+            _ => ProjectionMode::Globe3D,
+        };
+    }
     if let Some(ref p) = cli.preset {
         if let Some(pr) = LayerPreset::from_name(p) {
             config.layers.apply_preset(pr);
@@ -130,13 +152,39 @@ fn main() {
     if cli.no_rotate {
         config.auto_rotate = false;
     }
-    config.openwaters_api_key = cli.openwaters_key;
-    config.aisstream_api_key = cli.aisstream_key;
-    config.nasa_firms_key = cli.nasa_firms_key;
-    config.acled_api_key = cli.acled_key;
-    config.acled_email = cli.acled_email;
-    config.argovis_api_key = cli.argovis_key;
-    config.relay_url = cli.relay;
+    if cli.openweather_key.is_some() {
+        config.openweather_api_key = cli.openweather_key;
+    }
+    if cli.openwaters_key.is_some() {
+        config.openwaters_api_key = cli.openwaters_key;
+    }
+    if cli.nasa_api_key.is_some() {
+        config.nasa_api_key = cli.nasa_api_key;
+    }
+    if cli.nasa_firms_key.is_some() {
+        config.nasa_firms_key = cli.nasa_firms_key;
+    }
+    if cli.openaq_key.is_some() {
+        config.openaq_api_key = cli.openaq_key;
+    }
+    if cli.cloudflare_radar_token.is_some() {
+        config.cloudflare_radar_token = cli.cloudflare_radar_token;
+    }
+    if cli.fred_key.is_some() {
+        config.fred_api_key = cli.fred_key;
+    }
+    if cli.acled_key.is_some() {
+        config.acled_api_key = cli.acled_key;
+    }
+    if cli.acled_email.is_some() {
+        config.acled_email = cli.acled_email;
+    }
+    if cli.argovis_key.is_some() {
+        config.argovis_api_key = cli.argovis_key;
+    }
+    if cli.relay.is_some() {
+        config.relay_url = cli.relay;
+    }
     config.initial_lat_deg = cli.lat;
     config.initial_lon_deg = cli.lon;
     config.initial_altitude_km = cli.altitude_km;

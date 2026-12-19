@@ -157,13 +157,15 @@ pub enum LayerPreset {
     Maritime,
     Defense,
     Orbital,
+    Energy,
+    Finance,
     Infrastructure,
     Seismic,
     MinimalGeo,
 }
 
 impl LayerPreset {
-    pub const ALL: [LayerPreset; 10] = [
+    pub const ALL: [LayerPreset; 12] = [
         LayerPreset::AllLive,
         LayerPreset::Weather,
         LayerPreset::StormWatch,
@@ -171,6 +173,8 @@ impl LayerPreset {
         LayerPreset::Maritime,
         LayerPreset::Defense,
         LayerPreset::Orbital,
+        LayerPreset::Energy,
+        LayerPreset::Finance,
         LayerPreset::Infrastructure,
         LayerPreset::Seismic,
         LayerPreset::MinimalGeo,
@@ -185,6 +189,8 @@ impl LayerPreset {
             Self::Maritime => "MARITIME",
             Self::Defense => "DEFENSE",
             Self::Orbital => "ORBITAL",
+            Self::Energy => "ENERGY",
+            Self::Finance => "FINANCE",
             Self::Infrastructure => "INFRA",
             Self::Seismic => "SEISMIC",
             Self::MinimalGeo => "CLEAN",
@@ -203,11 +209,13 @@ impl LayerPreset {
             | "ocean_science" | "oceanscience" => Some(Self::Maritime),
             "5" | "defense" | "defence" | "military" | "mil" | "osint" => Some(Self::Defense),
             "6" | "orbital" | "space" | "satellites" => Some(Self::Orbital),
-            "7" | "infra" | "infrastructure" | "network" | "net" | "cables" => {
+            "7" | "energy" | "power" | "nuclear" | "grid" | "utilities" => Some(Self::Energy),
+            "8" | "finance" | "money" | "markets" | "macro" | "trade" => Some(Self::Finance),
+            "9" | "infra" | "infrastructure" | "network" | "net" | "cables" => {
                 Some(Self::Infrastructure)
             }
-            "8" | "seismic" | "quakes" | "hazards" | "volcanoes" => Some(Self::Seismic),
-            "9" | "clean" | "minimal" | "minimal-geo" | "minimal_geo" | "minimalgeo" => {
+            "10" | "seismic" | "quakes" | "hazards" | "volcanoes" => Some(Self::Seismic),
+            "11" | "clean" | "minimal" | "minimal-geo" | "minimal_geo" | "minimalgeo" => {
                 Some(Self::MinimalGeo)
             }
             _ => None,
@@ -238,6 +246,7 @@ pub struct LayerConfig {
     pub aurora: bool,
     pub dsn_beams: bool,
     pub launches: bool,
+    pub near_earth_objects: bool,
     // Aviation & Maritime
     pub aircraft: bool,
     pub military_aircraft: bool,
@@ -268,8 +277,15 @@ pub struct LayerConfig {
     // Internet & Electronic Warfare
     pub submarine_cables: bool,
     pub landing_points: bool,
+    pub datacenters: bool,
     pub internet_outages: bool,
     pub gps_jamming: bool,
+    // Power, Energy, Radiation & Global Finance
+    pub nuclear_reactors: bool,
+    pub power_plants: bool,
+    pub radiation_monitors: bool,
+    pub financial_hubs: bool,
+    pub air_quality_stations: bool,
     // Optional post-FX
     pub crt_fx: bool,
 }
@@ -296,6 +312,7 @@ impl Default for LayerConfig {
             aurora: true,
             dsn_beams: true,
             launches: true,
+            near_earth_objects: true,
             aircraft: true,
             military_aircraft: true,
             ships: true,
@@ -321,8 +338,14 @@ impl Default for LayerConfig {
             news_events: true,
             submarine_cables: true,
             landing_points: true,
+            datacenters: true,
             internet_outages: true,
             gps_jamming: true,
+            nuclear_reactors: true,
+            power_plants: true,
+            radiation_monitors: true,
+            financial_hubs: true,
+            air_quality_stations: true,
             crt_fx: false,
         }
     }
@@ -353,6 +376,7 @@ impl LayerConfig {
             aurora: false,
             dsn_beams: false,
             launches: false,
+            near_earth_objects: false,
             aircraft: false,
             military_aircraft: false,
             ships: false,
@@ -378,8 +402,14 @@ impl LayerConfig {
             news_events: false,
             submarine_cables: false,
             landing_points: false,
+            datacenters: false,
             internet_outages: false,
             gps_jamming: false,
+            nuclear_reactors: false,
+            power_plants: false,
+            radiation_monitors: false,
+            financial_hubs: false,
+            air_quality_stations: false,
         };
         match preset {
             LayerPreset::AllLive => {
@@ -460,19 +490,38 @@ impl LayerConfig {
                 self.aurora = true;
                 self.dsn_beams = true;
                 self.launches = true;
+                self.near_earth_objects = true;
+            }
+            LayerPreset::Energy => {
+                self.nuclear_reactors = true;
+                self.power_plants = true;
+                self.radiation_monitors = true;
+                self.weather_wind = true;
+                self.map_labels = true;
+            }
+            LayerPreset::Finance => {
+                self.financial_hubs = true;
+                self.shipping_lanes = true;
+                self.submarine_cables = true;
+                self.datacenters = true;
+                self.map_labels = true;
             }
             LayerPreset::Infrastructure => {
                 self.submarine_cables = true;
                 self.landing_points = true;
+                self.datacenters = true;
                 self.internet_outages = true;
                 self.gps_jamming = true;
                 self.shipping_lanes = true;
+                self.nuclear_reactors = true;
+                self.power_plants = true;
             }
             LayerPreset::Seismic => {
                 self.earthquakes = true;
                 self.disasters = true;
                 self.dart_tsunami = true;
                 self.thermal_firms = true;
+                self.radiation_monitors = true;
                 self.map_labels = true;
             }
             LayerPreset::MinimalGeo => {}
@@ -518,8 +567,15 @@ impl LayerConfig {
             "news_events" | "news" => self.news_events = enabled,
             "submarine_cables" | "cables" => self.submarine_cables = enabled,
             "landing_points" | "ixp" => self.landing_points = enabled,
+            "datacenters" | "peeringdb" => self.datacenters = enabled,
             "internet_outages" | "ioda" => self.internet_outages = enabled,
             "gps_jamming" | "gpsjam" => self.gps_jamming = enabled,
+            "nuclear_reactors" | "nuclear" => self.nuclear_reactors = enabled,
+            "power_plants" | "energy" | "power" => self.power_plants = enabled,
+            "radiation_monitors" | "radiation" | "safecast" => self.radiation_monitors = enabled,
+            "financial_hubs" | "finance" | "markets" => self.financial_hubs = enabled,
+            "air_quality_stations" | "openaq" => self.air_quality_stations = enabled,
+            "near_earth_objects" | "neos" | "asteroids" => self.near_earth_objects = enabled,
             "crt_fx" | "crt" => self.crt_fx = enabled,
             _ => {}
         }
@@ -542,24 +598,50 @@ pub struct AppConfig {
     pub wallpaper_mode: bool,
     pub borderless: bool,
     pub fullscreen: bool,
-    /// Optional free Open Waters AIS token (anonymous already works!)
+    /// Optional free OpenWeatherMap API key for global multi-zoom cloud/precip/wind/temp tiles
+    #[serde(default)]
+    pub openweather_api_key: Option<String>,
+    /// Optional free Open Waters AIS token (primary long-term global AIS stream; anonymous works too!)
+    #[serde(default)]
     pub openwaters_api_key: Option<String>,
-    /// Legacy optional AISStream.io key
+    /// Deprecated AISStream.io key (service shutting down Dec 31, 2026; retained only for legacy CLI compat)
+    #[serde(default)]
     pub aisstream_api_key: Option<String>,
+    /// Optional free NASA API key (upgrades DONKI CMEs & Near-Earth Asteroids from DEMO_KEY to 1k/hr)
+    #[serde(default)]
+    pub nasa_api_key: Option<String>,
     /// Optional free NASA FIRMS MAP_KEY for orbital VIIRS thermal hotspots
+    #[serde(default)]
     pub nasa_firms_key: Option<String>,
+    /// Optional free OpenAQ v3 API key for live global PM2.5/NO2/O3 ground sensors
+    #[serde(default)]
+    pub openaq_api_key: Option<String>,
+    /// Optional free Cloudflare Radar API token for live country Internet outages & BGP leaks
+    #[serde(default)]
+    pub cloudflare_radar_token: Option<String>,
+    /// Optional free FRED API key for live Brent/WTI oil & US 10Y Treasury yields
+    #[serde(default)]
+    pub fred_api_key: Option<String>,
     /// Optional free ACLED API key + email for geolocated armed conflict data
+    #[serde(default)]
     pub acled_api_key: Option<String>,
+    #[serde(default)]
     pub acled_email: Option<String>,
     /// Optional free Argovis API key for expanded robotic ocean float windows
+    #[serde(default)]
     pub argovis_api_key: Option<String>,
     /// Optional local relay URL (e.g. http://127.0.0.1:8787) for browser/Wallpaper Engine CORS bypass
+    #[serde(default)]
     pub relay_url: Option<String>,
     /// Optional headless render target path for verification screenshots
+    #[serde(skip)]
     pub screenshot_path: Option<String>,
+    #[serde(skip)]
     pub screenshot_width: u32,
+    #[serde(skip)]
     pub screenshot_height: u32,
     /// When true, render an egui HUD + callouts pass into headless screenshots
+    #[serde(skip)]
     pub render_hud_in_screenshot: bool,
     /// Active preset name tracked for HUD highlight synchronization
     #[serde(skip)]
@@ -587,9 +669,14 @@ impl Default for AppConfig {
             wallpaper_mode: false,
             borderless: false,
             fullscreen: false,
+            openweather_api_key: None,
             openwaters_api_key: None,
             aisstream_api_key: None,
+            nasa_api_key: None,
             nasa_firms_key: None,
+            openaq_api_key: None,
+            cloudflare_radar_token: None,
+            fred_api_key: None,
             acled_api_key: None,
             acled_email: None,
             argovis_api_key: None,
@@ -606,20 +693,297 @@ impl Default for AppConfig {
     }
 }
 
+/// Descriptive metadata for each optional API key shown in the HUD key manager.
+#[derive(Debug, Clone, Copy)]
+pub struct ApiKeySpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub signup_url: &'static str,
+    pub cost_badge: &'static str,
+    pub is_paid: bool,
+    pub unlocks: &'static str,
+}
+
+pub const API_KEY_SPECS: &[ApiKeySpec] = &[
+    ApiKeySpec {
+        id: "openweather",
+        label: "OpenWeatherMap",
+        signup_url: "https://home.openweathermap.org/api_keys",
+        cost_badge: "FREE · 60/min",
+        is_paid: false,
+        unlocks: "Global multi-zoom clouds, rain, wind & temp tiles everywhere",
+    },
+    ApiKeySpec {
+        id: "openwaters",
+        label: "OpenWaters AIS",
+        signup_url: "https://www.openwaters.io/",
+        cost_badge: "FREE · Global AIS",
+        is_paid: false,
+        unlocks: "Primary worldwide live AIS ships (replaces retiring AISStream)",
+    },
+    ApiKeySpec {
+        id: "nasa_api",
+        label: "NASA Open API",
+        signup_url: "https://api.nasa.gov/",
+        cost_badge: "FREE · 1k/hr",
+        is_paid: false,
+        unlocks: "Upgrades Near-Earth Asteroids (NeoWs) & Solar CMEs from DEMO_KEY",
+    },
+    ApiKeySpec {
+        id: "nasa_firms",
+        label: "NASA FIRMS",
+        signup_url: "https://firms.modaps.eosdis.nasa.gov/api/area/",
+        cost_badge: "FREE · 5k/10m",
+        is_paid: false,
+        unlocks: "Orbital VIIRS global wildfire & thermal hotspot telemetry",
+    },
+    ApiKeySpec {
+        id: "openaq",
+        label: "OpenAQ v3",
+        signup_url: "https://explore.openaq.org/register",
+        cost_badge: "FREE · 2k/hr",
+        is_paid: false,
+        unlocks: "Global live ground-level PM2.5 / NO2 / O3 air quality sensors",
+    },
+    ApiKeySpec {
+        id: "cloudflare_radar",
+        label: "Cloudflare Radar",
+        signup_url: "https://dash.cloudflare.com/profile/api-tokens",
+        cost_badge: "FREE · 1.2k/5m",
+        is_paid: false,
+        unlocks: "Live global Internet outage annotations & BGP anomaly feeds",
+    },
+    ApiKeySpec {
+        id: "fred",
+        label: "FRED Macro (Fed)",
+        signup_url: "https://fredaccount.stlouisfed.org/apikeys",
+        cost_badge: "FREE · 120/min",
+        is_paid: false,
+        unlocks: "Live Brent oil, WTI crude & 10Y Treasury yields in Finance HUD",
+    },
+    ApiKeySpec {
+        id: "acled",
+        label: "ACLED Conflict",
+        signup_url: "https://developer.acleddata.com/",
+        cost_badge: "FREE · Research",
+        is_paid: false,
+        unlocks: "Global geolocated armed conflict, protest & battle events",
+    },
+    ApiKeySpec {
+        id: "argovis",
+        label: "Argovis Ocean",
+        signup_url: "https://argovis-keygen.colorado.edu/",
+        cost_badge: "FREE · Expanded",
+        is_paid: false,
+        unlocks: "Expanded global robotic Argo ocean profiling float windows",
+    },
+];
+
+/// Persisted subset of user configuration saved to disk across restarts.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedConfig {
+    openweather_api_key: Option<String>,
+    openwaters_api_key: Option<String>,
+    nasa_api_key: Option<String>,
+    nasa_firms_key: Option<String>,
+    openaq_api_key: Option<String>,
+    cloudflare_radar_token: Option<String>,
+    fred_api_key: Option<String>,
+    acled_api_key: Option<String>,
+    acled_email: Option<String>,
+    argovis_api_key: Option<String>,
+    relay_url: Option<String>,
+    theme: Option<StyleTheme>,
+    projection: Option<ProjectionMode>,
+    weather_heatmap: Option<WeatherHeatmapMode>,
+    weather_metric: Option<WeatherBadgeMetric>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn app_config_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .map(|p| std::path::PathBuf::from(p).join("terra-mctl"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return Some(std::path::PathBuf::from(xdg).join("terra-mctl"));
+        }
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".config").join("terra-mctl"))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn app_cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(|p| std::path::PathBuf::from(p).join("terra-mctl").join("cache"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            return Some(std::path::PathBuf::from(xdg).join("terra-mctl"));
+        }
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".cache").join("terra-mctl"))
+    }
+}
+
+/// Read a disk-cached feed payload if it exists and is younger than `max_age_secs`.
+/// Returns `(bytes, age_secs)`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_cache_file(filename: &str, max_age_secs: u64) -> Option<(Vec<u8>, u64)> {
+    let path = app_cache_dir()?.join(filename);
+    let meta = std::fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    let age_secs = std::time::SystemTime::now()
+        .duration_since(modified)
+        .ok()
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if age_secs > max_age_secs {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((bytes, age_secs))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_cache_file(filename: &str, bytes: &[u8]) {
+    let Some(dir) = app_cache_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("{filename}.tmp"));
+    let dst = dir.join(filename);
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &dst).or_else(|_| std::fs::write(&dst, bytes));
+    }
+}
+
+impl AppConfig {
+    /// Load saved API keys and preferences from disk (native desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load_persisted(&mut self) {
+        let Some(path) = app_config_dir().map(|d| d.join("config.json")) else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_str::<PersistedConfig>(&raw) else {
+            log::warn!("Could not parse saved config at {}", path.display());
+            return;
+        };
+        let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        self.openweather_api_key = clean(saved.openweather_api_key);
+        self.openwaters_api_key = clean(saved.openwaters_api_key);
+        self.nasa_api_key = clean(saved.nasa_api_key);
+        self.nasa_firms_key = clean(saved.nasa_firms_key);
+        self.openaq_api_key = clean(saved.openaq_api_key);
+        self.cloudflare_radar_token = clean(saved.cloudflare_radar_token);
+        self.fred_api_key = clean(saved.fred_api_key);
+        self.acled_api_key = clean(saved.acled_api_key);
+        self.acled_email = clean(saved.acled_email);
+        self.argovis_api_key = clean(saved.argovis_api_key);
+        self.relay_url = clean(saved.relay_url);
+        if let Some(t) = saved.theme {
+            self.theme = t;
+        }
+        if let Some(p) = saved.projection {
+            self.projection = p;
+        }
+        if let Some(hm) = saved.weather_heatmap {
+            self.weather_heatmap = hm;
+        }
+        if let Some(m) = saved.weather_metric {
+            self.weather_metric = m;
+        }
+        log::info!("Loaded persisted TERRA-MCTL config from {}", path.display());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn load_persisted(&mut self) {}
+
+    /// Persist API keys and preferences cleanly to disk (native desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save_persisted(&self) {
+        let Some(dir) = app_config_dir() else {
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::warn!("Failed creating config dir {}: {e}", dir.display());
+            return;
+        }
+        let clean = |v: &Option<String>| {
+            v.as_ref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let payload = PersistedConfig {
+            openweather_api_key: clean(&self.openweather_api_key),
+            openwaters_api_key: clean(&self.openwaters_api_key),
+            nasa_api_key: clean(&self.nasa_api_key),
+            nasa_firms_key: clean(&self.nasa_firms_key),
+            openaq_api_key: clean(&self.openaq_api_key),
+            cloudflare_radar_token: clean(&self.cloudflare_radar_token),
+            fred_api_key: clean(&self.fred_api_key),
+            acled_api_key: clean(&self.acled_api_key),
+            acled_email: clean(&self.acled_email),
+            argovis_api_key: clean(&self.argovis_api_key),
+            relay_url: clean(&self.relay_url),
+            theme: Some(self.theme),
+            projection: Some(self.projection),
+            weather_heatmap: Some(self.weather_heatmap),
+            weather_metric: Some(self.weather_metric),
+        };
+        let Ok(json) = serde_json::to_string_pretty(&payload) else {
+            return;
+        };
+        let path = dir.join("config.json");
+        let tmp = dir.join("config.json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, &json));
+        }
+        log::info!("Saved TERRA-MCTL config to {}", path.display());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn save_persisted(&self) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn all_ten_presets_apply_cleanly_and_parse_from_names() {
-        assert_eq!(LayerPreset::ALL.len(), 10);
+    fn all_twelve_presets_apply_cleanly_and_parse_from_names() {
+        assert_eq!(LayerPreset::ALL.len(), 12);
         for preset in LayerPreset::ALL {
             let mut cfg = LayerConfig::default();
             cfg.apply_preset(preset);
             assert!(cfg.continents && cfg.coastlines);
             match preset {
                 LayerPreset::AllLive => {
-                    assert!(cfg.satellites && cfg.aircraft && cfg.ships && cfg.weather_radar);
+                    assert!(cfg.satellites && cfg.aircraft && cfg.ships && cfg.weather_radar && cfg.nuclear_reactors && cfg.financial_hubs);
+                }
+                LayerPreset::Energy => {
+                    assert!(cfg.nuclear_reactors && cfg.power_plants && cfg.radiation_monitors && cfg.weather_wind);
+                    assert!(!cfg.aircraft && !cfg.ships);
+                }
+                LayerPreset::Finance => {
+                    assert!(cfg.financial_hubs && cfg.shipping_lanes && cfg.submarine_cables && cfg.datacenters);
+                    assert!(!cfg.aircraft && !cfg.satellites);
                 }
                 LayerPreset::Weather => {
                     assert!(
@@ -722,6 +1086,8 @@ mod tests {
         assert_eq!(LayerPreset::from_name("defense"), Some(LayerPreset::Defense));
         assert_eq!(LayerPreset::from_name("seismic"), Some(LayerPreset::Seismic));
         assert_eq!(LayerPreset::from_name("infra"), Some(LayerPreset::Infrastructure));
+        assert_eq!(LayerPreset::from_name("energy"), Some(LayerPreset::Energy));
+        assert_eq!(LayerPreset::from_name("finance"), Some(LayerPreset::Finance));
         assert_eq!(LayerPreset::from_name("clean"), Some(LayerPreset::MinimalGeo));
     }
 }

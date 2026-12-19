@@ -18,6 +18,7 @@ use egui::{
 use crate::camera::PlanetCamera;
 use crate::config::{
     AppConfig, LayerPreset, ProjectionMode, StyleTheme, WeatherBadgeMetric, WeatherHeatmapMode,
+    API_KEY_SPECS,
 };
 use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
@@ -350,6 +351,22 @@ pub fn draw_hud(
         }
     }
 
+    // 8b. Compact Live Global Macro Finance Ribbon (top-center pill when Finance preset/layer active & not showing Pinpoint WX)
+    let pinpoint_visible =
+        config.layers.weather_badges && camera.altitude_km() < 320.0 && telemetry.pinpoint_weather.is_some();
+    if config.layers.financial_hubs
+        && !pinpoint_visible
+        && !config.wallpaper_mode
+        && (config.active_preset == Some(LayerPreset::Finance)
+            || telemetry.macro_snapshot.updated_utc.is_some())
+    {
+        if config.active_preset == Some(LayerPreset::Finance)
+            || matches!(telemetry.selected, Some(SelectedTarget::FinancialHub(_)))
+        {
+            draw_macro_finance_banner(ctx, telemetry, now, &pal);
+        }
+    }
+
     // 9. Compact Doppler Radar Playback Bar (bottom-center floating pill when radar is enabled)
     if config.layers.weather_radar && !config.wallpaper_mode {
         draw_radar_playback_bar(ctx, camera, telemetry, &pal, now);
@@ -497,46 +514,105 @@ fn draw_screen_callouts(
         }
     }
 
-    // Priority 2: Always label ISS (ZARYA) (altitude km + velocity km/s) before routine badges
-    if let Some(iss) = telemetry.find_satellite(ISS_NORAD_ID) {
-        if iss.valid {
-            let pos_globe = iss.world_pos.as_vec3();
-            let pos_flat = geodetic_to_flat_vec2(iss.lat_deg, iss.lon_deg);
-            if let Some(pt) = project_pt(pos_globe, pos_flat) {
-                let title = if telemetry.track_iss {
-                    "ISS (ZARYA) [LOCK]"
-                } else {
-                    "ISS (ZARYA)"
-                };
-                let sub = format!("ALT {:.0} km  {:.2} km/s", iss.alt_km, iss.speed_kms);
-                draw_tactical_callout(
-                    &painter,
-                    pt,
-                    if selected_is_iss { 9.0_f32 } else { 7.5_f32 },
-                    pal.iss_col,
-                    title,
-                    Some(&sub),
-                    selected_is_iss,
-                    true,
-                    "ISS_ZARYA",
-                    pal,
-                    bounds,
-                    &mut placed_labels,
-                    &mut anchor_mem,
-                );
+    // Priority 2: Always label ISS (ZARYA), plus passive callouts for Tiangong & Hubble when satellites are enabled!
+    if config.layers.satellites {
+        if let Some(iss) = telemetry.find_satellite(ISS_NORAD_ID) {
+            if iss.valid {
+                let pos_globe = iss.world_pos.as_vec3();
+                let pos_flat = geodetic_to_flat_vec2(iss.lat_deg, iss.lon_deg);
+                if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                    let title = if telemetry.track_iss {
+                        "ISS (ZARYA) [LOCK]"
+                    } else {
+                        "ISS (ZARYA)"
+                    };
+                    let sub = format!("ALT {:.0} km  {:.2} km/s", iss.alt_km, iss.speed_kms);
+                    draw_tactical_callout(
+                        &painter,
+                        pt,
+                        if selected_is_iss { 9.0_f32 } else { 7.5_f32 },
+                        pal.iss_col,
+                        title,
+                        Some(&sub),
+                        selected_is_iss,
+                        true,
+                        "ISS_ZARYA",
+                        pal,
+                        bounds,
+                        &mut placed_labels,
+                        &mut anchor_mem,
+                    );
+                }
+            }
+        }
+        for &(norad_id, label_tag, key_tag) in &[
+            (TIANGONG_NORAD_ID, "CSS (TIANGONG)", "CSS_TIANGONG"),
+            (HUBBLE_NORAD_ID, "HUBBLE (HST)", "HUBBLE_HST"),
+        ] {
+            if telemetry.selected == Some(SelectedTarget::Satellite(norad_id)) {
+                continue;
+            }
+            if let Some(sat) = telemetry.find_satellite(norad_id) {
+                if sat.valid && sat.category.is_enabled(&config.layers) {
+                    let pos_globe = sat.world_pos.as_vec3();
+                    let pos_flat = geodetic_to_flat_vec2(sat.lat_deg, sat.lon_deg);
+                    if let Some(pt) = project_pt(pos_globe, pos_flat) {
+                        let sub = format!("ALT {:.0} km  {:.1} km/s", sat.alt_km, sat.speed_kms);
+                        draw_tactical_callout(
+                            &painter,
+                            pt,
+                            6.0_f32,
+                            pal.info,
+                            label_tag,
+                            Some(&sub),
+                            false,
+                            false,
+                            key_tag,
+                            pal,
+                            bounds,
+                            &mut placed_labels,
+                            &mut anchor_mem,
+                        );
+                    }
+                }
             }
         }
     }
 
     // Priority 3: Zoom-Adaptive Regional / City / Local-Area Weather Badges (yield cleanly to SelectedTarget & ISS!)
+    // Falls back seamlessly to live METAR stations + global grid if Open-Meteo is rate-limited!
     if config.layers.weather_badges {
         let alt_km = camera.altitude_km();
+        let (focus_lat, focus_lon) = camera.focus_lat_lon();
+        let fallback_pts;
         let points: &[crate::feeds::weather::RegionalWeatherPoint] = if alt_km > 7_500.0 {
-            &telemetry.global_weather.zone_badges
+            if !telemetry.global_weather.zone_badges.is_empty() {
+                &telemetry.global_weather.zone_badges
+            } else {
+                fallback_pts = crate::feeds::weather::synthesize_regional_badges_fallback(
+                    focus_lat,
+                    focus_lon,
+                    alt_km,
+                    &telemetry.weather_stations,
+                    &telemetry.global_weather,
+                );
+                &fallback_pts
+            }
         } else if !telemetry.regional_weather.is_empty() {
             &telemetry.regional_weather
         } else {
-            &telemetry.global_weather.zone_badges
+            fallback_pts = crate::feeds::weather::synthesize_regional_badges_fallback(
+                focus_lat,
+                focus_lon,
+                alt_km,
+                &telemetry.weather_stations,
+                &telemetry.global_weather,
+            );
+            if !fallback_pts.is_empty() {
+                &fallback_pts
+            } else {
+                &telemetry.global_weather.zone_badges
+            }
         };
 
         for pt in points {
@@ -722,6 +798,166 @@ fn draw_screen_callouts(
     // Routine callout cap so the globe remains clean & unobstructed
     const MAX_ROUTINE_CALLOUTS: usize = 7;
     let mut routine_count: usize = 0;
+
+    // Priority 4b: Crisp non-overlapping Finance Exchange & Central Bank badges (when Finance preset or zoomed in)
+    if config.layers.financial_hubs
+        && (config.active_preset == Some(LayerPreset::Finance) || camera.altitude_km() < 4_800.0)
+    {
+        let global_view = camera.altitude_km() > 6_500.0;
+        for hub in &telemetry.financial_hubs {
+            // At global scale, keep Europe & East Asia crisp by labeling exchanges first and revealing central banks on zoom-in
+            if global_view && hub.is_central_bank {
+                continue;
+            }
+            let g = geodetic_to_world_vec3(hub.lat_deg, hub.lon_deg, 4_900.0);
+            let f = geodetic_to_flat_vec2(hub.lat_deg, hub.lon_deg);
+            let Some(center) = project_pt(g, f) else { continue };
+            let open = hub.is_market_open(now);
+            let (tag_str, pill_col) = if hub.is_central_bank {
+                let fx = hub
+                    .fx_per_usd
+                    .filter(|&r| hub.currency != "USD" && r > 0.0)
+                    .map(|r| format!("{} · {:.2}", hub.mic, r))
+                    .unwrap_or_else(|| hub.mic.clone());
+                (fx, Color32::from_rgb(245, 204, 78))
+            } else {
+                let st = if open { "OPEN" } else { "CLSD" };
+                let fx = hub
+                    .fx_per_usd
+                    .filter(|&r| hub.currency != "USD" && r > 0.0)
+                    .map(|r| format!("{} {st} · {:.2}", hub.mic, r))
+                    .unwrap_or_else(|| format!("{} {st}", hub.mic));
+                let col = if open {
+                    Color32::from_rgb(72, 240, 146)
+                } else {
+                    Color32::from_rgb(138, 178, 202)
+                };
+                (fx, col)
+            };
+            let g_val = painter.layout_no_wrap(
+                tag_str,
+                FontId::monospace(8.5_f32),
+                Color32::from_rgb(8, 14, 18),
+            );
+            let pad = Vec2::new(4.5_f32, 1.5_f32);
+            let sz = g_val.size() + pad * 2.0_f32;
+            let rect = Rect::from_center_size(Pos2::new(center.x, center.y + 13.0_f32), sz);
+            let clearance = if global_view { 10.0_f32 } else { 5.0_f32 };
+            if !bounds.contains_rect(rect)
+                || placed_labels
+                    .iter()
+                    .any(|r| r.expand(clearance).intersects(rect))
+            {
+                continue;
+            }
+            placed_labels.push(rect);
+            painter.rect_filled(rect, CornerRadius::same(2), pill_col);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(4, 10, 14, 195)),
+                StrokeKind::Inside,
+            );
+            painter.galley(rect.min + pad, g_val, Color32::from_rgb(8, 14, 18));
+        }
+    }
+
+    // Priority 4c: Crisp Nuclear & Mega-Power Reactor badges (when Energy preset or zoomed < 4,000 km)
+    if (config.layers.nuclear_reactors || config.layers.power_plants)
+        && (config.active_preset == Some(LayerPreset::Energy) || camera.altitude_km() < 3_800.0)
+    {
+        for plant in &telemetry.power_plants {
+            let is_nuc = plant.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear;
+            if (is_nuc && !config.layers.nuclear_reactors)
+                || (!is_nuc && !config.layers.power_plants)
+            {
+                continue;
+            }
+            // At global scale in Energy preset, label flagship gigawatt facilities (>= 3,000 MW)
+            if camera.altitude_km() > 4_500.0 && plant.capacity_mw < 3_200 {
+                continue;
+            }
+            let g = geodetic_to_world_vec3(plant.lat_deg, plant.lon_deg, 4_750.0);
+            let f = geodetic_to_flat_vec2(plant.lat_deg, plant.lon_deg);
+            let Some(center) = project_pt(g, f) else { continue };
+            let gw = plant.capacity_mw as f32 / 1000.0;
+            let lbl = if is_nuc {
+                format!("{} · {:.1}GW", truncate_label(&plant.name, 13), gw)
+            } else {
+                format!("{} · {:.1}GW", truncate_label(&plant.name, 13), gw)
+            };
+            let pill_col = match plant.kind {
+                crate::feeds::global_intel::PowerPlantKind::Nuclear => Color32::from_rgb(186, 245, 72),
+                crate::feeds::global_intel::PowerPlantKind::Hydro => Color32::from_rgb(76, 224, 250),
+                crate::feeds::global_intel::PowerPlantKind::Solar => Color32::from_rgb(252, 214, 78),
+                crate::feeds::global_intel::PowerPlantKind::Wind => Color32::from_rgb(92, 245, 162),
+                crate::feeds::global_intel::PowerPlantKind::LngOilGas => Color32::from_rgb(252, 152, 74),
+            };
+            let g_val = painter.layout_no_wrap(
+                lbl,
+                FontId::monospace(8.0_f32),
+                Color32::from_rgb(8, 14, 18),
+            );
+            let pad = Vec2::new(4.0_f32, 1.0_f32);
+            let sz = g_val.size() + pad * 2.0_f32;
+            let rect = Rect::from_center_size(Pos2::new(center.x, center.y + 12.0_f32), sz);
+            if !bounds.contains_rect(rect)
+                || placed_labels.iter().any(|r| r.expand(4.0_f32).intersects(rect))
+            {
+                continue;
+            }
+            placed_labels.push(rect);
+            painter.rect_filled(rect, CornerRadius::same(2), pill_col);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(4, 10, 14, 195)),
+                StrokeKind::Inside,
+            );
+            painter.galley(rect.min + pad, g_val, Color32::from_rgb(8, 14, 18));
+        }
+    }
+
+    // Priority 4d: Crisp Near-Earth Asteroid badges (Orbital preset or wide view)
+    if config.layers.near_earth_objects
+        && (config.active_preset == Some(LayerPreset::Orbital) || camera.altitude_km() > 8_500.0)
+    {
+        for neo in &telemetry.near_earth_objects {
+            let g = geodetic_to_world_vec3(neo.lat_deg, neo.lon_deg, 1_650_000.0);
+            let f = geodetic_to_flat_vec2(neo.lat_deg, neo.lon_deg);
+            let Some(center) = project_pt(g, f) else { continue };
+            let prefix = if neo.hazardous { "PHA" } else { "NEO" };
+            let clean_name = neo.name.trim_matches(|c| c == '(' || c == ')');
+            let lbl = format!("{prefix} {} · {:.1} LD", truncate_label(clean_name, 11), neo.miss_distance_lunar);
+            let pill_col = if neo.hazardous {
+                Color32::from_rgb(252, 88, 92)
+            } else {
+                Color32::from_rgb(245, 194, 86)
+            };
+            let g_val = painter.layout_no_wrap(
+                lbl,
+                FontId::monospace(8.0_f32),
+                Color32::from_rgb(8, 14, 18),
+            );
+            let pad = Vec2::new(4.0_f32, 1.0_f32);
+            let sz = g_val.size() + pad * 2.0_f32;
+            let rect = Rect::from_center_size(Pos2::new(center.x, center.y + 13.0_f32), sz);
+            if !bounds.contains_rect(rect)
+                || placed_labels.iter().any(|r| r.expand(6.0_f32).intersects(rect))
+            {
+                continue;
+            }
+            placed_labels.push(rect);
+            painter.rect_filled(rect, CornerRadius::same(2), pill_col);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(4, 10, 14, 210)),
+                StrokeKind::Inside,
+            );
+            painter.galley(rect.min + pad, g_val, Color32::from_rgb(8, 14, 18));
+        }
+    }
 
     // Priority 5: Active NASA DSN ground stations (GOLDSTONE, MADRID, CANBERRA + top spacecraft)
     if config.layers.dsn_beams && routine_count < MAX_ROUTINE_CALLOUTS {
@@ -1171,6 +1407,71 @@ fn draw_selected_target_callout<F>(
                 Some(format!("{} · {}", n.region_label, n.source)),
             )
         }
+        SelectedTarget::PowerPlant(id) => {
+            let Some(p) = telemetry.power_plants.iter().find(|p| &p.id == id) else {
+                return;
+            };
+            let col = if p.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear {
+                Color32::from_rgb(190, 255, 64)
+            } else {
+                pal.info
+            };
+            (
+                9.0_f32,
+                col,
+                format!("{} // {}", p.kind.label(), truncate_label(&p.name, 18)),
+                Some(format!("{} MW · {} · {}", p.capacity_mw, p.country, p.status)),
+            )
+        }
+        SelectedTarget::RadiationSensor(id) => {
+            let Some(r) = telemetry.radiation_sensors.iter().find(|r| &r.id == id) else {
+                return;
+            };
+            let col = if r.usv_h >= 0.4 { pal.err } else if r.usv_h >= 0.25 { pal.warn } else { pal.ok };
+            (
+                8.0_f32,
+                col,
+                format!("RAD // {:.3} uSv/h", r.usv_h),
+                Some(format!("{:.0} CPM · {}", r.cpm, truncate_label(&r.location_name, 22))),
+            )
+        }
+        SelectedTarget::FinancialHub(id) => {
+            let Some(h) = telemetry.financial_hubs.iter().find(|h| &h.id == id) else {
+                return;
+            };
+            let open = h.is_market_open(now);
+            let col = if h.is_central_bank { pal.warn } else if open { pal.ok } else { pal.info };
+            let st = if h.is_central_bank { "CENTRAL BANK" } else if open { "MARKET OPEN" } else { "MARKET CLOSED" };
+            (
+                9.0_f32,
+                col,
+                format!("{} // {}", h.mic, truncate_label(&h.name, 18)),
+                Some(format!("{st} · {}", h.currency)),
+            )
+        }
+        SelectedTarget::Datacenter(id) => {
+            let Some(d) = telemetry.datacenters.iter().find(|d| &d.id == id) else {
+                return;
+            };
+            (
+                8.0_f32,
+                pal.net_col,
+                format!("DC // {}", truncate_label(&d.name, 20)),
+                Some(format!("{} networks · {} IXPs · {}", d.net_count, d.ix_count, d.city)),
+            )
+        }
+        SelectedTarget::NearEarthObject(id) => {
+            let Some(n) = telemetry.near_earth_objects.iter().find(|n| &n.id == id) else {
+                return;
+            };
+            let col = if n.hazardous { pal.err } else { pal.warn };
+            (
+                9.0_f32,
+                col,
+                format!("NEO // {}", truncate_label(&n.name, 18)),
+                Some(format!("{:.1} LD · {:.0}m · {:.1} km/s", n.miss_distance_lunar, n.diameter_m_max, n.velocity_kms)),
+            )
+        }
     };
 
     draw_tactical_callout(
@@ -1545,14 +1846,15 @@ fn draw_top_bar(
                         .on_hover_text("Aggregate multi-provider weather (ECMWF, GFS, ICON, MET Norway, Local DWD/METAR/NDBC) at current view center")
                         .clicked()
                     {
+                        let (flat, flon) = camera.focus_lat_lon();
                         action.query_weather = Some((
                             format!(
                                 "{} {}",
-                                format_lat_short(camera.lat_deg),
-                                format_lon_short(camera.lon_deg)
+                                format_lat_short(flat),
+                                format_lon_short(flon)
                             ),
-                            camera.lat_deg,
-                            camera.lon_deg,
+                            flat,
+                            flon,
                         ));
                     }
 
@@ -1763,7 +2065,7 @@ fn draw_left_layer_browser(
 
                 draw_hsep(ui, pal);
 
-                // Quick Preset Bar (2 columns x 5 rows using LayerPreset::ALL)
+                // Quick Preset Bar (2 columns x 6 rows using LayerPreset::ALL)
                 Grid::new("terra_preset_grid")
                     .num_columns(2)
                     .spacing(Vec2::new(4.0_f32, 3.0_f32))
@@ -1808,10 +2110,12 @@ fn draw_left_layer_browser(
 
                 draw_hsep(ui, pal);
 
-                // 8 Collapsible Layer & Settings Groups
+                // 10 Collapsible Layer & Settings Groups
+                let scroll_h = (max_body_h - 175.0_f32).max(260.0_f32);
                 ScrollArea::vertical()
                     .id_salt("terra_left_layers_scroll")
-                    .max_height((max_body_h - 70.0_f32).max(100.0_f32))
+                    .min_scrolled_height(scroll_h.min(540.0_f32))
+                    .max_height(scroll_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0_f32;
@@ -1925,6 +2229,15 @@ fn draw_left_layer_browser(
                                 &mut config.layers.launches,
                                 &format_commas_u64(telemetry.launches.len() as u64),
                                 &telemetry.launch_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Near-Earth Asteroids",
+                                &mut config.layers.near_earth_objects,
+                                &format!("{} NEO", telemetry.near_earth_objects.len()),
+                                &telemetry.neo_meta,
                                 now,
                                 pal,
                             );
@@ -2126,15 +2439,24 @@ fn draw_left_layer_browser(
                                 .strong(),
                         )
                         .id_salt("grp_weather_seismic")
-                        .default_open(true)
+                        .default_open(matches!(
+                            active_preset,
+                            None
+                                | Some(LayerPreset::AllLive)
+                                | Some(LayerPreset::Weather)
+                                | Some(LayerPreset::StormWatch)
+                                | Some(LayerPreset::Seismic)
+                        ))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
-                            let radar_cnt = if telemetry.local_radar.valid && camera.altitude_km() < 2_500.0 {
+                            let radar_cnt = if telemetry.local_radar.valid && camera.altitude_km() < 3_000.0 {
                                 match telemetry.local_radar.zoom {
                                     7 => "Z7 ULTRA",
                                     6 => "Z6 HI-RES",
                                     _ => "Z5 HI-RES",
                                 }
+                            } else if telemetry.global_sat_weather.has_imerg {
+                                "GLOBAL+SAT"
                             } else {
                                 "GLOBAL"
                             };
@@ -2143,16 +2465,35 @@ fn draw_left_layer_browser(
                                 "Rain Radar",
                                 &mut config.layers.weather_radar,
                                 radar_cnt,
-                                &telemetry.radar_meta,
+                                if telemetry.radar_meta.last_updated.is_some() {
+                                    &telemetry.radar_meta
+                                } else {
+                                    &telemetry.sat_weather_meta
+                                },
                                 now,
                                 pal,
                             );
+                            let cloud_cnt = if telemetry.global_sat_weather.has_owm {
+                                "OWM+SAT"
+                            } else if telemetry.global_sat_weather.has_sat_clouds {
+                                "SAT-IR+24x12"
+                            } else {
+                                "24x12"
+                            };
+                            let cloud_meta = if telemetry.global_sat_weather.has_owm
+                                || (telemetry.global_weather_meta.status != crate::feeds::FeedStatus::Live
+                                    && telemetry.sat_weather_meta.last_updated.is_some())
+                            {
+                                &telemetry.sat_weather_meta
+                            } else {
+                                &telemetry.global_weather_meta
+                            };
                             layer_feed_row_meta(
                                 ui,
                                 "Cloud Cover",
                                 &mut config.layers.weather_clouds,
-                                "24x12",
-                                &telemetry.global_weather_meta,
+                                cloud_cnt,
+                                cloud_meta,
                                 now,
                                 pal,
                             );
@@ -2288,14 +2629,15 @@ fn draw_left_layer_browser(
                                 244.0_f32,
                                 pal,
                             ) {
+                                let (flat, flon) = camera.focus_lat_lon();
                                 action.query_weather = Some((
                                     format!(
                                         "{} {}",
-                                        format_lat_short(camera.lat_deg),
-                                        format_lon_short(camera.lon_deg)
+                                        format_lat_short(flat),
+                                        format_lon_short(flon)
                                     ),
-                                    camera.lat_deg,
-                                    camera.lon_deg,
+                                    flat,
+                                    flon,
                                 ));
                             }
                         });
@@ -2424,7 +2766,16 @@ fn draw_left_layer_browser(
                             );
                             layer_feed_row_meta(
                                 ui,
-                                "IODA Outages",
+                                "PeeringDB Datacenters",
+                                &mut config.layers.datacenters,
+                                &format_commas_u64(telemetry.datacenters.len() as u64),
+                                &telemetry.datacenters_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "IODA+CF Outages",
                                 &mut config.layers.internet_outages,
                                 &format_commas_u64(telemetry.internet_outages.len() as u64),
                                 &telemetry.outage_meta,
@@ -2440,6 +2791,158 @@ fn draw_left_layer_browser(
                                 now,
                                 pal,
                             );
+                        });
+
+                        // ---- 6b. POWER, ENERGY & RADIATION ----
+                        let npp_cnt = telemetry
+                            .power_plants
+                            .iter()
+                            .filter(|p| p.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear)
+                            .count();
+                        let pwr_cnt = telemetry.power_plants.len().saturating_sub(npp_cnt);
+                        CollapsingHeader::new(
+                            RichText::new(format!(
+                                "POWER & RADIATION  [{} NPP · {} RAD]",
+                                npp_cnt,
+                                telemetry.radiation_sensors.len()
+                            ))
+                            .font(FontId::monospace(9.5_f32))
+                            .color(pal.accent_bright)
+                            .strong(),
+                        )
+                        .id_salt("grp_power_energy")
+                        .default_open(config.active_preset == Some(LayerPreset::Energy))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            layer_feed_row_meta(
+                                ui,
+                                "Nuclear Reactors",
+                                &mut config.layers.nuclear_reactors,
+                                &format!("{npp_cnt} NPP"),
+                                &telemetry.energy_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Mega Power & LNG",
+                                &mut config.layers.power_plants,
+                                &format!("{pwr_cnt} GW"),
+                                &telemetry.energy_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Safecast Radiation",
+                                &mut config.layers.radiation_monitors,
+                                &format_commas_u64(telemetry.radiation_sensors.len() as u64),
+                                &telemetry.radiation_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "OpenAQ Air Sensors",
+                                &mut config.layers.air_quality_stations,
+                                &if telemetry.air_quality_stations.is_empty() {
+                                    "KEY".to_string()
+                                } else {
+                                    format_commas_u64(telemetry.air_quality_stations.len() as u64)
+                                },
+                                &telemetry.openaq_meta,
+                                now,
+                                pal,
+                            );
+                        });
+
+                        // ---- 6c. GLOBAL FINANCE & MACRO ----
+                        let open_ex = telemetry
+                            .financial_hubs
+                            .iter()
+                            .filter(|h| h.is_market_open(now))
+                            .count();
+                        CollapsingHeader::new(
+                            RichText::new(format!(
+                                "FINANCE & MACRO  [{open_ex} OPEN · {} HUBS]",
+                                telemetry.financial_hubs.len()
+                            ))
+                            .font(FontId::monospace(9.5_f32))
+                            .color(pal.accent_bright)
+                            .strong(),
+                        )
+                        .id_salt("grp_finance_macro")
+                        .default_open(config.active_preset == Some(LayerPreset::Finance))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            layer_feed_row_meta(
+                                ui,
+                                "Exchanges & Banks",
+                                &mut config.layers.financial_hubs,
+                                &format!("{open_ex} OPEN"),
+                                &telemetry.finance_meta,
+                                now,
+                                pal,
+                            );
+                            let m = &telemetry.macro_snapshot;
+                            if m.gold_usd_oz.is_some()
+                                || m.btc_usd.is_some()
+                                || m.us_national_debt_trillions.is_some()
+                            {
+                                Frame::new()
+                                    .fill(pal.bg_deep)
+                                    .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                                    .corner_radius(CornerRadius::same(1))
+                                    .inner_margin(Margin::symmetric(5, 3))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let gold = m
+                                            .gold_usd_oz
+                                            .map(|v| format!("AU ${v:.0}"))
+                                            .unwrap_or_else(|| "AU --".into());
+                                        let btc = m
+                                            .btc_usd
+                                            .map(|v| format!("BTC ${:.1}k", v / 1000.0))
+                                            .unwrap_or_else(|| "BTC --".into());
+                                        let debt = m
+                                            .us_national_debt_trillions
+                                            .map(|v| format!("DEBT ${v:.2}T"))
+                                            .unwrap_or_else(|| "DEBT --".into());
+                                        ui.label(
+                                            RichText::new(format!("{gold} · {btc} · {debt}"))
+                                                .font(FontId::monospace(8.0_f32))
+                                                .color(pal.warn),
+                                        );
+                                        if let (Some(eur), Some(gbp), Some(jpy)) = (
+                                            m.fx_rates_vs_usd.get("EUR"),
+                                            m.fx_rates_vs_usd.get("GBP"),
+                                            m.fx_rates_vs_usd.get("JPY"),
+                                        ) {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "USD: EUR {eur:.2} · GBP {gbp:.2} · JPY {jpy:.1}"
+                                                ))
+                                                .font(FontId::monospace(8.0_f32))
+                                                .color(pal.text_dim),
+                                            );
+                                        }
+                                        if m.brent_oil_usd.is_some() || m.us_10y_yield_pct.is_some() {
+                                            let br = m
+                                                .brent_oil_usd
+                                                .map(|v| format!("BRENT ${v:.1}"))
+                                                .unwrap_or_default();
+                                            let y10 = m
+                                                .us_10y_yield_pct
+                                                .map(|v| format!("US10Y {v:.2}%"))
+                                                .unwrap_or_default();
+                                            ui.label(
+                                                RichText::new(format!("{br}  {y10}").trim())
+                                                    .font(FontId::monospace(8.0_f32))
+                                                    .color(pal.info),
+                                            );
+                                        }
+                                    });
+                            }
                         });
 
                         // ---- 7. GEOGRAPHY & STYLE ----
@@ -2585,11 +3088,15 @@ fn draw_left_layer_browser(
                             });
                         });
 
-                        // ---- 8. API KEYS & RELAY (In-App Live Configuration) ----
+                        // ---- 8. API KEYS & RELAY (In-App Live Configuration + Direct Signup Links & Cost Badges) ----
                         let configured_keys = [
+                            config.openweather_api_key.is_some(),
                             config.openwaters_api_key.is_some(),
-                            config.aisstream_api_key.is_some(),
+                            config.nasa_api_key.is_some(),
                             config.nasa_firms_key.is_some(),
+                            config.openaq_api_key.is_some(),
+                            config.cloudflare_radar_token.is_some(),
+                            config.fred_api_key.is_some(),
                             config.acled_api_key.is_some() && config.acled_email.is_some(),
                             config.argovis_api_key.is_some(),
                         ]
@@ -2597,7 +3104,7 @@ fn draw_left_layer_browser(
                         .filter(|&&b| b)
                         .count();
                         CollapsingHeader::new(
-                            RichText::new(format!("API KEYS & RELAY  [{configured_keys}/5]"))
+                            RichText::new(format!("API KEYS & RELAY  [{configured_keys}/9]"))
                                 .font(FontId::monospace(10.0_f32))
                                 .color(pal.accent_bright)
                                 .strong(),
@@ -2605,21 +3112,54 @@ fn draw_left_layer_browser(
                         .id_salt("grp_api_keys")
                         .default_open(false)
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0_f32;
+                            ui.spacing_mut().item_spacing.y = 5.0_f32;
                             ui.label(
-                                RichText::new("Optional free keys unlock extra global feeds:")
-                                    .font(FontId::monospace(8.5_f32))
+                                RichText::new("All keys are optional & free — saved locally & reload live:")
+                                    .font(FontId::monospace(8.0_f32))
                                     .color(pal.text_dim),
                             );
-                            draw_opt_key_input(ui, "OpenWaters AIS", &mut config.openwaters_api_key, true, pal);
-                            draw_opt_key_input(ui, "AISStream.io", &mut config.aisstream_api_key, true, pal);
-                            draw_opt_key_input(ui, "NASA FIRMS Key", &mut config.nasa_firms_key, true, pal);
-                            draw_opt_key_input(ui, "ACLED API Key", &mut config.acled_api_key, true, pal);
-                            draw_opt_key_input(ui, "ACLED Email", &mut config.acled_email, false, pal);
-                            draw_opt_key_input(ui, "Argovis Key", &mut config.argovis_api_key, true, pal);
+
+                            for spec in API_KEY_SPECS {
+                                match spec.id {
+                                    "openweather" => draw_spec_key_card(
+                                        ui, spec, &mut config.openweather_api_key, None, pal,
+                                    ),
+                                    "openwaters" => draw_spec_key_card(
+                                        ui, spec, &mut config.openwaters_api_key, None, pal,
+                                    ),
+                                    "nasa_api" => draw_spec_key_card(
+                                        ui, spec, &mut config.nasa_api_key, None, pal,
+                                    ),
+                                    "nasa_firms" => draw_spec_key_card(
+                                        ui, spec, &mut config.nasa_firms_key, None, pal,
+                                    ),
+                                    "openaq" => draw_spec_key_card(
+                                        ui, spec, &mut config.openaq_api_key, None, pal,
+                                    ),
+                                    "cloudflare_radar" => draw_spec_key_card(
+                                        ui, spec, &mut config.cloudflare_radar_token, None, pal,
+                                    ),
+                                    "fred" => draw_spec_key_card(
+                                        ui, spec, &mut config.fred_api_key, None, pal,
+                                    ),
+                                    "acled" => draw_spec_key_card(
+                                        ui,
+                                        spec,
+                                        &mut config.acled_api_key,
+                                        Some(("ACLED Email", &mut config.acled_email)),
+                                        pal,
+                                    ),
+                                    "argovis" => draw_spec_key_card(
+                                        ui, spec, &mut config.argovis_api_key, None, pal,
+                                    ),
+                                    _ => {}
+                                }
+                            }
+
+                            ui.separator();
                             draw_opt_key_input(ui, "Local Relay URL", &mut config.relay_url, false, pal);
 
-                            if compact_toggle_btn(ui, "APPLY & RECONNECT FEEDS", true, 244.0_f32, pal) {
+                            if compact_toggle_btn(ui, "SAVE KEYS & RELOAD FEEDS", true, 244.0_f32, pal) {
                                 action.reconnect_feeds = true;
                             }
                         });
@@ -2690,6 +3230,64 @@ fn layer_feed_row_meta(
         });
     });
     resp.response.on_hover_text(hover);
+}
+
+fn draw_spec_key_card(
+    ui: &mut Ui,
+    spec: &crate::config::ApiKeySpec,
+    slot: &mut Option<String>,
+    extra_field: Option<(&str, &mut Option<String>)>,
+    pal: &HudPalette,
+) {
+    let has_key = slot.is_some()
+        && extra_field
+            .as_ref()
+            .map_or(true, |(_, extra)| extra.is_some());
+    Frame::new()
+        .fill(pal.bg_deep)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if has_key { pal.ok } else { pal.border_dim },
+        ))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(5, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(spec.label)
+                        .font(FontId::monospace(8.5_f32))
+                        .color(if has_key { pal.accent_bright } else { pal.text })
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                    ui.hyperlink_to(
+                        RichText::new("GET KEY ↗")
+                            .font(FontId::monospace(7.5_f32))
+                            .color(pal.info),
+                        spec.signup_url,
+                    )
+                    .on_hover_text(format!("Open signup page:\n{}", spec.signup_url));
+                    let cost_col = if spec.is_paid {
+                        pal.warn
+                    } else if spec.cost_badge.contains("LEGACY") {
+                        pal.text_dim
+                    } else {
+                        pal.ok
+                    };
+                    draw_provenance_badge(ui, spec.cost_badge, cost_col);
+                });
+            });
+            ui.label(
+                RichText::new(spec.unlocks)
+                    .font(FontId::monospace(7.5_f32))
+                    .color(pal.text_dim),
+            );
+            draw_opt_key_input(ui, "API Key", slot, true, pal);
+            if let Some((extra_lbl, extra_slot)) = extra_field {
+                draw_opt_key_input(ui, extra_lbl, extra_slot, false, pal);
+            }
+        });
 }
 
 fn draw_opt_key_input(
@@ -3002,6 +3600,11 @@ fn target_kind_header(sel: &SelectedTarget) -> &'static str {
         SelectedTarget::DsnDish(_) => "TGT // NASA DSN LINK",
         SelectedTarget::OrbitalLaunch(_) => "TGT // ORBITAL LAUNCH",
         SelectedTarget::NewsItem(_) => "TGT // GEOLOCATED NEWS",
+        SelectedTarget::PowerPlant(_) => "TGT // POWER & REACTOR",
+        SelectedTarget::RadiationSensor(_) => "TGT // RADIATION MONITOR",
+        SelectedTarget::FinancialHub(_) => "TGT // GLOBAL FINANCE",
+        SelectedTarget::Datacenter(_) => "TGT // PEERINGDB FACILITY",
+        SelectedTarget::NearEarthObject(_) => "TGT // NEAR-EARTH ASTEROID",
     }
 }
 
@@ -3827,6 +4430,116 @@ fn draw_target_details(
                 draw_summary_box(ui, "DISPATCH SUMMARY", &n.summary, pal);
             }
             draw_http_hyperlink(ui, "READ FULL REPORT ↗", &n.url, pal);
+        }
+        SelectedTarget::PowerPlant(id) => {
+            let Some(p) = telemetry.power_plants.iter().find(|p| &p.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let badge_col = if p.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear {
+                Color32::from_rgb(190, 255, 64)
+            } else {
+                pal.info
+            };
+            draw_inspector_title(ui, &p.name, p.kind.label(), badge_col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "COUNTRY", &p.country, pal.accent_bright, pal);
+                kv_row(ui, "CAPACITY", &format!("{} MW ({:.2} GW)", p.capacity_mw, p.capacity_mw as f32 / 1000.0), pal.ok, pal);
+                kv_row(ui, "UNITS", &format!("{}", p.reactors_or_units), pal.text, pal);
+                kv_row(ui, "STATUS", &p.status, pal.warn, pal);
+                if let Some(ren) = p.live_renewable_pct {
+                    kv_row(ui, "GRID RENEW %", &format!("{ren:.1}% (Energy-Charts LIVE)"), pal.ok, pal);
+                }
+                kv_row(ui, "LATITUDE", &format_lat_deg(p.lat_deg), pal.text_dim, pal);
+                kv_row(ui, "LONGITUDE", &format_lon_deg(p.lon_deg), pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::RadiationSensor(id) => {
+            let Some(r) = telemetry.radiation_sensors.iter().find(|r| &r.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let (status, col) = if r.usv_h >= 0.40 {
+                ("ELEVATED", pal.err)
+            } else if r.usv_h >= 0.25 {
+                ("ABOVE BASE", pal.warn)
+            } else {
+                ("NORMAL BG", pal.ok)
+            };
+            draw_inspector_title(ui, &truncate_label(&r.location_name, 30), status, col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "DOSE RATE", &format!("{:.3} uSv/h", r.usv_h), col, pal);
+                kv_row(ui, "RAW COUNTS", &format!("{:.1} CPM", r.cpm), pal.text, pal);
+                kv_row(ui, "SOURCE", "Safecast CC0", pal.info, pal);
+                kv_row(ui, "CAPTURED", &r.captured_utc.format("%Y-%m-%d %H:%M UTC").to_string(), pal.text_dim, pal);
+                kv_row(ui, "LATITUDE", &format_lat_deg(r.lat_deg), pal.text_dim, pal);
+                kv_row(ui, "LONGITUDE", &format_lon_deg(r.lon_deg), pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::FinancialHub(id) => {
+            let Some(h) = telemetry.financial_hubs.iter().find(|h| &h.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let open = h.is_market_open(now);
+            let (badge, col) = if h.is_central_bank {
+                ("CENTRAL BANK", pal.warn)
+            } else if open {
+                ("MARKET OPEN", pal.ok)
+            } else {
+                ("MARKET CLOSED", pal.text_dim)
+            };
+            draw_inspector_title(ui, &h.name, badge, col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "MIC / CODE", &h.mic, pal.accent_bright, pal);
+                kv_row(ui, "CITY", &format!("{}, {}", h.city, h.country), pal.text, pal);
+                kv_row(ui, "CURRENCY", &h.currency, pal.info, pal);
+                if let Some(rate) = h.fx_per_usd {
+                    kv_row(ui, "USD FX RATE", &format!("1 USD = {rate:.4} {}", h.currency), pal.ok, pal);
+                }
+                if !h.is_central_bank {
+                    kv_row(ui, "SESSION UTC", &format!("{:02}:00 - {:02}:00 UTC", h.open_utc_h, h.close_utc_h), pal.text, pal);
+                }
+                kv_row(ui, "LATITUDE", &format_lat_deg(h.lat_deg), pal.text_dim, pal);
+                kv_row(ui, "LONGITUDE", &format_lon_deg(h.lon_deg), pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::Datacenter(id) => {
+            let Some(d) = telemetry.datacenters.iter().find(|d| &d.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            draw_inspector_title(ui, &truncate_label(&d.name, 30), "PEERINGDB", pal.net_col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                if !d.operator.is_empty() {
+                    kv_row(ui, "OPERATOR", &d.operator, pal.accent_bright, pal);
+                }
+                kv_row(ui, "LOCATION", &format!("{}, {}", d.city, d.country), pal.text, pal);
+                kv_row(ui, "NETWORKS (ASN)", &format_commas_u64(d.net_count as u64), pal.ok, pal);
+                kv_row(ui, "IXPs PRESENT", &format!("{}", d.ix_count), pal.info, pal);
+                kv_row(ui, "CARRIERS", &format!("{}", d.carrier_count), pal.text, pal);
+                kv_row(ui, "LATITUDE", &format_lat_deg(d.lat_deg), pal.text_dim, pal);
+                kv_row(ui, "LONGITUDE", &format_lon_deg(d.lon_deg), pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::NearEarthObject(id) => {
+            let Some(n) = telemetry.near_earth_objects.iter().find(|n| &n.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let (badge, col) = if n.hazardous {
+                ("POTENTIALLY HAZARDOUS", pal.err)
+            } else {
+                ("NASA NEOWS FLYBY", pal.warn)
+            };
+            draw_inspector_title(ui, &n.name, badge, col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "MAX DIAMETER", &format!("{:.0} m", n.diameter_m_max), pal.accent_bright, pal);
+                kv_row(ui, "MISS DISTANCE", &format!("{:.2} Lunar Dist", n.miss_distance_lunar), col, pal);
+                kv_row(ui, "REL VELOCITY", &format!("{:.2} km/s", n.velocity_kms), pal.info, pal);
+                kv_row(ui, "APPROACH", &n.close_approach_utc, pal.text, pal);
+                kv_row(ui, "SOURCE", "NASA JPL NeoWs", pal.text_dim, pal);
+            });
         }
     }
 }
@@ -4748,6 +5461,81 @@ fn draw_pinpoint_weather_banner(
     clicked_details
 }
 
+/// Compact top-center Global Macro Finance Ribbon (Gold, BTC, EUR, GBP, JPY, US National Debt, Brent/10Y).
+fn draw_macro_finance_banner(
+    ctx: &Context,
+    telemetry: &TelemetryState,
+    now: DateTime<Utc>,
+    pal: &HudPalette,
+) {
+    let m = &telemetry.macro_snapshot;
+    let open_ex = telemetry
+        .financial_hubs
+        .iter()
+        .filter(|h| h.is_market_open(now))
+        .count();
+    Area::new(Id::new("terra_macro_finance_banner"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0_f32, 36.0_f32))
+        .order(Order::Middle)
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(pal.bg)
+                .stroke(Stroke::new(1.0_f32, pal.warn))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 9.0_f32;
+                        draw_provenance_badge(ui, "GLOBAL MACRO", pal.warn);
+                        ui.label(
+                            RichText::new(format!("{open_ex} EXCH OPEN"))
+                                .font(FontId::monospace(9.5_f32))
+                                .color(if open_ex > 0 { pal.ok } else { pal.text_dim })
+                                .strong(),
+                        );
+                        if let Some(gold) = m.gold_usd_oz {
+                            ui.label(
+                                RichText::new(format!("GOLD ${gold:.0}/oz"))
+                                    .font(FontId::monospace(9.5_f32))
+                                    .color(pal.warn)
+                                    .strong(),
+                            );
+                        }
+                        if let Some(btc) = m.btc_usd {
+                            let chg = m
+                                .btc_24h_pct
+                                .map(|c| format!(" ({c:+.1}%)"))
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!("BTC ${btc:.0}{chg}"))
+                                    .font(FontId::monospace(9.5_f32))
+                                    .color(pal.accent_bright),
+                            );
+                        }
+                        if let (Some(eur), Some(gbp), Some(jpy)) = (
+                            m.fx_rates_vs_usd.get("EUR"),
+                            m.fx_rates_vs_usd.get("GBP"),
+                            m.fx_rates_vs_usd.get("JPY"),
+                        ) {
+                            ui.label(
+                                RichText::new(format!("EUR {eur:.2} · GBP {gbp:.2} · JPY {jpy:.1}"))
+                                    .font(FontId::monospace(9.0_f32))
+                                    .color(pal.info),
+                            );
+                        }
+                        if let Some(debt) = m.us_national_debt_trillions {
+                            ui.label(
+                                RichText::new(format!("US DEBT ${debt:.2}T"))
+                                    .font(FontId::monospace(9.0_f32))
+                                    .color(pal.text),
+                            );
+                        }
+                    });
+                });
+        });
+}
+
 /// Compact bottom-center Doppler radar playback controller with Play/Pause, step buttons,
 /// clickable frame timeline scrubber, UTC timestamp readout, and active zoom tier badge.
 fn draw_radar_playback_bar(
@@ -4918,7 +5706,7 @@ fn draw_radar_playback_bar(
 
                         // Active zoom resolution indicator
                         let zoom_lbl =
-                            if telemetry.local_radar.valid && camera.altitude_km() < 2_500.0 {
+                            if telemetry.local_radar.valid && camera.altitude_km() < 3_000.0 {
                                 format!("Z{}", telemetry.local_radar.zoom)
                             } else {
                                 "Z2".to_string()

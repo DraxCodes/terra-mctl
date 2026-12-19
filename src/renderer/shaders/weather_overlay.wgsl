@@ -36,6 +36,8 @@ var global_radar_tex: texture_2d<f32>;
 var local_radar_tex: texture_2d<f32>;
 @group(1) @binding(5)
 var wx_sampler: sampler;
+@group(1) @binding(6)
+var global_sat_tex: texture_2d<f32>;
 
 struct SurfaceIn {
     @location(0) pos_globe: vec3<f32>,
@@ -225,6 +227,7 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
 
     let atmos = textureSampleLevel(atmos_tex, wx_sampler, uv, 0.0);
     let aux = textureSampleLevel(aux_tex, wx_sampler, uv, 0.0);
+    let sat = textureSampleLevel(global_sat_tex, wx_sampler, uv, 0.0);
     let grid_ok = wx.status.y > 0.5;
 
     var out_col = vec3<f32>(0.0);
@@ -248,31 +251,35 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
         out_a = ha;
     }
 
-    // 2. Live Global Cloud Coverage (Open-Meteo multi-layer clouds — crisp dark-mode satellite wisps)
-    // Attenuates subtly at deep zoom so land/ocean contrast & coastlines stay razor-clear under radar!
+    // 2. Live Global Cloud Coverage (Satellite IR / OWM clouds_new + Open-Meteo multi-layer clouds)
+    // Works across the ENTIRE globe even if Open-Meteo is rate-limited whenever satellite/OWM clouds are loaded!
     let zoom_01 = clamp(wx.status.w, 0.0, 1.0);
-    if (grid_ok && clouds_on) {
-        let cov = atmos.a;
-        let clow = aux.a;
-        let chigh = aux.g;
+    let sat_cloud = sat.a;
+    if (clouds_on && (grid_ok || sat_cloud > 0.02)) {
+        let om_cov = select(0.0, atmos.a, grid_ok);
+        let clow = select(0.0, aux.a, grid_ok);
+        let chigh = select(0.0, aux.g, grid_ok);
         let drift = vec2<f32>(time * 0.005, time * 0.0018);
         let n1 = fbm3(vec2<f32>(lon * 0.24, lat * 0.24) + drift);
         let n2 = fbm3(vec2<f32>(lon * 0.72, lat * 0.72) - drift * 1.35);
         let wispy = mix(n1, n2, 0.52);
-        let cloud_mask = smoothstep(0.30, 0.94, cov * (0.44 + 0.86 * wispy));
-        let dense_boost = smoothstep(0.58, 0.96, max(clow, chigh * 0.85)) * 0.06;
-        let zoom_atten = mix(1.0, 0.52, smoothstep(0.35, 0.85, zoom_01));
-        let radar_atten = select(1.0, 0.82, radar_on);
-        let c_alpha = clamp((cloud_mask * 0.21 + dense_boost * cloud_mask) * zoom_atten * radar_atten, 0.0, 0.25);
 
-        var c_tint = hex_rgb(92.0, 158.0, 136.0) * 0.52; // MCTL Green subtle phosphor mist
-        if (theme == 1) { c_tint = hex_rgb(176.0, 130.0, 78.0) * 0.48; } // MCTL Amber
-        else if (theme == 2) { c_tint = hex_rgb(58.0, 168.0, 106.0) * 0.46; } // Matrix
-        else if (theme == 3) { c_tint = hex_rgb(138.0, 164.0, 196.0) * 0.44; } // Crisp Modern (preserves dark land/sea!)
-        else if (theme == 4) { c_tint = hex_rgb(164.0, 184.0, 210.0) * 0.54; } // Ultra Orbital
-        else if (theme == 5) { c_tint = hex_rgb(88.0, 158.0, 180.0) * 0.48; } // Nostromo
+        let om_mask = smoothstep(0.24, 0.92, om_cov * (0.48 + 0.84 * wispy));
+        let sat_mask = smoothstep(0.06, 0.88, sat_cloud * (0.82 + 0.30 * n2));
+        let cloud_mask = max(om_mask, sat_mask);
+        let dense_boost = smoothstep(0.55, 0.95, max(max(clow, chigh * 0.85), sat.g)) * 0.08;
+        let zoom_atten = mix(1.0, 0.54, smoothstep(0.35, 0.85, zoom_01));
+        let radar_atten = select(1.0, 0.86, radar_on);
+        let c_alpha = clamp((cloud_mask * 0.30 + dense_boost * cloud_mask) * zoom_atten * radar_atten, 0.0, 0.36);
 
-        let shade = 0.68 + 0.46 * n2;
+        var c_tint = hex_rgb(108.0, 186.0, 158.0) * 0.62; // MCTL Green crisp satellite mist
+        if (theme == 1) { c_tint = hex_rgb(196.0, 146.0, 88.0) * 0.58; } // MCTL Amber
+        else if (theme == 2) { c_tint = hex_rgb(68.0, 192.0, 122.0) * 0.56; } // Matrix
+        else if (theme == 3) { c_tint = hex_rgb(162.0, 188.0, 222.0) * 0.56; } // Crisp Modern
+        else if (theme == 4) { c_tint = hex_rgb(188.0, 208.0, 232.0) * 0.66; } // Ultra Orbital
+        else if (theme == 5) { c_tint = hex_rgb(104.0, 182.0, 208.0) * 0.58; } // Nostromo
+
+        let shade = 0.72 + 0.44 * mix(n2, sat.g, step(0.05, sat_cloud) * 0.65);
         let c_col = c_tint * shade;
         let a_new = out_a + c_alpha * (1.0 - out_a);
         if (a_new > 0.001) {
@@ -326,19 +333,26 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
 
         var rad = stylize_radar_dbz(radar_scalar);
 
-        // Supplement open-ocean / polar regions outside ground Doppler radar with live Open-Meteo precip
-        if (rad.a < 0.04 && grid_ok) {
-            let mp = aux.r;
-            if (mp > 0.035) {
-                let p_n = fbm3(vec2<f32>(lon * 0.55, lat * 0.55) + vec2<f32>(time * 0.006, 0.0));
-                let p_int = clamp(mp * (0.72 + 0.55 * p_n), 0.0, 1.0);
-                let p_col = mix(
-                    hex_rgb(54.0, 162.0, 248.0) * 0.72,
-                    hex_rgb(242.0, 168.0, 62.0) * 0.90,
-                    smoothstep(0.28, 0.85, p_int)
-                );
-                let p_a = smoothstep(0.035, 0.55, p_int) * 0.44;
-                rad = vec4<f32>(p_col, p_a);
+        // Global Satellite Precipitation composite (NASA GIBS IMERG 30-min + optional OWM precipitation_new):
+        // Fills ALL oceans, Africa, Russia, South America, Asia & Middle East outside ground Doppler radar!
+        if (rad.a < 0.04) {
+            let sat_precip = max(sat.r, sat.b);
+            if (sat_precip > 0.035) {
+                let sat_cov = smoothstep(0.03, 0.20, sat_precip) * 0.80;
+                rad = stylize_radar_dbz(vec4<f32>(sat_precip, 0.0, 0.0, sat_cov));
+            } else if (grid_ok) {
+                let mp = aux.r;
+                if (mp > 0.035) {
+                    let p_n = fbm3(vec2<f32>(lon * 0.55, lat * 0.55) + vec2<f32>(time * 0.006, 0.0));
+                    let p_int = clamp(mp * (0.72 + 0.55 * p_n), 0.0, 1.0);
+                    let p_col = mix(
+                        hex_rgb(54.0, 162.0, 248.0) * 0.72,
+                        hex_rgb(242.0, 168.0, 62.0) * 0.90,
+                        smoothstep(0.28, 0.85, p_int)
+                    );
+                    let p_a = smoothstep(0.035, 0.55, p_int) * 0.44;
+                    rad = vec4<f32>(p_col, p_a);
+                }
             }
         }
 

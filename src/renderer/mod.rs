@@ -22,7 +22,8 @@ use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
 use crate::feeds::weather::{
-    ATMOS_TEX_H, ATMOS_TEX_W, GLOBAL_RADAR_H, GLOBAL_RADAR_W, LOCAL_RADAR_H, LOCAL_RADAR_W,
+    ATMOS_TEX_H, ATMOS_TEX_W, GLOBAL_RADAR_H, GLOBAL_RADAR_W, GLOBAL_SAT_H, GLOBAL_SAT_W,
+    LOCAL_RADAR_H, LOCAL_RADAR_W,
 };
 use crate::feeds::{SelectedTarget, TelemetryState};
 use crate::geo_data::{GeoDataset, LineVertex, SurfaceVertex};
@@ -135,10 +136,12 @@ pub struct PlanetRenderer {
     aux_texture: wgpu::Texture,
     global_radar_texture: wgpu::Texture,
     local_radar_texture: wgpu::Texture,
+    global_sat_texture: wgpu::Texture,
     weather_bind_group: wgpu::BindGroup,
     uploaded_weather_grid_version: u64,
     uploaded_global_radar_version: u64,
     uploaded_local_radar_version: u64,
+    uploaded_global_sat_version: u64,
 
     // Render pipelines
     surface_pipeline: wgpu::RenderPipeline,
@@ -413,6 +416,8 @@ impl PlanetRenderer {
             make_rgba_tex("GlobalRadarTex", GLOBAL_RADAR_W as u32, GLOBAL_RADAR_H as u32);
         let local_radar_texture =
             make_rgba_tex("LocalRadarTex", LOCAL_RADAR_W as u32, LOCAL_RADAR_H as u32);
+        let global_sat_texture =
+            make_rgba_tex("GlobalSatWeatherTex", GLOBAL_SAT_W as u32, GLOBAL_SAT_H as u32);
         let wx_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("WeatherSampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -480,12 +485,23 @@ impl PlanetRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let atmos_view = atmos_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let aux_view = aux_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let glob_rad_view = global_radar_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let loc_rad_view = local_radar_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let glob_sat_view = global_sat_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let weather_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("WeatherOverlayBG"),
             layout: &weather_bgl,
@@ -496,6 +512,7 @@ impl PlanetRenderer {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&glob_rad_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&loc_rad_view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&wx_sampler) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&glob_sat_view) },
             ],
         });
         let weather_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -889,10 +906,12 @@ impl PlanetRenderer {
             aux_texture,
             global_radar_texture,
             local_radar_texture,
+            global_sat_texture,
             weather_bind_group,
             uploaded_weather_grid_version: 0,
             uploaded_global_radar_version: 0,
             uploaded_local_radar_version: 0,
+            uploaded_global_sat_version: 0,
             surface_pipeline,
             atmosphere_pipeline,
             aurora_pipeline,
@@ -1095,9 +1114,35 @@ impl PlanetRenderer {
             self.uploaded_local_radar_version = telemetry.local_radar.version;
         }
 
+        // Upload Global Satellite Precipitation + Clouds texture (NASA GIBS IMERG/IR + optional OWM)
+        if telemetry.global_sat_weather.version != self.uploaded_global_sat_version
+            && telemetry.global_sat_weather.rgba.len() == (GLOBAL_SAT_W * GLOBAL_SAT_H * 4)
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.global_sat_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &telemetry.global_sat_weather.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((GLOBAL_SAT_W * 4) as u32),
+                    rows_per_image: Some(GLOBAL_SAT_H as u32),
+                },
+                wgpu::Extent3d {
+                    width: GLOBAL_SAT_W as u32,
+                    height: GLOBAL_SAT_H as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.uploaded_global_sat_version = telemetry.global_sat_weather.version;
+        }
+
         let alt_km_wx = camera.altitude_km();
         let local_blend = if telemetry.local_radar.valid {
-            ((2_600.0 - alt_km_wx) / 900.0).clamp(0.0, 1.0) as f32
+            ((3_100.0 - alt_km_wx) / 1_000.0).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
@@ -1196,17 +1241,20 @@ impl PlanetRenderer {
 
             if config.layers.orbits && config.layers.satellites {
                 let mut secondary_tracks = 0usize;
+                let mut cat_counts = [0usize; 10];
                 for sat in &telemetry.satellites {
                     if !sat.valid || !sat.category.is_enabled(&config.layers) {
                         continue;
                     }
                     let is_highlight =
                         sat.norad_id == ISS_NORAD_ID || selected_sat_id == Some(sat.norad_id);
+                    let cat_idx = (sat.category.color_code() as usize).min(9);
                     if is_highlight {
                         sat.build_orbit_track(now, true, &mut self.line_scratch);
-                    } else if secondary_tracks < 10 {
+                    } else if secondary_tracks < 24 && cat_counts[cat_idx] < 5 {
                         sat.build_orbit_track(now, false, &mut self.line_scratch);
                         secondary_tracks += 1;
+                        cat_counts[cat_idx] += 1;
                     }
                     if self.line_scratch.len() + 500 > MAX_DYNAMIC_LINE_VERTS {
                         break;
@@ -1762,11 +1810,19 @@ impl PlanetRenderer {
         }
 
         // 2g. Global Disasters, Volcanoes, Wildfires, Cyclones, Tsunamis, FIRMS Thermal & ACLED Conflicts
+        // Cap FIRMS thermal hotspots in GPU scratch so satellites/stations/markers are NEVER starved!
         if config.layers.disasters || config.layers.thermal_firms || config.layers.conflicts {
             let ev_px = 6.2 + zoom * 5.0;
+            let mut firms_drawn = 0usize;
             for ev in &telemetry.global_events {
-                if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 2_048 {
                     break;
+                }
+                if ev.category == DisasterKind::ThermalHotspot {
+                    if firms_drawn >= 3_500 {
+                        continue;
+                    }
+                    firms_drawn += 1;
                 }
                 let (kind, sub_flag, enabled) = match ev.category {
                     DisasterKind::ThermalHotspot => (12u32, 1.0, config.layers.thermal_firms),
@@ -1904,7 +1960,7 @@ impl PlanetRenderer {
                         } else {
                             news_px
                         },
-                        kind: 25,
+                        kind: if item.source == "SUBTEL-CABLE" { 32 } else { 25 },
                         param1: if item.is_military_related { 1.0 } else { 0.0 },
                     });
                 }
@@ -1976,6 +2032,162 @@ impl PlanetRenderer {
                         size_px: pad_px,
                         kind: 19,
                         param1: 1.0,
+                    });
+                }
+            }
+        }
+
+        // 2k3. Global Power, Nuclear Reactors, Radiation, Finance, Datacenters, OpenAQ & Near-Earth Asteroids
+        if config.layers.nuclear_reactors || config.layers.power_plants {
+            let npp_px = 7.4 + zoom * 5.2;
+            let pwr_px = 6.4 + zoom * 4.6;
+            for (idx, plant) in telemetry.power_plants.iter().enumerate() {
+                let is_nuc = plant.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear;
+                if is_nuc && !config.layers.nuclear_reactors {
+                    continue;
+                }
+                if !is_nuc && !config.layers.power_plants {
+                    continue;
+                }
+                if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(plant.lat_deg, plant.lon_deg, 4_750.0);
+                let f = geodetic_to_flat_vec2(plant.lat_deg, plant.lon_deg);
+                if cam.project_to_screen(p, f).is_some() {
+                    let param1 = if is_nuc {
+                        if plant.status.contains("Construction") || plant.status.contains("Commissioning") {
+                            1.0
+                        } else if plant.status.contains("Shutdown") || plant.status.contains("Floating") {
+                            2.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        plant.kind.color_code()
+                    };
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: (idx as f32 * 0.137) % 1.0,
+                        size_px: if is_nuc { npp_px } else { pwr_px },
+                        kind: if is_nuc { 27 } else { 28 },
+                        param1,
+                    });
+                }
+            }
+        }
+
+        if config.layers.radiation_monitors {
+            let rad_px = 6.2 + zoom * 4.6;
+            for sen in &telemetry.radiation_sensors {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(sen.lat_deg, sen.lon_deg, 4_650.0);
+                let f = geodetic_to_flat_vec2(sen.lat_deg, sen.lon_deg);
+                if cam.project_to_screen(p, f).is_some() {
+                    let dose_norm = (sen.usv_h / 0.80).clamp(0.0, 1.0);
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: rad_px,
+                        kind: 29,
+                        param1: dose_norm,
+                    });
+                }
+            }
+        }
+
+        if config.layers.financial_hubs {
+            let fin_px = 7.4 + zoom * 5.2;
+            for hub in &telemetry.financial_hubs {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 96 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(hub.lat_deg, hub.lon_deg, 4_900.0);
+                let f = geodetic_to_flat_vec2(hub.lat_deg, hub.lon_deg);
+                if cam.project_to_screen(p, f).is_some() {
+                    let mode = if hub.is_central_bank {
+                        2.0
+                    } else if hub.is_market_open(now) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: if hub.is_central_bank { fin_px * 1.06 } else { fin_px },
+                        kind: 30,
+                        param1: mode,
+                    });
+                }
+            }
+        }
+
+        if config.layers.datacenters {
+            let dc_px = 6.0 + zoom * 4.8;
+            for dc in &telemetry.datacenters {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 96 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(dc.lat_deg, dc.lon_deg, 4_450.0);
+                let f = geodetic_to_flat_vec2(dc.lat_deg, dc.lon_deg);
+                if cam.project_to_screen(p, f).is_some() {
+                    let mega = ((dc.net_count as f32 - 45.0) / 350.0).clamp(0.0, 1.0);
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: dc_px * (0.9 + 0.35 * mega),
+                        kind: 31,
+                        param1: mega,
+                    });
+                }
+            }
+        }
+
+        if config.layers.air_quality_stations {
+            let aq_px = 4.6 + zoom * 3.8;
+            for st in &telemetry.air_quality_stations {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 64 {
+                    break;
+                }
+                let p = geodetic_to_world_vec3(st.lat_deg, st.lon_deg, 4_550.0);
+                let f = geodetic_to_flat_vec2(st.lat_deg, st.lon_deg);
+                if cam.project_to_screen(p, f).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: 0.0,
+                        size_px: aq_px,
+                        kind: 33,
+                        param1: (st.pm25 / 60.0).clamp(0.0, 1.0),
+                    });
+                }
+            }
+        }
+
+        if config.layers.near_earth_objects {
+            let neo_px = 7.4 + zoom * 4.8;
+            for (idx, neo) in telemetry.near_earth_objects.iter().enumerate() {
+                if self.entity_scratch.len() >= MAX_ENTITIES - 32 {
+                    break;
+                }
+                // Place Near-Earth Asteroids on an outer planetary shell (1,650 km visual altitude)
+                let p = geodetic_to_world_vec3(neo.lat_deg, neo.lon_deg, 1_650_000.0);
+                let f = geodetic_to_flat_vec2(neo.lat_deg, neo.lon_deg);
+                if cam.project_to_screen(p, f).is_some() {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: p.to_array(),
+                        pos_flat: f.to_array(),
+                        param0: (idx as f32 * 0.21) % 1.0,
+                        size_px: if neo.hazardous { neo_px * 1.18 } else { neo_px },
+                        kind: 34,
+                        param1: if neo.hazardous { 1.0 } else { 0.0 },
                     });
                 }
             }
@@ -2489,6 +2701,46 @@ pub fn resolve_selected_pos(
             telemetry.news_items.iter().find(|n| n.id == *id).map(|n| {
                 (
                     geodetic_to_world_vec3(n.lat_deg, n.lon_deg, 4_850.0),
+                    geodetic_to_flat_vec2(n.lat_deg, n.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::PowerPlant(id) => {
+            telemetry.power_plants.iter().find(|p| p.id == *id).map(|p| {
+                (
+                    geodetic_to_world_vec3(p.lat_deg, p.lon_deg, 4_750.0),
+                    geodetic_to_flat_vec2(p.lat_deg, p.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::RadiationSensor(id) => {
+            telemetry.radiation_sensors.iter().find(|r| r.id == *id).map(|r| {
+                (
+                    geodetic_to_world_vec3(r.lat_deg, r.lon_deg, 4_650.0),
+                    geodetic_to_flat_vec2(r.lat_deg, r.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::FinancialHub(id) => {
+            telemetry.financial_hubs.iter().find(|h| h.id == *id).map(|h| {
+                (
+                    geodetic_to_world_vec3(h.lat_deg, h.lon_deg, 4_900.0),
+                    geodetic_to_flat_vec2(h.lat_deg, h.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::Datacenter(id) => {
+            telemetry.datacenters.iter().find(|d| d.id == *id).map(|d| {
+                (
+                    geodetic_to_world_vec3(d.lat_deg, d.lon_deg, 4_450.0),
+                    geodetic_to_flat_vec2(d.lat_deg, d.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::NearEarthObject(id) => {
+            telemetry.near_earth_objects.iter().find(|n| n.id == *id).map(|n| {
+                (
+                    geodetic_to_world_vec3(n.lat_deg, n.lon_deg, 1_650_000.0),
                     geodetic_to_flat_vec2(n.lat_deg, n.lon_deg),
                 )
             })

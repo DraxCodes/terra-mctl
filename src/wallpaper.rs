@@ -17,6 +17,7 @@ pub struct WallpaperBridgeState {
     pub pending_bloom: Option<f32>,
     pub pending_show_hud: Option<bool>,
     pub pending_layers: Option<Vec<(String, bool)>>,
+    pub pending_openweather_key: Option<String>,
     pub pending_openwaters_key: Option<String>,
     pub pending_ais_key: Option<String>,
     pub pending_nasa_firms_key: Option<String>,
@@ -37,6 +38,7 @@ impl WallpaperBridgeState {
             && self.pending_bloom.is_none()
             && self.pending_show_hud.is_none()
             && self.pending_layers.is_none()
+            && self.pending_openweather_key.is_none()
             && self.pending_openwaters_key.is_none()
             && self.pending_ais_key.is_none()
             && self.pending_nasa_firms_key.is_none()
@@ -181,6 +183,13 @@ pub fn set_auto_rotate(enabled: bool) {
 #[wasm_bindgen]
 pub fn set_show_hud(enabled: bool) {
     with_bridge(|state| state.pending_show_hud = Some(enabled));
+}
+
+/// Sets or clears the optional free OpenWeatherMap API key for global multi-zoom weather tiles.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn set_openweather_key(key: &str) {
+    with_bridge(|state| state.pending_openweather_key = Some(key.trim().to_string()));
 }
 
 /// Sets or clears the optional free Open Waters AIS API key.

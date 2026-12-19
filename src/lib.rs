@@ -24,12 +24,13 @@ use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::camera::PlanetCamera;
 use crate::config::{AppConfig, ProjectionMode, StyleTheme};
+use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
 use crate::feeds::{
-    request_aggregated_weather, request_aircraft_enrichment, request_local_radar,
-    request_regional_weather, request_regional_wind, request_street_labels, spawn_feeds,
-    SelectedTarget, SharedTelemetry, TelemetryState, WeatherTargetSlot,
+    request_aggregated_weather, request_aircraft_enrichment, request_bbox_metars,
+    request_local_radar, request_regional_weather, request_regional_wind, request_street_labels,
+    spawn_feeds, SelectedTarget, SharedTelemetry, TelemetryState, WeatherTargetSlot,
 };
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
@@ -62,6 +63,11 @@ struct TerraApp {
     last_cursor: Option<(f64, f64)>,
     elapsed_sec: f32,
     fps_smooth: f32,
+    /// Camera-settle debounce state prevents firing throwaway zoom/pan API calls mid-scroll
+    last_focus_lat: f64,
+    last_focus_lon: f64,
+    last_focus_alt: f64,
+    cam_settled_sec: f32,
     #[cfg(not(target_arch = "wasm32"))]
     last_frame: Instant,
     #[cfg(target_arch = "wasm32")]
@@ -89,6 +95,9 @@ impl TerraApp {
             camera.morph = 1.0;
         }
 
+        let init_lat = config.initial_lat_deg;
+        let init_lon = config.initial_lon_deg;
+        let init_alt = config.initial_altitude_km;
         Self {
             config,
             geo,
@@ -100,6 +109,10 @@ impl TerraApp {
             last_cursor: None,
             elapsed_sec: 0.0,
             fps_smooth: 60.0,
+            last_focus_lat: init_lat,
+            last_focus_lon: init_lon,
+            last_focus_alt: init_alt,
+            cam_settled_sec: 1.0,
             #[cfg(not(target_arch = "wasm32"))]
             last_frame: Instant::now(),
             #[cfg(target_arch = "wasm32")]
@@ -150,6 +163,7 @@ impl TerraApp {
                 }
             }
         };
+        update_opt(&mut self.config.openweather_api_key, upd.pending_openweather_key);
         update_opt(&mut self.config.aisstream_api_key, upd.pending_ais_key);
         update_opt(&mut self.config.openwaters_api_key, upd.pending_openwaters_key);
         update_opt(&mut self.config.nasa_firms_key, upd.pending_nasa_firms_key);
@@ -158,6 +172,7 @@ impl TerraApp {
         update_opt(&mut self.config.argovis_api_key, upd.pending_argovis_key);
         update_opt(&mut self.config.relay_url, upd.pending_relay_url);
         if restart_feeds {
+            self.config.save_persisted();
             spawn_feeds(self.telemetry.clone(), &self.config);
         }
     }
@@ -264,6 +279,31 @@ impl TerraApp {
                     self.camera.fly_to(n.lat_deg, n.lon_deg, 0.0, 4_200.0);
                 }
             }
+            SelectedTarget::PowerPlant(id) => {
+                if let Some(p) = tele.power_plants.iter().find(|p| p.id == *id) {
+                    self.camera.fly_to(p.lat_deg, p.lon_deg, 0.0, 2_400.0);
+                }
+            }
+            SelectedTarget::RadiationSensor(id) => {
+                if let Some(r) = tele.radiation_sensors.iter().find(|r| r.id == *id) {
+                    self.camera.fly_to(r.lat_deg, r.lon_deg, 0.0, 2_200.0);
+                }
+            }
+            SelectedTarget::FinancialHub(id) => {
+                if let Some(h) = tele.financial_hubs.iter().find(|h| h.id == *id) {
+                    self.camera.fly_to(h.lat_deg, h.lon_deg, 0.0, 2_800.0);
+                }
+            }
+            SelectedTarget::Datacenter(id) => {
+                if let Some(d) = tele.datacenters.iter().find(|d| d.id == *id) {
+                    self.camera.fly_to(d.lat_deg, d.lon_deg, 0.0, 2_400.0);
+                }
+            }
+            SelectedTarget::NearEarthObject(id) => {
+                if let Some(n) = tele.near_earth_objects.iter().find(|n| n.id == *id) {
+                    self.camera.fly_to(n.lat_deg, n.lon_deg, 1_650.0, 8_500.0);
+                }
+            }
         }
     }
 
@@ -330,6 +370,14 @@ impl TerraApp {
         }
         if self.config.layers.disasters || self.config.layers.conflicts || self.config.layers.thermal_firms {
             for ev in &tele.global_events {
+                let enabled = match ev.category {
+                    DisasterKind::ThermalHotspot => self.config.layers.thermal_firms,
+                    DisasterKind::Conflict | DisasterKind::Explosion => self.config.layers.conflicts,
+                    _ => self.config.layers.disasters,
+                };
+                if !enabled {
+                    continue;
+                }
                 let g = geodetic_to_world_vec3(ev.lat_deg, ev.lon_deg, 4_800.0);
                 let f = geodetic_to_flat_vec2(ev.lat_deg, ev.lon_deg);
                 if let Some((screen, _)) = cam.project_to_screen(g, f) {
@@ -423,6 +471,77 @@ impl TerraApp {
                     if d < best_dist {
                         best_dist = d;
                         best_target = Some(SelectedTarget::NewsItem(item.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.nuclear_reactors || self.config.layers.power_plants {
+            for plant in &tele.power_plants {
+                let is_nuc = plant.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear;
+                if (is_nuc && !self.config.layers.nuclear_reactors)
+                    || (!is_nuc && !self.config.layers.power_plants)
+                {
+                    continue;
+                }
+                let g = geodetic_to_world_vec3(plant.lat_deg, plant.lon_deg, 4_750.0);
+                let f = geodetic_to_flat_vec2(plant.lat_deg, plant.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::PowerPlant(plant.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.radiation_monitors {
+            for r in &tele.radiation_sensors {
+                let g = geodetic_to_world_vec3(r.lat_deg, r.lon_deg, 4_650.0);
+                let f = geodetic_to_flat_vec2(r.lat_deg, r.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::RadiationSensor(r.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.financial_hubs {
+            for hub in &tele.financial_hubs {
+                let g = geodetic_to_world_vec3(hub.lat_deg, hub.lon_deg, 4_900.0);
+                let f = geodetic_to_flat_vec2(hub.lat_deg, hub.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::FinancialHub(hub.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.datacenters {
+            for dc in &tele.datacenters {
+                let g = geodetic_to_world_vec3(dc.lat_deg, dc.lon_deg, 4_450.0);
+                let f = geodetic_to_flat_vec2(dc.lat_deg, dc.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Datacenter(dc.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.near_earth_objects {
+            for neo in &tele.near_earth_objects {
+                let g = geodetic_to_world_vec3(neo.lat_deg, neo.lon_deg, 1_650_000.0);
+                let f = geodetic_to_flat_vec2(neo.lat_deg, neo.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::NearEarthObject(neo.id.clone()));
                     }
                 }
             }
@@ -757,46 +876,74 @@ impl TerraApp {
             self.config.auto_rotate_speed,
         );
 
-        // Progressive zoom-in street detail via tile-cached Photon reverse geocoder (< 250 km altitude)
+        // Debounced zoom-in detail triggers (350ms settle window prevents burning API quotas mid-scroll!)
+        // Uses camera.focus_lat_lon() so BOTH 3D Globe and 2D Flat Map trigger detail at the true focus!
         let cam_alt_km = self.camera.altitude_km();
-        if self.config.layers.street_detail && cam_alt_km < 250.0 {
-            request_street_labels(
-                self.telemetry.clone(),
-                self.camera.lat_deg,
-                self.camera.lon_deg,
-                self.config.relay_url.clone(),
-            );
+        let (focus_lat, focus_lon) = self.camera.focus_lat_lon();
+        let moved = (focus_lat - self.last_focus_lat).abs() > 0.08
+            || (focus_lon - self.last_focus_lon).abs() > 0.08
+            || ((cam_alt_km - self.last_focus_alt).abs() / self.last_focus_alt.max(100.0)) > 0.035;
+        if moved || self.dragging {
+            self.last_focus_lat = focus_lat;
+            self.last_focus_lon = focus_lon;
+            self.last_focus_alt = cam_alt_km;
+            self.cam_settled_sec = 0.0;
+        } else {
+            self.cam_settled_sec = (self.cam_settled_sec + dt).min(10.0);
         }
 
-        // High-res adaptive z=5..7 local Doppler radar patch when zoomed in (< 2,500 km)
-        if self.config.layers.weather_radar && cam_alt_km < 2_500.0 {
-            request_local_radar(
-                self.telemetry.clone(),
-                self.camera.lat_deg,
-                self.camera.lon_deg,
-                cam_alt_km,
-            );
-        }
+        if self.cam_settled_sec >= 0.35 {
+            if self.config.layers.street_detail && cam_alt_km < 250.0 {
+                request_street_labels(
+                    self.telemetry.clone(),
+                    focus_lat,
+                    focus_lon,
+                    self.config.relay_url.clone(),
+                );
+            }
 
-        // High-res 7x7 regional Open-Meteo wind grid when zoomed in (< 2,500 km)
-        if self.config.layers.weather_wind && cam_alt_km < 2_500.0 {
-            request_regional_wind(
-                self.telemetry.clone(),
-                self.camera.lat_deg,
-                self.camera.lon_deg,
-                cam_alt_km,
-            );
-        }
+            // High-res adaptive z=5..7 local Doppler / GIBS IMERG precipitation patch (< 3,000 km)
+            if self.config.layers.weather_radar && cam_alt_km < 3_000.0 {
+                request_local_radar(
+                    self.telemetry.clone(),
+                    focus_lat,
+                    focus_lon,
+                    cam_alt_km,
+                );
+            }
 
-        // Zoom-adaptive Regional / City / Local-Area / Pinpoint weather badges & auto-aggregation
-        if self.config.layers.weather_badges && cam_alt_km <= 7_500.0 {
-            request_regional_weather(
-                self.telemetry.clone(),
-                self.camera.lat_deg,
-                self.camera.lon_deg,
-                cam_alt_km,
-                self.config.relay_url.clone(),
-            );
+            // High-res 5x5 regional Open-Meteo wind grid when zoomed in (< 2,500 km)
+            if self.config.layers.weather_wind && cam_alt_km < 2_500.0 {
+                request_regional_wind(
+                    self.telemetry.clone(),
+                    focus_lat,
+                    focus_lon,
+                    cam_alt_km,
+                );
+            }
+
+            // Zoom-in live AWC METAR bounding-box discovery (< 3,500 km, zero key, zero Open-Meteo quota!)
+            if (self.config.layers.weather_stations || self.config.layers.weather_badges)
+                && cam_alt_km < 3_500.0
+            {
+                request_bbox_metars(
+                    self.telemetry.clone(),
+                    focus_lat,
+                    focus_lon,
+                    cam_alt_km,
+                );
+            }
+
+            // Zoom-adaptive Regional / City / Local-Area / Pinpoint weather badges & auto-aggregation
+            if self.config.layers.weather_badges && cam_alt_km <= 7_500.0 {
+                request_regional_weather(
+                    self.telemetry.clone(),
+                    focus_lat,
+                    focus_lon,
+                    cam_alt_km,
+                    self.config.relay_url.clone(),
+                );
+            }
         }
 
         let Some(gpu) = self.gpu.as_mut() else {
@@ -939,6 +1086,19 @@ impl TerraApp {
             );
         }
         if hud_action.reconnect_feeds {
+            self.config.save_persisted();
+            if let Ok(mut tele) = self.telemetry.lock() {
+                // Reset zoom-in cache keys so newly unlocked API keys load fresh detail immediately
+                tele.local_radar_key = None;
+                tele.regional_weather_key = None;
+                tele.regional_wind_key = None;
+                tele.pinpoint_weather_key = None;
+                tele.metar_bbox_key = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    tele.open_meteo_cooldown_until = None;
+                }
+            }
             spawn_feeds(self.telemetry.clone(), &self.config);
         }
         if let Some((lbl, lat, lon)) = hud_action.query_weather {
@@ -1040,7 +1200,10 @@ impl ApplicationHandler<GpuState> for TerraApp {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.config.save_persisted();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     if size.width > 0 && size.height > 0 {
@@ -1277,8 +1440,18 @@ pub fn render_headless_screenshot(
                 config.initial_altitude_km,
             );
         }
+        if (config.layers.weather_stations || config.layers.weather_badges)
+            && config.initial_altitude_km < 3_500.0
+        {
+            request_bbox_metars(
+                telemetry.clone(),
+                config.initial_lat_deg,
+                config.initial_lon_deg,
+                config.initial_altitude_km,
+            );
+        }
         log::info!(
-            "Waiting {wait_live_secs}s for live API telemetry (Space, Ocean, Seismic, Disasters, ADS-B, AIS, Aurora, Weather/Radar, DSN, Lightning)..."
+            "Waiting {wait_live_secs}s for live API telemetry (Space, Ocean, Seismic, Disasters, ADS-B, AIS, Aurora, Weather/Radar/GIBS, DSN, Lightning)..."
         );
         // Tick elapsed_sec so live lightning arrivals get fresh timestamps
         for step in 0..(wait_live_secs * 5) {
@@ -1286,7 +1459,7 @@ pub fn render_headless_screenshot(
             if let Ok(mut g) = telemetry.lock() {
                 g.elapsed_sec = step as f32 * 0.2;
             }
-            if config.layers.weather_radar && config.initial_altitude_km < 2_500.0 {
+            if config.layers.weather_radar && config.initial_altitude_km < 3_000.0 {
                 request_local_radar(
                     telemetry.clone(),
                     config.initial_lat_deg,
@@ -1303,8 +1476,12 @@ pub fn render_headless_screenshot(
         tele.elapsed_sec = final_sec;
         tele.propagate_satellites(utc_now);
         log::info!(
-            "Live weather/radar snapshot: global_wx={}, global_radar_v={}, local_radar={}, regional_wx={}, metars={}, news={}",
+            "Live weather/radar snapshot: global_wx={}, global_sat_v={} (imerg={}, ir={}, owm={}), global_radar_v={}, local_radar={}, regional_wx={}, metars={}, news={}",
             tele.global_weather.valid,
+            tele.global_sat_weather.version,
+            tele.global_sat_weather.has_imerg,
+            tele.global_sat_weather.has_sat_clouds,
+            tele.global_sat_weather.has_owm,
             tele.global_radar.version,
             tele.local_radar.valid,
             tele.regional_weather.len(),
@@ -1312,9 +1489,10 @@ pub fn render_headless_screenshot(
             tele.news_items.len(),
         );
         log::info!(
-            "Live telemetry snapshot: sats={}, launches={}, aircraft={}, ships={}, buoys={} (DART={}), argo={}, gliders={}, quakes={}, lightning={}, warnings={}, events={}, outages={}, gpsjam={}, dsn={}, aurora_max={}% (Kp={:.1}, SW={:?}km/s, XRAY={}, R{}S{}G{})",
+            "Live telemetry snapshot: sats={}, launches={}, neos={}, aircraft={}, ships={}, buoys={} (DART={}), argo={}, gliders={}, quakes={}, lightning={}, warnings={}, events={}, outages={}, gpsjam={}, plants={}, rad={}, hubs={}, dcs={}, dsn={}, aurora_max={}% (Kp={:.1}, SW={:?}km/s, XRAY={}, R{}S{}G{})",
             tele.satellites.len(),
             tele.launches.len(),
+            tele.near_earth_objects.len(),
             tele.aircraft.len(),
             tele.ships.len(),
             tele.buoys.len(),
@@ -1327,6 +1505,10 @@ pub fn render_headless_screenshot(
             tele.global_events.len(),
             tele.internet_outages.len(),
             tele.gps_jam_zones.len(),
+            tele.power_plants.len(),
+            tele.radiation_sensors.len(),
+            tele.financial_hubs.len(),
+            tele.datacenters.len(),
             tele.dsn_links.len(),
             tele.aurora.max_prob,
             tele.aurora.kp_index,
