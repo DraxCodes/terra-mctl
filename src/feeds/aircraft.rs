@@ -185,9 +185,16 @@ fn infer_military(icao24: &str, callsign: &str, aircraft_type: &str, source_tag:
     if lookup_aircraft_spec(aircraft_type).is_some_and(|s| s.is_military) {
         return true;
     }
-    // US DoD Mode-S block AE0000..AFFFFF & UK RAF 43C000..43CFFF
+    // US DoD (AE0000..AFFFFF), UK RAF (43C000..43CFFF), France Mil (3B7000..3BFFFF),
+    // Germany Mil (3F4000..3FBFFF), Italy Mil (33FF00..33FFFF), Australia RAAF (7CF800..7CFFFF)
     if let Ok(hex_val) = u32::from_str_radix(icao24.trim(), 16) {
-        if (0xAE0000..=0xAFFFFF).contains(&hex_val) || (0x43C000..=0x43CFFF).contains(&hex_val) {
+        if (0xAE0000..=0xAFFFFF).contains(&hex_val)
+            || (0x43C000..=0x43CFFF).contains(&hex_val)
+            || (0x3B7000..=0x3BFFFF).contains(&hex_val)
+            || (0x3F4000..=0x3FBFFF).contains(&hex_val)
+            || (0x33FF00..=0x33FFFF).contains(&hex_val)
+            || (0x7CF800..=0x7CFFFF).contains(&hex_val)
+        {
             return true;
         }
     }

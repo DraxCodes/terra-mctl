@@ -962,6 +962,10 @@ pub fn parse_nasa_firms_csv(csv: &str) -> Vec<GlobalEvent> {
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
         let verified = !matches!(conf.as_str(), "l" | "low");
+        // Skip low-confidence noise when full-planet VIIRS returns tens of thousands of detections
+        if !verified {
+            continue;
+        }
         let date_str = i_date.and_then(|i| cols.get(i)).map(|s| s.trim());
         let time_str = i_time.and_then(|i| cols.get(i)).map(|s| s.trim());
         let time_utc = date_str
@@ -994,6 +998,15 @@ pub fn parse_nasa_firms_csv(csv: &str) -> Vec<GlobalEvent> {
             url: "https://firms.modaps.eosdis.nasa.gov/map/".to_string(),
             verified,
         });
+    }
+    // Keep the brightest / most severe thermal detections capped cleanly so global GPU entity budget stays healthy
+    if out.len() > 3_500 {
+        out.sort_by(|a, b| {
+            let ba = a.severity.trim_end_matches(" K").parse::<f32>().unwrap_or(0.0);
+            let bb = b.severity.trim_end_matches(" K").parse::<f32>().unwrap_or(0.0);
+            bb.partial_cmp(&ba).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        out.truncate(3_500);
     }
     out
 }
@@ -1470,6 +1483,18 @@ pub fn aljazeera_rss_url(relay: Option<&str>) -> String {
     }
 }
 
+pub fn dw_world_rss_url() -> &'static str {
+    "https://rss.dw.com/xml/rss-en-world"
+}
+
+pub fn france24_rss_url() -> &'static str {
+    "https://www.france24.com/en/rss"
+}
+
+pub fn guardian_world_rss_url() -> &'static str {
+    "https://www.theguardian.com/world/rss"
+}
+
 pub fn photon_reverse_url(lat: f64, lon: f64, relay: Option<&str>) -> String {
     if let Some(r) = relay {
         format!("{}/api/geo/streets?lat={lat:.4}&lon={lon:.4}", r.trim_end_matches('/'))
@@ -1491,58 +1516,114 @@ fn clean_xml_cdata(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
-/// Match headline/description against a global geopolitical & country gazetteer.
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_idx = abs + nlen;
+        let right_ok = right_idx >= bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Match headline/description against a global geopolitical & city-first gazetteer with word boundaries.
 fn geolocate_news_text(text: &str) -> Option<(&'static str, f64, f64)> {
     let low = text.to_ascii_lowercase();
+    // Cities & maritime chokepoints FIRST, then countries/regions!
     const GAZETTEER: &[(&str, &str, f64, f64)] = &[
-        ("ukraine", "Ukraine", 48.38, 31.17), ("kyiv", "Kyiv, Ukraine", 50.45, 30.52),
-        ("gaza", "Gaza", 31.50, 34.47), ("israel", "Israel", 31.05, 34.85),
+        // Cities & strategic zones
+        ("kyiv", "Kyiv, Ukraine", 50.45, 30.52), ("kharkiv", "Kharkiv, Ukraine", 49.99, 36.23),
+        ("odesa", "Odesa, Ukraine", 46.48, 30.72), ("crimea", "Crimea", 45.30, 34.40),
+        ("gaza", "Gaza", 31.50, 34.47), ("jerusalem", "Jerusalem", 31.77, 35.21),
+        ("tel aviv", "Tel Aviv, Israel", 32.09, 34.78), ("beirut", "Beirut, Lebanon", 33.89, 35.50),
+        ("damascus", "Damascus, Syria", 33.51, 36.28), ("tehran", "Tehran, Iran", 35.69, 51.39),
+        ("hormuz", "Strait of Hormuz", 26.57, 56.25), ("red sea", "Red Sea", 20.0, 38.5),
+        ("suez", "Suez Canal", 30.45, 32.35), ("bab el-mandeb", "Bab el-Mandeb", 12.60, 43.33),
+        ("beijing", "Beijing, China", 39.90, 116.41), ("shanghai", "Shanghai, China", 31.23, 121.47),
+        ("hong kong", "Hong Kong", 22.32, 114.17), ("taipei", "Taipei, Taiwan", 25.03, 121.57),
+        ("south china sea", "South China Sea", 14.5, 114.5), ("taiwan strait", "Taiwan Strait", 24.0, 119.5),
+        ("moscow", "Moscow, Russia", 55.76, 37.62), ("st petersburg", "St Petersburg", 59.93, 30.34),
+        ("pyongyang", "Pyongyang, DPRK", 39.04, 125.76), ("seoul", "Seoul, S. Korea", 37.57, 126.98),
+        ("tokyo", "Tokyo, Japan", 35.68, 139.65), ("delhi", "New Delhi, India", 28.61, 77.21),
+        ("mumbai", "Mumbai, India", 19.08, 72.88), ("kabul", "Kabul, Afghanistan", 34.56, 69.21),
+        ("islamabad", "Islamabad, Pakistan", 33.69, 73.05), ("bangkok", "Bangkok, Thailand", 13.76, 100.50),
+        ("singapore", "Singapore", 1.35, 103.82), ("manila", "Manila, Philippines", 14.60, 120.98),
+        ("jakarta", "Jakarta, Indonesia", -6.21, 106.85), ("sydney", "Sydney, Australia", -33.87, 151.21),
+        ("london", "London, UK", 51.51, -0.13), ("paris", "Paris, France", 48.86, 2.35),
+        ("berlin", "Berlin, Germany", 52.52, 13.41), ("brussels", "Brussels / NATO", 50.85, 4.35),
+        ("rome", "Rome, Italy", 41.90, 12.50), ("madrid", "Madrid, Spain", 40.42, -3.70),
+        ("warsaw", "Warsaw, Poland", 52.23, 21.01), ("istanbul", "Istanbul, Turkey", 41.01, 28.98),
+        ("ankara", "Ankara, Turkey", 39.93, 32.86), ("athens", "Athens, Greece", 37.98, 23.73),
+        ("black sea", "Black Sea", 43.4, 34.3), ("baltic sea", "Baltic Sea", 58.0, 20.0),
+        ("cairo", "Cairo, Egypt", 30.04, 31.24), ("khartoum", "Khartoum, Sudan", 15.50, 32.56),
+        ("nairobi", "Nairobi, Kenya", -1.29, 36.82), ("lagos", "Lagos, Nigeria", 6.52, 3.38),
+        ("johannesburg", "Johannesburg, SA", -26.20, 28.05), ("kinshasa", "Kinshasa, DRC", -4.44, 15.27),
+        ("pentagon", "Pentagon, US", 38.87, -77.05), ("washington", "Washington DC", 38.91, -77.04),
+        ("new york", "New York, US", 40.71, -74.01), ("california", "California, US", 36.78, -119.42),
+        ("texas", "Texas, US", 31.97, -99.90), ("florida", "Florida, US", 27.99, -81.76),
+        ("panama canal", "Panama Canal", 9.08, -79.68), ("bogota", "Bogota, Colombia", 4.71, -74.07),
+        ("lima", "Lima, Peru", -12.05, -77.04), ("santiago", "Santiago, Chile", -33.45, -70.67),
+        ("buenos aires", "Buenos Aires", -34.60, -58.38), ("sao paulo", "Sao Paulo, Brazil", -23.55, -46.63),
+        // Countries & regions
+        ("ukraine", "Ukraine", 48.38, 31.17), ("israel", "Israel", 31.05, 34.85),
         ("lebanon", "Lebanon", 33.85, 35.86), ("syria", "Syria", 34.80, 39.00),
-        ("iran", "Iran", 32.43, 53.69), ("tehran", "Tehran, Iran", 35.69, 51.39),
-        ("yemen", "Yemen", 15.55, 48.52), ("red sea", "Red Sea", 20.0, 38.5),
+        ("iran", "Iran", 32.43, 53.69), ("yemen", "Yemen", 15.55, 48.52),
         ("sudan", "Sudan", 15.50, 32.56), ("taiwan", "Taiwan", 23.70, 120.96),
-        ("south china sea", "South China Sea", 14.5, 114.5), ("china", "China", 35.86, 104.20),
-        ("beijing", "Beijing, China", 39.90, 116.41), ("russia", "Russia", 55.76, 37.62),
-        ("moscow", "Moscow, Russia", 55.76, 37.62), ("north korea", "North Korea", 40.34, 127.51),
-        ("south korea", "South Korea", 37.57, 126.98), ("japan", "Japan", 36.20, 138.25),
-        ("tokyo", "Tokyo, Japan", 35.68, 139.65), ("india", "India", 20.59, 78.96),
+        ("china", "China", 35.86, 104.20), ("russia", "Russia", 55.76, 37.62),
+        ("north korea", "North Korea", 40.34, 127.51), ("south korea", "South Korea", 37.57, 126.98),
+        ("japan", "Japan", 36.20, 138.25), ("india", "India", 20.59, 78.96),
         ("pakistan", "Pakistan", 30.38, 69.35), ("afghanistan", "Afghanistan", 33.94, 67.71),
-        ("myanmar", "Myanmar", 21.91, 95.96), ("philippines", "Philippines", 12.88, 121.77),
-        ("indonesia", "Indonesia", -0.79, 113.92), ("australia", "Australia", -25.27, 133.78),
-        ("new zealand", "New Zealand", -40.90, 174.89), ("black sea", "Black Sea", 43.4, 34.3),
-        ("baltic sea", "Baltic Sea", 58.0, 20.0),
-        ("britain", "United Kingdom", 54.0, -2.0), ("uk ", "United Kingdom", 54.0, -2.0),
-        ("london", "London, UK", 51.51, -0.13), ("france", "France", 46.23, 2.21),
-        ("paris", "Paris, France", 48.86, 2.35), ("germany", "Germany", 51.17, 10.45),
-        ("berlin", "Berlin, Germany", 52.52, 13.41), ("italy", "Italy", 41.87, 12.57),
-        ("spain", "Spain", 40.46, -3.75), ("poland", "Poland", 51.92, 19.15),
+        ("bangladesh", "Bangladesh", 23.68, 90.36), ("sri lanka", "Sri Lanka", 7.87, 80.77),
+        ("myanmar", "Myanmar", 21.91, 95.96), ("thailand", "Thailand", 15.87, 100.99),
+        ("vietnam", "Vietnam", 14.06, 108.28), ("malaysia", "Malaysia", 4.21, 101.98),
+        ("philippines", "Philippines", 12.88, 121.77), ("indonesia", "Indonesia", -0.79, 113.92),
+        ("australia", "Australia", -25.27, 133.78), ("new zealand", "New Zealand", -40.90, 174.89),
+        ("united kingdom", "United Kingdom", 54.0, -2.0), ("britain", "United Kingdom", 54.0, -2.0),
+        ("uk", "United Kingdom", 54.0, -2.0), ("ireland", "Ireland", 53.41, -8.24),
+        ("france", "France", 46.23, 2.21), ("germany", "Germany", 51.17, 10.45),
+        ("italy", "Italy", 41.87, 12.57), ("spain", "Spain", 40.46, -3.75),
+        ("portugal", "Portugal", 39.40, -8.22), ("poland", "Poland", 51.92, 19.15),
         ("turkey", "Turkey", 38.96, 35.24), ("greece", "Greece", 39.07, 21.82),
         ("sweden", "Sweden", 60.13, 18.64), ("finland", "Finland", 61.92, 25.75),
-        ("norway", "Norway", 60.47, 8.47), ("egypt", "Egypt", 26.82, 30.80),
-        ("nigeria", "Nigeria", 9.08, 8.68), ("kenya", "Kenya", -0.02, 37.91),
+        ("norway", "Norway", 60.47, 8.47), ("netherlands", "Netherlands", 52.13, 5.29),
+        ("egypt", "Egypt", 26.82, 30.80), ("morocco", "Morocco", 31.79, -7.09),
+        ("algeria", "Algeria", 28.03, 1.66), ("tunisia", "Tunisia", 33.89, 9.54),
+        ("libya", "Libya", 26.34, 17.23), ("nigeria", "Nigeria", 9.08, 8.68),
+        ("ghana", "Ghana", 7.95, -1.02), ("kenya", "Kenya", -0.02, 37.91),
         ("ethiopia", "Ethiopia", 9.15, 40.49), ("south africa", "South Africa", -30.56, 22.94),
         ("somalia", "Somalia", 5.15, 46.20), ("congo", "DR Congo", -4.04, 21.76),
-        ("united states", "United States", 38.91, -77.04), ("pentagon", "Pentagon, US", 38.87, -77.05),
-        ("washington", "Washington DC", 38.91, -77.04), ("new york", "New York, US", 40.71, -74.01),
-        ("california", "California, US", 36.78, -119.42), ("texas", "Texas, US", 31.97, -99.90),
+        ("mali", "Mali", 17.57, -4.00), ("niger", "Niger", 17.61, 8.08),
+        ("united states", "United States", 38.91, -77.04), ("u.s.", "United States", 38.91, -77.04),
+        ("us", "United States", 38.91, -77.04), ("america", "United States", 38.91, -77.04),
         ("canada", "Canada", 56.13, -106.35), ("mexico", "Mexico", 23.63, -102.55),
+        ("cuba", "Cuba", 21.52, -77.78), ("haiti", "Haiti", 18.97, -72.29),
         ("brazil", "Brazil", -14.24, -51.93), ("argentina", "Argentina", -38.42, -63.62),
-        ("venezuela", "Venezuela", 6.42, -66.59), ("colombia", "Colombia", 4.57, -74.30),
+        ("chile", "Chile", -35.68, -71.54), ("peru", "Peru", -9.19, -75.02),
+        ("ecuador", "Ecuador", -1.83, -78.18), ("venezuela", "Venezuela", 6.42, -66.59),
+        ("colombia", "Colombia", 4.57, -74.30), ("kazakhstan", "Kazakhstan", 48.02, 66.92),
+        ("uzbekistan", "Uzbekistan", 41.38, 64.59), ("georgia", "Georgia", 42.32, 43.36),
+        ("armenia", "Armenia", 40.07, 45.04), ("azerbaijan", "Azerbaijan", 40.14, 47.58),
         ("greenland", "Greenland", 71.71, -42.60), ("arctic", "Arctic", 78.0, 15.0),
-        ("nato", "NATO / Brussels", 50.85, 4.35),
-        ("baltic", "Baltic Sea", 57.5, 19.5), ("black sea", "Black Sea", 43.4, 34.2),
+        ("nato", "NATO / Brussels", 50.85, 4.35), ("baltic", "Baltic Sea", 57.5, 19.5),
         ("iraq", "Iraq", 33.22, 43.68), ("saudi", "Saudi Arabia", 23.89, 45.08),
         ("qatar", "Qatar", 25.35, 51.18), ("uae", "UAE", 23.42, 53.85),
     ];
     for &(needle, label, lat, lon) in GAZETTEER {
-        if low.contains(needle) {
+        if contains_word_phrase(&low, needle) {
             return Some((label, lat, lon));
         }
     }
     None
 }
 
-/// Parse RSS 2.0 XML news items (BBC World, Al Jazeera) and correlate them geographically.
+/// Parse RSS 2.0 XML news items (BBC World, Al Jazeera, DW, France 24, Guardian) and correlate geographically.
 pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
@@ -1570,11 +1651,16 @@ pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
         let url = extract_xml_tag_text(item, "link")
             .map(clean_xml_cdata)
             .unwrap_or_default();
+        let time_utc = extract_xml_tag_text(item, "pubDate")
+            .map(clean_xml_cdata)
+            .and_then(|s| DateTime::parse_from_rfc2822(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
         let low = combined.to_ascii_lowercase();
         let is_military_related = [
             "military", "troop", "navy", "warship", "missile", "strike", "exercise", "drill",
             "nato", "army", "air force", "drone", "carrier", "defense", "defence", "deployment",
-            "fighter jet", "artillery", "ceasefire", "soldier",
+            "fighter jet", "artillery", "ceasefire", "soldier", "submarine", "nuclear",
         ]
         .iter()
         .any(|kw| low.contains(kw));
@@ -1592,11 +1678,11 @@ pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
             region_label: region.to_string(),
             lat_deg: (lat_deg + j_lat).clamp(-85.0, 85.0),
             lon_deg: (lon_deg + j_lon).clamp(-179.5, 179.5),
-            time_utc: Utc::now(),
+            time_utc,
             url,
             is_military_related,
         });
-        if out.len() >= 18 {
+        if out.len() >= 22 {
             break;
         }
     }

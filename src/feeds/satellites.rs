@@ -327,8 +327,11 @@ pub const CELESTRAK_GROUPS: &[(&str, SatelliteCategory)] = &[
     ("weather", SatelliteCategory::Weather),
     ("gps-ops", SatelliteCategory::NavigationGps),
     ("galileo", SatelliteCategory::NavigationGps),
+    ("glo-ops", SatelliteCategory::NavigationGps),
+    ("beidou", SatelliteCategory::NavigationGps),
     ("resource", SatelliteCategory::EarthObs),
     ("iridium-NEXT", SatelliteCategory::Communications),
+    ("geo", SatelliteCategory::Communications),
     ("visual", SatelliteCategory::VisualBright),
 ];
 
@@ -338,4 +341,154 @@ pub fn celestrak_url(group: &str, relay_url: Option<&str>) -> String {
     } else {
         format!("https://celestrak.org/NORAD/elements/gp.php?GROUP={group}&FORMAT=json")
     }
+}
+
+pub fn satnogs_tle_url() -> &'static str {
+    "https://db.satnogs.org/api/tle/?format=json"
+}
+
+pub fn ivanstanojevic_tle_url(page: usize, page_size: usize) -> String {
+    format!("https://tle.ivanstanojevic.me/api/tle/?page={page}&page-size={page_size}")
+}
+
+/// Automatically classify a satellite by NORAD ID and object name when fetched from uncategorized
+/// live TLE mirrors (SatNOGS DB, Ivan Stanojevic TLE API).
+pub fn classify_satellite_name(norad_id: u64, name: &str) -> SatelliteCategory {
+    if matches!(norad_id, ISS_NORAD_ID | TIANGONG_NORAD_ID | 49044 | 53239 | 54216) {
+        return SatelliteCategory::SpaceStation;
+    }
+    if norad_id == HUBBLE_NORAD_ID {
+        return SatelliteCategory::Science;
+    }
+    let u = name.to_ascii_uppercase();
+    if u.contains("ISS") || u.contains("CSS") || u.contains("TIANHE") || u.contains("WENTIAN")
+        || u.contains("MENGTIAN") || u.contains("SOYUZ") || u.contains("PROGRESS")
+        || u.contains("SHENZHOU") || u.contains("DRAGON") || u.contains("CYGNUS")
+    {
+        return SatelliteCategory::SpaceStation;
+    }
+    if u.contains("GPS ") || u.contains("NAVSTAR") || u.contains("GALILEO") || u.contains("GSAT")
+        || u.contains("GLONASS") || u.contains("COSMOS 2") && u.contains("GLONASS")
+        || u.contains("BEIDOU") || u.contains("QZSS") || u.contains("IRNSS")
+    {
+        return SatelliteCategory::NavigationGps;
+    }
+    if u.contains("NOAA") || u.contains("GOES") || u.contains("METEOSAT") || u.contains("METOP")
+        || u.contains("HIMAWARI") || u.contains("FENGYUN") || u.contains("FY-") || u.contains("METEOR")
+        || u.contains("DMSP") || u.contains("SUOMI") || u.contains("ELEKTRO")
+    {
+        return SatelliteCategory::Weather;
+    }
+    if u.contains("USA ") || u.contains("USA-") || u.contains("NROL") || u.contains("COSMOS")
+        || u.contains("YAOGAN") || u.contains("SBIRS") || u.contains("WGS") || u.contains("MUOS")
+        || u.contains("AEHF") || u.contains("MILSTAR") || u.contains("SKYNET") || u.contains("SYRACUSE")
+        || u.contains("SAR-LUPE") || u.contains("SARAH") || u.contains("HELIOS") || u.contains("CSO-")
+        || u.contains("OFEK") || u.contains("LIAN") || u.contains("GAOFEN")
+    {
+        return SatelliteCategory::Military;
+    }
+    if u.contains("LANDSAT") || u.contains("SENTINEL") || u.contains("TERRA") || u.contains("AQUA")
+        || u.contains("AURA") || u.contains("ICE") || u.contains("SWOT") || u.contains("JASON")
+        || u.contains("CRYOSAT") || u.contains("SPOT") || u.contains("PLEIADES") || u.contains("RADARSAT")
+        || u.contains("WORLDVIEW") || u.contains("DEIMOS") || u.contains("ALOS") || u.contains("CARTOSAT")
+        || u.contains("PLANET") || u.contains("FLOCK") || u.contains("DOVE")
+    {
+        return SatelliteCategory::EarthObs;
+    }
+    if u.contains("HST") || u.contains("HUBBLE") || u.contains("CHANDRA") || u.contains("FERMI")
+        || u.contains("SWIFT") || u.contains("TESS") || u.contains("XMM") || u.contains("CHEOPS")
+        || u.contains("EUCLID") || u.contains("JWST") || u.contains("CLUSTER") || u.contains("SWARM")
+        || u.contains("THEMIS") || u.contains("MMS") || u.contains("SOLAR")
+    {
+        return SatelliteCategory::Science;
+    }
+    if u.contains("IRIDIUM") || u.contains("STARLINK") || u.contains("ONEWEB") || u.contains("INTELSAT")
+        || u.contains("SES") || u.contains("EUTELSAT") || u.contains("INMARSAT") || u.contains("ORBCOMM")
+        || u.contains("GLOBALSTAR") || u.contains("GONETS") || u.contains("TDRS") || u.contains("VIASAT")
+        || u.contains("ASTRA") || u.contains("AMOS") || u.contains("TURKSAT") || u.contains("HISPASAT")
+    {
+        return SatelliteCategory::Communications;
+    }
+    SatelliteCategory::Science
+}
+
+fn parse_tle_pair(name: &str, l1: &str, l2: &str) -> Option<TrackedSatellite> {
+    let clean_name = name.trim().trim_start_matches("0 ").trim();
+    let el = sgp4::Elements::from_tle(
+        Some(clean_name.to_string()),
+        l1.trim().as_bytes(),
+        l2.trim().as_bytes(),
+    )
+    .ok()?;
+    let cat = classify_satellite_name(el.norad_id, clean_name);
+    TrackedSatellite::from_elements(el, cat)
+}
+
+/// Parse SatNOGS DB TLE JSON array (`[{"tle0":...,"tle1":...,"tle2":...}]`) into categorized SGP4 satellites.
+pub fn parse_satnogs_tle_json(json: &str, max_count: usize) -> Vec<TrackedSatellite> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(items) = root.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len().min(max_count));
+    for item in items {
+        let name = item.get("tle0").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(l1) = item.get("tle1").and_then(|v| v.as_str()) else { continue };
+        let Some(l2) = item.get("tle2").and_then(|v| v.as_str()) else { continue };
+        if let Some(sat) = parse_tle_pair(name, l1, l2) {
+            out.push(sat);
+            if out.len() >= max_count {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Parse Ivan Stanojevic TLE API JSON (`{"member":[{"name":...,"line1":...,"line2":...}]}`).
+pub fn parse_ivanstanojevic_tle_json(json: &str) -> Vec<TrackedSatellite> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(items) = root.get("member").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(l1) = item.get("line1").and_then(|v| v.as_str()) else { continue };
+        let Some(l2) = item.get("line2").and_then(|v| v.as_str()) else { continue };
+        if let Some(sat) = parse_tle_pair(name, l1, l2) {
+            out.push(sat);
+        }
+    }
+    out
+}
+
+/// Serialize current satellite catalog (`sgp4::Elements`) for fast disk caching across restarts.
+pub fn serialize_satellites_cache(sats: &[TrackedSatellite]) -> Option<String> {
+    let els: Vec<&sgp4::Elements> = sats.iter().map(|s| &s.elements).collect();
+    serde_json::to_string(&els).ok()
+}
+
+/// Deserialize disk-cached `sgp4::Elements` with automatic re-classification.
+pub fn parse_cached_satellites_json(json: &str) -> Vec<TrackedSatellite> {
+    let Ok(elements) = serde_json::from_str::<Vec<sgp4::Elements>>(json) else {
+        return Vec::new();
+    };
+    let now = Utc::now();
+    let mut out = Vec::with_capacity(elements.len());
+    for el in elements {
+        let name = el.object_name.as_deref().unwrap_or("");
+        let cat = classify_satellite_name(el.norad_id, name);
+        if let Some(mut s) = TrackedSatellite::from_elements(el, cat) {
+            s.propagate(now);
+            if s.valid {
+                out.push(s);
+            }
+        }
+    }
+    out
 }

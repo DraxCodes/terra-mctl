@@ -560,20 +560,36 @@ pub fn parse_openwaters_ais_message(json: &str) -> Option<Ship> {
     })
 }
 
+/// Major global maritime chokepoint bounding boxes (each < 90 deg²) for anonymous OpenWaters rotation.
+pub const OPENWATERS_CHOKEPOINTS: &[[f64; 4]] = &[
+    [48.0, -5.0, 54.0, 4.0],     // English Channel & Dover Strait (54 deg²)
+    [35.0, -7.0, 38.0, 2.0],     // Strait of Gibraltar & W. Med (27 deg²)
+    [-1.0, 100.0, 4.0, 106.5],   // Strait of Malacca & Singapore (32 deg²)
+    [28.5, 31.5, 32.5, 35.5],    // Suez Canal & Eastern Med (16 deg²)
+    [24.5, 53.5, 27.5, 58.0],    // Strait of Hormuz & Persian Gulf (13.5 deg²)
+    [7.5, -81.5, 11.5, -77.5],   // Panama Canal & Approaches (16 deg²)
+    [36.5, -76.5, 42.0, -69.5],  // US East Coast / NY / Chesapeake (38.5 deg²)
+    [32.5, 134.5, 36.5, 141.5],  // Tokyo Bay & Seto Inland Sea (28 deg²)
+];
+
 /// Subscription payload for `wss://ais.openwaters.io/v1/stream`.
-/// Anonymous connections enforce a 100 deg^2 bbox limit, so we subscribe to the English Channel
-/// / North Sea corridor `[48.0, -5.0, 54.0, 4.0]` (54 deg^2) unless `has_key` is true.
-pub fn openwaters_subscribe_json(has_key: bool) -> String {
+/// Anonymous connections enforce a 100 deg^2 bbox limit, so we rotate across global maritime
+/// chokepoints (or subscribe to the full globe `[-65..75, -180..180]` when `has_key` is true).
+pub fn openwaters_subscribe_json_idx(has_key: bool, chokepoint_idx: usize) -> String {
     let bbox = if has_key {
         [[-65.0_f64, -180.0_f64, 75.0_f64, 180.0_f64]]
     } else {
-        [[48.0_f64, -5.0_f64, 54.0_f64, 4.0_f64]]
+        [OPENWATERS_CHOKEPOINTS[chokepoint_idx % OPENWATERS_CHOKEPOINTS.len()]]
     };
     serde_json::json!({
         "type": "subscribe",
         "bbox": bbox,
     })
     .to_string()
+}
+
+pub fn openwaters_subscribe_json(has_key: bool) -> String {
+    openwaters_subscribe_json_idx(has_key, 0)
 }
 
 pub fn ndbc_obs_url(relay: Option<&str>) -> String {
