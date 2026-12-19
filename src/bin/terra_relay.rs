@@ -28,6 +28,10 @@ const TTL_NHC: Duration = Duration::from_secs(300);
 const TTL_EVENTS: Duration = Duration::from_secs(300);
 const TTL_LAUNCHES: Duration = Duration::from_secs(1800);
 const TTL_KEYED_EVENTS: Duration = Duration::from_secs(600);
+const TTL_INTEL_FAST: Duration = Duration::from_secs(300);
+const TTL_INTEL_MEDIUM: Duration = Duration::from_secs(900);
+const TTL_INTEL_SLOW: Duration = Duration::from_secs(3 * 3600);
+const TTL_INTEL_DAILY: Duration = Duration::from_secs(24 * 3600);
 
 const LIGHTNING_RETENTION: Duration = Duration::from_secs(90);
 const LIGHTNING_MAX_STRIKES: usize = 250;
@@ -88,8 +92,14 @@ struct RelayConfig {
 }
 
 fn parse_args() -> Result<RelayConfig, String> {
-    let mut host = DEFAULT_HOST.to_string();
-    let mut port = DEFAULT_PORT;
+    let mut host = std::env::var("TERRA_RELAY_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let mut port = std::env::var("TERRA_RELAY_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1015,6 +1025,80 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             content_type: "application/xml; charset=utf-8",
             extra_headers: vec![("Accept", "application/xml, text/xml")],
         }),
+        "/api/news/subtelforum" => Ok(UpstreamSpec {
+            cache_key: "news:subtelforum".into(),
+            url: "https://subtelforum.com/category/cable-faults-maintenance/feed/".into(),
+            ttl: TTL_INTEL_MEDIUM,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+        }),
+        "/api/intel/fx" => Ok(UpstreamSpec {
+            cache_key: "intel:fx".into(),
+            url: "https://api.frankfurter.dev/v1/latest?base=USD".into(),
+            ttl: TTL_INTEL_MEDIUM,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+        }),
+        "/api/intel/crypto" => Ok(UpstreamSpec {
+            cache_key: "intel:crypto".into(),
+            url: "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,pax-gold&vs_currencies=usd&include_24hr_change=true".into(),
+            ttl: TTL_INTEL_FAST,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+        }),
+        "/api/intel/debt" => Ok(UpstreamSpec {
+            cache_key: "intel:debt".into(),
+            url: "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v2/accounting/od/debt_to_penny?sort=-record_date&page[size]=1".into(),
+            ttl: TTL_INTEL_SLOW,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+        }),
+        "/api/intel/safecast" => Ok(UpstreamSpec {
+            cache_key: "intel:safecast".into(),
+            url: "https://api.safecast.org/measurements.json?order=captured_at+desc&per_page=120".into(),
+            ttl: TTL_INTEL_MEDIUM,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+        }),
+        "/api/intel/peeringdb" => Ok(UpstreamSpec {
+            cache_key: "intel:peeringdb".into(),
+            url: "https://www.peeringdb.com/api/fac?net_count__gte=45&depth=0".into(),
+            ttl: TTL_INTEL_DAILY,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+        }),
+        "/api/intel/neows" => {
+            let params = parse_query_params(query);
+            let env_key = std::env::var("NASA_API_KEY").ok().filter(|s| !s.trim().is_empty());
+            let key = params
+                .get("key")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .or(env_key)
+                .unwrap_or_else(|| "DEMO_KEY".to_string());
+            Ok(UpstreamSpec {
+                cache_key: "intel:neows".into(),
+                url: format!("https://api.nasa.gov/neo/rest/v1/feed/today?detailed=false&api_key={key}"),
+                ttl: TTL_INTEL_SLOW,
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+            })
+        }
+        "/api/intel/energy-charts" => {
+            let params = parse_query_params(query);
+            let cc = params
+                .get("country")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_lowercase()))
+                .unwrap_or_else(|| "de".to_string());
+            Ok(UpstreamSpec {
+                cache_key: format!("intel:energy_charts:{cc}"),
+                url: format!("https://api.energy-charts.info/signal?country={cc}"),
+                ttl: TTL_INTEL_MEDIUM,
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+            })
+        }
         "/api/geo/streets" => {
             let params = parse_query_params(query);
             let lat: f64 = params

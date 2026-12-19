@@ -1,0 +1,117 @@
+# TERRA-MCTL Shared Telemetry & Cache Stack
+# Tuned for Hetzner Dedicated (Ryzen 7 3700X 8c/16t, 32 GB ECC, 480 GB NVMe, Ubuntu 22.04)
+# Reverse-proxied with SSL via Nginx Proxy Manager (on the 3700X or Hetzner CX32 edge VPS).
+
+services:
+  terra-relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: terra-relay
+    restart: unless-stopped
+    environment:
+      TERRA_RELAY_HOST: "0.0.0.0"
+      TERRA_RELAY_PORT: "8787"
+      NASA_API_KEY: "${NASA_API_KEY:-DEMO_KEY}"
+      TZ: "UTC"
+    ports:
+      # Bind to localhost (or replace 127.0.0.1 with your WireGuard IP if NPM runs on the CX32)
+      - "${TERRA_RELAY_BIND_IP:-127.0.0.1}:8787:8787"
+    networks:
+      - terra-internal
+      # Uncomment below if Nginx Proxy Manager runs in Docker on this same host:
+      # - npm_default
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 1G
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    container_name: terra-valkey
+    restart: unless-stopped
+    command:
+      - valkey-server
+      - --maxmemory
+      - 1gb
+      - --maxmemory-policy
+      - allkeys-lfu
+      - --save
+      - "300"
+      - "10"
+      - --appendonly
+      - "no"
+    volumes:
+      - terra_valkey_data:/data
+    networks:
+      - terra-internal
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1536M
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: terra-timescaledb
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-terra_mctl}"
+      POSTGRES_USER: "${POSTGRES_USER:-terra}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env}"
+      TZ: "UTC"
+    # Tuned for Ryzen 7 3700X (16 threads), 32 GB ECC RAM (using ~4-8 GB safely alongside other Docker apps), NVMe SSD
+    command:
+      - postgres
+      - -c
+      - shared_buffers=4GB
+      - -c
+      - effective_cache_size=12GB
+      - -c
+      - maintenance_work_mem=512MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - max_connections=150
+      - -c
+      - max_worker_processes=16
+      - -c
+      - max_parallel_workers=8
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - wal_compression=on
+    volumes:
+      - terra_pg_data:/var/lib/postgresql/data
+      - ./init_timescale.sql:/docker-entrypoint-initdb.d/01_init_timescale.sql:ro
+    networks:
+      - terra-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-terra} -d ${POSTGRES_DB:-terra_mctl}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "8.0"
+          memory: 8G
+
+volumes:
+  terra_valkey_data:
+  terra_pg_data:
+
+networks:
+  terra-internal:
+    driver: bridge
+  # If Nginx Proxy Manager runs in Docker on the 3700X, uncomment and match your NPM network name:
+  # npm_default:
+  #   external: true
