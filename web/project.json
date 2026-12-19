@@ -102,13 +102,31 @@
       },
       "aircraft": {
         "order": 14,
-        "text": "Layer: Aircraft",
+        "text": "Layer: Civil Aircraft",
+        "type": "bool",
+        "value": true
+      },
+      "military_aircraft": {
+        "order": 14,
+        "text": "Layer: Military Aircraft (ADSB.lol)",
         "type": "bool",
         "value": true
       },
       "ships": {
         "order": 15,
-        "text": "Layer: Ships",
+        "text": "Layer: Commercial Ships (AIS)",
+        "type": "bool",
+        "value": true
+      },
+      "military_ships": {
+        "order": 15,
+        "text": "Layer: Naval / Military Vessels",
+        "type": "bool",
+        "value": true
+      },
+      "fishing_ships": {
+        "order": 15,
+        "text": "Layer: Fishing Fleet (AIS)",
         "type": "bool",
         "value": true
       },
@@ -154,9 +172,21 @@
         "type": "bool",
         "value": true
       },
+      "weather_stations": {
+        "order": 22,
+        "text": "Layer: Global METAR Weather Stations",
+        "type": "bool",
+        "value": true
+      },
       "disasters": {
         "order": 23,
         "text": "Layer: Global Disasters (EONET / GDACS)",
+        "type": "bool",
+        "value": true
+      },
+      "news_events": {
+        "order": 23,
+        "text": "Layer: Geolocated World & Military News",
         "type": "bool",
         "value": true
       },
@@ -195,6 +225,18 @@
         "text": "Layer: Day/Night Terminator",
         "type": "bool",
         "value": true
+      },
+      "map_labels": {
+        "order": 29,
+        "text": "Layer: Country & City Map Labels",
+        "type": "bool",
+        "value": true
+      },
+      "street_detail": {
+        "order": 29,
+        "text": "Layer: Street-Level Names (<250km Zoom)",
+        "type": "bool",
+        "value": false
       },
       "crt_fx": {
         "order": 30,
