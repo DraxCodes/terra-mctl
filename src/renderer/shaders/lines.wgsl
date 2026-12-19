@@ -109,13 +109,13 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         else if (theme == 4) { col = hex_rgb(170.0, 198.0, 222.0) * 0.52; alpha = 0.18; }
         else                 { col = hex_rgb(64.0, 216.0, 224.0) * 0.68; alpha = 0.28; }
     } else if (in.kind == 3u) {
-        // Pixel-perfect coastlines (#38FF8A @ 72% in MCTL)
-        if (theme == 0)      { col = hex_rgb(56.0, 255.0, 138.0) * 0.78; alpha = 0.72; }
-        else if (theme == 1) { col = hex_rgb(255.0, 178.0, 44.0) * 0.78; alpha = 0.72; }
-        else if (theme == 2) { col = hex_rgb(0.0, 255.0, 90.0) * 0.76;   alpha = 0.72; }
-        else if (theme == 3) { col = hex_rgb(96.0, 198.0, 255.0) * 0.72; alpha = 0.68; }
-        else if (theme == 4) { col = hex_rgb(120.0, 200.0, 255.0) * 0.56; alpha = 0.30; }
-        else                 { col = hex_rgb(64.0, 232.0, 232.0) * 0.82; alpha = 0.78; }
+        // Pixel-perfect coastlines — crisp separation over Doppler radar & cloud veils across all 6 themes
+        if (theme == 0)      { col = hex_rgb(64.0, 255.0, 146.0) * 0.84; alpha = 0.78; }
+        else if (theme == 1) { col = hex_rgb(255.0, 184.0, 56.0) * 0.84; alpha = 0.78; }
+        else if (theme == 2) { col = hex_rgb(16.0, 255.0, 102.0) * 0.82; alpha = 0.78; }
+        else if (theme == 3) { col = hex_rgb(112.0, 210.0, 255.0) * 0.84; alpha = 0.80; }
+        else if (theme == 4) { col = hex_rgb(138.0, 212.0, 255.0) * 0.66; alpha = 0.44; }
+        else                 { col = hex_rgb(76.0, 240.0, 240.0) * 0.86; alpha = 0.82; }
     } else if (in.kind == 4u) {
         // Maritime shipping corridors (clean 4-on / 7-off dashes)
         let dash_cycle = fract(in.phase * 1.35 - time * 0.08 + in.seed * 3.0);

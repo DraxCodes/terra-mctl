@@ -144,9 +144,9 @@ fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
             let s2 = textureSample(scene_tex, scene_sampler, clamp(uv + offsets[i] * r2, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
             let y1 = dot(s1, vec3<f32>(0.2126, 0.7152, 0.0722));
             let y2 = dot(s2, vec3<f32>(0.2126, 0.7152, 0.0722));
-            let k1 = smoothstep(0.48, 0.68, y1);
-            let k2 = smoothstep(0.52, 0.72, y2);
-            bloom += s1 * k1 * 0.095 + s2 * k2 * 0.050;
+            let k1 = smoothstep(0.54, 0.74, y1);
+            let k2 = smoothstep(0.58, 0.78, y2);
+            bloom += s1 * k1 * 0.085 + s2 * k2 * 0.044;
         }
     }
 

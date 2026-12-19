@@ -17,6 +17,7 @@ use wgpu::util::DeviceExt;
 
 use crate::camera::PlanetCamera;
 use crate::config::AppConfig;
+use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
@@ -1573,28 +1574,33 @@ impl PlanetRenderer {
             }
         }
 
-        // 2d. Live AIS Ships (Civil vs Military/Naval vs Fishing — ENU-projected heading via CameraFrame!)
+        // 2d. Live AIS Ships (Commercial hull + bridge, Naval warship + radar ring, Fishing trawler + close-zoom V-wake!)
         self.occupied_cells.clear();
-        let cell_px = (6.5 - zoom * 3.5).clamp(2.5, 6.5);
+        let cell_px = (7.5 - zoom * 4.5).clamp(2.5, 7.5);
         if config.layers.ships || config.layers.military_ships || config.layers.fishing_ships {
-            let ship_px = 2.4 + zoom * 5.2;
-            let mil_ship_px = 4.2 + zoom * 6.0;
+            let wake_scale = if zoom > 0.42 { 1.0 + (zoom - 0.42) * 0.48 } else { 1.0 };
+            let ship_px = (3.4 + zoom * 6.8) * wake_scale;
+            let mil_ship_px = (5.0 + zoom * 7.2) * wake_scale;
             for ship in telemetry.ships.values() {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
                     break;
                 }
-                let (kind, size_px, bypass_cluster) = match ship.category {
+                let (kind, size_px, sub_code, bypass_cluster) = match ship.category {
                     ShipCategory::Military => {
                         if !config.layers.military_ships { continue; }
-                        (22u32, mil_ship_px, true)
+                        (22u32, mil_ship_px, 0.0_f32, true)
                     }
                     ShipCategory::Fishing => {
                         if !config.layers.fishing_ships { continue; }
-                        (23u32, ship_px * 1.08, false)
+                        (23u32, ship_px * 1.04, 0.0_f32, false)
+                    }
+                    ShipCategory::Passenger => {
+                        if !config.layers.ships { continue; }
+                        (1u32, ship_px * 1.08, 1.0_f32, false)
                     }
                     _ => {
                         if !config.layers.ships { continue; }
-                        (1u32, ship_px, false)
+                        (1u32, ship_px, 0.0_f32, false)
                     }
                 };
                 let (lat, lon) = ship.current_position(now);
@@ -1602,56 +1608,129 @@ impl PlanetRenderer {
                 let f = geodetic_to_flat_vec2(lat, lon);
                 if let Some((scr, _)) = cam.project_to_screen(p, f) {
                     let cell = ((scr.x / cell_px) as i32, (scr.y / cell_px) as i32);
-                    if !bypass_cluster && zoom < 0.78 && !self.occupied_cells.insert(cell) {
+                    if !bypass_cluster && zoom < 0.76 && !self.occupied_cells.insert(cell) {
                         continue;
                     }
                     let h = cam.project_heading_rad(lat, lon, ship.cog_deg, p, f);
+                    let sog_norm = (ship.sog_knots as f32 / 22.0).clamp(0.02, 0.95);
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: p.to_array(),
                         pos_flat: f.to_array(),
                         param0: h,
                         size_px,
                         kind,
-                        param1: 0.5,
+                        param1: sub_code + sog_norm,
                     });
                 }
             }
         }
 
-        // 2e. Live ADS-B Aircraft (Civil gold dart vs Military crimson-amber delta-wing!)
+        // 2e. Live ADS-B Aircraft (Refined multi-part airliner / heavy / light / military fighter & tanker SDFs)
+        // Two-pass altitude-priority clustering keeps orbital/continental Europe crisp & architectural!
         if config.layers.aircraft || config.layers.military_aircraft {
             self.occupied_cells.clear();
-            let air_cell_px = (9.0 - zoom * 6.0).clamp(2.5, 9.0);
-            let air_px = 3.0 + zoom * 6.5;
-            let mil_air_px = 5.0 + zoom * 6.8;
-            for ac in &telemetry.aircraft {
-                if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
-                    break;
+            let air_cell_px = (12.5 - zoom * 9.5).clamp(3.0, 12.5);
+            let lead_scale = if zoom > 0.42 { 1.0 + (zoom - 0.42) * 0.40 } else { 1.0 };
+            let air_px = (4.0 + zoom * 7.8) * lead_scale;
+            let mil_air_px = (5.8 + zoom * 8.0) * lead_scale;
+
+            let classify_aircraft = |ac: &crate::feeds::aircraft::Aircraft| -> f32 {
+                if ac.is_military {
+                    if let Some(spec) = lookup_aircraft_spec(&ac.aircraft_type) {
+                        let role_l = spec.role.to_ascii_lowercase();
+                        if role_l.contains("airlift")
+                            || role_l.contains("tanker")
+                            || role_l.contains("transport")
+                        {
+                            return 1.0; // Heavy military tanker/transport silhouette
+                        }
+                    }
+                    if ac.emitter_category.eq_ignore_ascii_case("A5")
+                        || ac.emitter_category.eq_ignore_ascii_case("A4")
+                    {
+                        return 1.0;
+                    }
+                    return 0.0; // Tactical fighter / delta silhouette
                 }
-                if ac.is_military && !config.layers.military_aircraft {
-                    continue;
+                if ac.emitter_category.eq_ignore_ascii_case("A5")
+                    || ac.emitter_category.eq_ignore_ascii_case("A4")
+                {
+                    return 1.0; // Heavy widebody
                 }
-                if !ac.is_military && !config.layers.aircraft {
-                    continue;
+                if ac.emitter_category.eq_ignore_ascii_case("A7")
+                    || ac.emitter_category.eq_ignore_ascii_case("A1")
+                {
+                    return 2.0; // Light / rotorcraft
                 }
-                let (lat, lon, alt_m) = ac.current_position(now);
-                let p = geodetic_to_world_vec3(lat, lon, alt_m.max(4_500.0));
-                let f = geodetic_to_flat_vec2(lat, lon);
-                if let Some((scr, _)) = cam.project_to_screen(p, f) {
-                    let cell = ((scr.x / air_cell_px) as i32, (scr.y / air_cell_px) as i32);
-                    // Military flights always bypass routine density clustering!
-                    if !ac.is_military && zoom < 0.80 && !self.occupied_cells.insert(cell) {
+                if let Some(spec) = lookup_aircraft_spec(&ac.aircraft_type) {
+                    let role_l = spec.role.to_ascii_lowercase();
+                    if role_l.contains("widebody") || role_l.contains("heavy") {
+                        return 1.0;
+                    }
+                    if role_l.contains("general")
+                        || role_l.contains("private")
+                        || role_l.contains("turboprop")
+                    {
+                        return 2.0;
+                    }
+                }
+                0.0 // Standard commercial airliner
+            };
+
+            // Pass 0: Military + high-altitude cruise / heavy widebodies take cell priority
+            // Pass 1: Remaining mid/low-altitude civil aircraft fill unoccupied cells
+            for pass in 0..2 {
+                for ac in &telemetry.aircraft {
+                    if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
+                        break;
+                    }
+                    if ac.is_military && !config.layers.military_aircraft {
                         continue;
                     }
-                    let h = cam.project_heading_rad(lat, lon, ac.heading_deg, p, f);
-                    self.entity_scratch.push(EntityInstance {
-                        pos_globe: p.to_array(),
-                        pos_flat: f.to_array(),
-                        param0: h,
-                        size_px: if ac.is_military { mil_air_px } else { air_px },
-                        kind: if ac.is_military { 21 } else { 0 },
-                        param1: if ac.is_military { 1.0 } else { 0.5 },
-                    });
+                    if !ac.is_military && !config.layers.aircraft {
+                        continue;
+                    }
+                    let subtype = classify_aircraft(ac);
+                    let is_priority = ac.is_military || subtype == 1.0 || ac.alt_m >= 9_000.0;
+                    if (pass == 0 && !is_priority) || (pass == 1 && is_priority) {
+                        continue;
+                    }
+                    let (lat, lon, alt_m) = ac.current_position(now);
+                    let p = geodetic_to_world_vec3(lat, lon, alt_m.max(4_500.0));
+                    let f = geodetic_to_flat_vec2(lat, lon);
+                    if let Some((scr, _)) = cam.project_to_screen(p, f) {
+                        let cell = ((scr.x / air_cell_px) as i32, (scr.y / air_cell_px) as i32);
+                        // Military flights always bypass routine density clustering!
+                        if !ac.is_military && zoom < 0.80 && !self.occupied_cells.insert(cell) {
+                            continue;
+                        }
+                        let h = cam.project_heading_rad(lat, lon, ac.heading_deg, p, f);
+                        let alt_norm = if ac.on_ground {
+                            0.04_f32
+                        } else {
+                            (alt_m as f32 / 12_500.0).clamp(0.08, 0.95)
+                        };
+                        let sz = if ac.is_military {
+                            mil_air_px * if subtype >= 1.0 { 1.12 } else { 1.0 }
+                        } else {
+                            let sub_mul = if subtype == 1.0 {
+                                1.18
+                            } else if subtype == 2.0 {
+                                0.86
+                            } else {
+                                1.0
+                            };
+                            air_px * sub_mul * (0.86 + 0.22 * alt_norm)
+                        };
+                        self.entity_scratch.push(EntityInstance {
+                            pos_globe: p.to_array(),
+                            pos_flat: f.to_array(),
+                            param0: h,
+                            size_px: sz,
+                            kind: if ac.is_military { 21 } else { 0 },
+                            param1: subtype + alt_norm,
+                        });
+                    }
                 }
             }
         }

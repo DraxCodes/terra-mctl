@@ -77,11 +77,45 @@ fn rot2d(p: vec2<f32>, a: f32) -> vec2<f32> {
     return vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c);
 }
 
+fn sd_box(p: vec2<f32>, b: vec2<f32>) -> f32 {
+    let q = abs(p) - b;
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
+}
+
 fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     let pa = p - a;
     let ba = b - a;
     let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);
     return length(pa - ba * h);
+}
+
+/// Tapered swept-wing pair symmetric across X = 0
+fn sd_swept_wings(p: vec2<f32>, root_y: f32, tip_x: f32, sweep_y: f32, chord_root: f32, chord_tip: f32) -> f32 {
+    let ax = abs(p.x);
+    let t = clamp(ax / max(tip_x, 0.01), 0.0, 1.0);
+    let center_y = mix(root_y, root_y - sweep_y, t);
+    let half_c = mix(chord_root, chord_tip, t) * 0.5;
+    let dy = abs(p.y - center_y) - half_c;
+    let dx = ax - tip_x;
+    return max(dx, dy);
+}
+
+/// Crisp Kelvin V-wake trailing behind a moving ship stern (y < stern_y)
+fn ship_wake_alpha(rp: vec2<f32>, stern_y: f32, wake_len: f32, strength: f32) -> f32 {
+    if (strength <= 0.02 || rp.y > stern_y) {
+        return 0.0;
+    }
+    let back = stern_y - rp.y;
+    if (back > wake_len) {
+        return 0.0;
+    }
+    let t = clamp(back / max(wake_len, 0.01), 0.0, 1.0);
+    let arm_x = 0.08 + t * 0.34;
+    let d_arm = abs(abs(rp.x) - arm_x);
+    let arm = smoothstep(0.085, 0.018, d_arm);
+    let wash = smoothstep(arm_x + 0.03, 0.0, abs(rp.x)) * 0.24;
+    let fade = (1.0 - t) * (1.0 - t) * smoothstep(0.0, 0.14, t);
+    return clamp((arm * 0.72 + wash) * fade * strength, 0.0, 0.78);
 }
 
 @vertex
@@ -138,34 +172,103 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
     let p = in.local_uv;
     let r = length(p);
     let outline_dark = vec3<f32>(0.004, 0.007, 0.010);
+    // Smooth close-zoom cue (0 above ~2,900 km, 1 below ~750 km) for velocity leaders & ship wakes
+    let zoom_cue = smoothstep(1.46, 1.12, u.camera_pos.w);
 
     var fill_col = vec3<f32>(1.0);
     var fill_mask = 0.0;
     var outline_mask = 0.0;
+    var extra_col = vec3<f32>(0.0);
+    var extra_mask = 0.0;
 
     switch (in.kind) {
     case 0u: {
-        // Aircraft: swept-wing directional dart (#F5DF79 — semantic gold preserved even in Matrix!)
+        // Civil Aircraft: refined high-DPI multi-part airliner SDF
+        // param1 = subtype (0=narrowbody, 1=heavy widebody, 2=light/regional/rotor) + fract = alt_norm (0.05..0.95)
         let rp = rot2d(p, in.param0);
-        let tip_y = 0.72 - abs(rp.x) * 1.12;
-        let tail_y = -0.34 - abs(rp.x) * 0.42;
-        let d_shape = max(max(rp.y - tip_y, tail_y - rp.y), abs(rp.x) - 0.68);
-        fill_mask = smoothstep(0.06, -0.04, d_shape);
-        outline_mask = smoothstep(0.24, 0.06, d_shape);
-        fill_col = hex_rgb(245.0, 223.0, 121.0) * 0.80;
-        if (theme == 1) { fill_col = hex_rgb(255.0, 224.0, 130.0) * 0.80; }
+        let subtype = i32(floor(in.param1 + 0.01));
+        let alt_norm = fract(in.param1);
+
+        var d_shape = 1.0;
+        if (subtype == 2) {
+            // Light / Regional / Rotorcraft: compact slender fuselage + straighter mid-wing + tail
+            let fuse = sd_segment(rp, vec2<f32>(0.0, -0.34), vec2<f32>(0.0, 0.42)) - 0.075;
+            let wing = sd_swept_wings(rp, 0.08, 0.48, 0.08, 0.14, 0.08);
+            let tail = sd_swept_wings(rp, -0.28, 0.21, 0.05, 0.09, 0.055);
+            d_shape = min(fuse, min(wing, tail));
+        } else if (subtype == 1) {
+            // Heavy Widebody Airliner: long fuselage + broad swept wings + subtle twin nacelles + tailplane
+            let fuse = sd_segment(rp, vec2<f32>(0.0, -0.46), vec2<f32>(0.0, 0.50)) - 0.085;
+            let wing = sd_swept_wings(rp, 0.16, 0.64, 0.28, 0.20, 0.08);
+            let tail = sd_swept_wings(rp, -0.36, 0.28, 0.12, 0.11, 0.055);
+            let eng = sd_box(vec2<f32>(abs(rp.x) - 0.24, rp.y - 0.02), vec2<f32>(0.038, 0.085));
+            d_shape = min(min(fuse, wing), min(tail, eng));
+        } else {
+            // Commercial Narrowbody Airliner: crisp swept-wing fuselage + horizontal stabilizer
+            let fuse = sd_segment(rp, vec2<f32>(0.0, -0.42), vec2<f32>(0.0, 0.48)) - 0.078;
+            let wing = sd_swept_wings(rp, 0.14, 0.56, 0.24, 0.17, 0.075);
+            let tail = sd_swept_wings(rp, -0.33, 0.24, 0.10, 0.095, 0.05);
+            d_shape = min(fuse, min(wing, tail));
+        }
+
+        fill_mask = smoothstep(0.055, -0.035, d_shape);
+        outline_mask = smoothstep(0.19, 0.045, d_shape);
+
+        // Altitude-graded luminous gold hierarchy (high cruise pops cleanly over low regional traffic)
+        let col_low = hex_rgb(216.0, 180.0, 88.0) * 0.72;
+        let col_hi  = hex_rgb(255.0, 238.0, 148.0) * 0.94;
+        fill_col = mix(col_low, col_hi, smoothstep(0.10, 0.85, alt_norm));
+        if (subtype == 1) {
+            fill_col = mix(fill_col, hex_rgb(255.0, 246.0, 182.0) * 0.98, 0.35);
+        } else if (subtype == 2) {
+            fill_col = hex_rgb(232.0, 198.0, 112.0) * 0.76;
+        }
+        if (theme == 1) {
+            fill_col = mix(hex_rgb(235.0, 184.0, 88.0) * 0.76, hex_rgb(255.0, 234.0, 148.0) * 0.94, alt_norm);
+        }
+
+        // Subtle close-zoom heading leader tick ahead of nose
+        if (zoom_cue > 0.05 && alt_norm > 0.08) {
+            let lead_len = 0.26 * zoom_cue * (0.55 + 0.45 * alt_norm);
+            let d_lead = sd_segment(rp, vec2<f32>(0.0, 0.56), vec2<f32>(0.0, 0.56 + lead_len)) - 0.024;
+            extra_mask = smoothstep(0.04, 0.0, d_lead) * 0.62 * zoom_cue;
+            extra_col = fill_col * 1.10;
+        }
     }
     case 1u: {
-        // Ship: pointed bow, flat stern hull (#39EED0)
+        // Commercial Ship: tapered cargo/container hull + stern bridge deck + close-zoom V-wake
+        // param1 = subtype (0=cargo/tanker, 1=passenger/ferry) + fract = sog_norm (0..0.95)
         let rp = rot2d(p, in.param0);
-        let bow = rp.y - (0.76 - abs(rp.x) * 1.45);
-        let stern = -0.56 - rp.y;
-        let beam = abs(rp.x) - 0.42;
+        let subtype = i32(floor(in.param1 + 0.01));
+        let sog_norm = fract(in.param1);
+
+        let bow = rp.y - (0.58 - abs(rp.x) * 1.75);
+        let stern = -0.36 - rp.y;
+        let beam = abs(rp.x) - select(0.24, 0.27, subtype == 1);
         let d_hull = max(max(bow, stern), beam);
-        fill_mask = smoothstep(0.06, -0.04, d_hull);
-        outline_mask = smoothstep(0.24, 0.06, d_hull);
-        fill_col = hex_rgb(57.0, 238.0, 208.0) * 0.74;
-        if (theme == 1) { fill_col = hex_rgb(255.0, 162.0, 72.0) * 0.75; }
+        // Stern bridge / superstructure highlight
+        let bridge = sd_box(rp - vec2<f32>(0.0, -0.18), vec2<f32>(0.15, 0.075));
+
+        fill_mask = smoothstep(0.05, -0.035, d_hull);
+        outline_mask = smoothstep(0.18, 0.045, d_hull);
+        let base_ship = select(
+            hex_rgb(56.0, 232.0, 204.0) * 0.80,
+            hex_rgb(116.0, 246.0, 232.0) * 0.88,
+            subtype == 1
+        );
+        let bridge_m = smoothstep(0.035, -0.02, bridge);
+        fill_col = mix(base_ship, hex_rgb(220.0, 255.0, 248.0) * 0.98, bridge_m * 0.52);
+        if (theme == 1) {
+            fill_col = mix(hex_rgb(255.0, 166.0, 74.0) * 0.78, hex_rgb(255.0, 224.0, 154.0), bridge_m * 0.45);
+        }
+
+        // Tapered Kelvin V-wake behind moving vessels at close zoom (sog > 2 kt)
+        if (zoom_cue > 0.05 && sog_norm > 0.09) {
+            let wake_len = 0.22 + 0.36 * sog_norm;
+            let wake_a = ship_wake_alpha(rp, -0.36, wake_len, zoom_cue * (0.45 + 0.55 * sog_norm));
+            extra_mask = wake_a;
+            extra_col = mix(base_ship, hex_rgb(206.0, 248.0, 255.0), 0.55);
+        }
     }
     case 2u: {
         // Satellite: central body + horizontal solar bars, color-coded by mission category (param1)
@@ -447,40 +550,82 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_col = select(hex_rgb(56.0, 240.0, 255.0) * 1.25, hex_rgb(255.0, 104.0, 96.0) * 1.45, in.param1 > 0.5);
     }
     case 21u: {
-        // Military Aircraft: crisp delta-wing fighter/tactical silhouette + sharp crimson-amber glow (#FF5E42)
+        // Military Aircraft: tactical fighter delta-wing (sub 0) vs heavy military tanker/airlifter (sub 1)
+        // Restrained crimson-amber tactical halo + close-zoom heading leader tick
         let rp = rot2d(p, in.param0);
-        let delta = max(max(rp.y - (0.82 - abs(rp.x) * 1.42), -0.52 - rp.y), abs(rp.x) - 0.72);
-        let tail_notch = max(abs(rp.x) - 0.16, rp.y + 0.34);
-        let d_mil = max(delta, -tail_notch);
-        let halo = abs(r - 0.88) - 0.05;
-        let d = min(d_mil, halo);
-        fill_mask = smoothstep(0.06, -0.03, d);
-        outline_mask = smoothstep(0.22, 0.06, d_mil);
-        fill_col = hex_rgb(255.0, 94.0, 66.0) * 1.18;
+        let subtype = i32(floor(in.param1 + 0.01));
+        let alt_norm = fract(in.param1);
+
+        var d_mil = 1.0;
+        if (subtype >= 1) {
+            // Heavy military transport / tanker / ISR airframe (swept wings + high T-tail)
+            let fuse = sd_segment(rp, vec2<f32>(0.0, -0.46), vec2<f32>(0.0, 0.50)) - 0.09;
+            let wing = sd_swept_wings(rp, 0.14, 0.62, 0.22, 0.20, 0.09);
+            let t_tail = sd_swept_wings(rp, -0.40, 0.30, 0.08, 0.10, 0.06);
+            d_mil = min(fuse, min(wing, t_tail));
+        } else {
+            // Tactical fighter / recon delta-wing silhouette
+            let fuse = sd_segment(rp, vec2<f32>(0.0, -0.42), vec2<f32>(0.0, 0.56)) - 0.075;
+            let delta = max(max(rp.y - (0.34 - abs(rp.x) * 1.15), -0.34 - rp.y), abs(rp.x) - 0.56);
+            let tail = sd_swept_wings(rp, -0.34, 0.26, 0.10, 0.11, 0.06);
+            d_mil = min(fuse, min(delta, tail));
+        }
+
+        let halo = abs(r - 0.78) - 0.04;
+        fill_mask = max(smoothstep(0.055, -0.03, d_mil), smoothstep(0.055, -0.02, halo) * 0.64);
+        outline_mask = smoothstep(0.19, 0.045, d_mil);
+        fill_col = hex_rgb(255.0, 96.0, 68.0) * 1.06;
+
+        if (zoom_cue > 0.05 && alt_norm > 0.06) {
+            let lead_len = 0.28 * zoom_cue;
+            let d_lead = sd_segment(rp, vec2<f32>(0.0, 0.60), vec2<f32>(0.0, 0.60 + lead_len)) - 0.025;
+            extra_mask = smoothstep(0.04, 0.0, d_lead) * 0.72 * zoom_cue;
+            extra_col = hex_rgb(255.0, 148.0, 108.0);
+        }
     }
     case 22u: {
-        // Military / Naval Vessel: angular warship hull + tactical radar halo (#FF5A4E)
+        // Military / Naval Warship: angular narrow destroyer hull + superstructure diamond + radar ring + wake
         let rp = rot2d(p, in.param0);
-        let bow = rp.y - (0.82 - abs(rp.x) * 1.75);
-        let stern = -0.62 - rp.y;
-        let beam = abs(rp.x) - 0.36;
+        let sog_norm = fract(in.param1);
+        let bow = rp.y - (0.64 - abs(rp.x) * 2.15);
+        let stern = -0.40 - rp.y;
+        let beam = abs(rp.x) - 0.22;
         let d_hull = max(max(bow, stern), beam);
-        let ring = abs(r - 0.86) - 0.055;
-        let d = min(d_hull, ring);
-        fill_mask = smoothstep(0.06, -0.03, d);
-        outline_mask = smoothstep(0.22, 0.06, d_hull);
-        fill_col = hex_rgb(255.0, 90.0, 78.0) * 1.15;
+        let super_d = (abs(rp.x) + abs(rp.y - 0.02)) - 0.16;
+        let ring = abs(r - 0.78) - 0.042;
+        let hull_m = smoothstep(0.05, -0.03, d_hull);
+        let ring_m = smoothstep(0.055, -0.02, ring) * 0.66;
+        fill_mask = max(hull_m, ring_m);
+        outline_mask = smoothstep(0.18, 0.045, d_hull);
+        let super_m = smoothstep(0.035, -0.02, super_d);
+        fill_col = mix(hex_rgb(255.0, 88.0, 76.0) * 1.04, hex_rgb(255.0, 214.0, 186.0), super_m * 0.45);
+
+        if (zoom_cue > 0.05 && sog_norm > 0.09) {
+            let wake_len = 0.24 + 0.34 * sog_norm;
+            extra_mask = ship_wake_alpha(rp, -0.40, wake_len, zoom_cue * (0.48 + 0.52 * sog_norm));
+            extra_col = hex_rgb(255.0, 162.0, 144.0);
+        }
     }
     case 23u: {
-        // Fishing Vessel: compact trawler hull + vivid emerald-lime marker (#4EFF9A)
+        // Fishing Trawler: compact wide-beam hull + forward wheelhouse + emerald-lime marker + wake
         let rp = rot2d(p, in.param0);
-        let bow = rp.y - (0.72 - abs(rp.x) * 1.35);
-        let stern = -0.52 - rp.y;
-        let beam = abs(rp.x) - 0.44;
+        let sog_norm = fract(in.param1);
+        let bow = rp.y - (0.50 - abs(rp.x) * 1.45);
+        let stern = -0.34 - rp.y;
+        let beam = abs(rp.x) - 0.29;
         let d_hull = max(max(bow, stern), beam);
-        fill_mask = smoothstep(0.06, -0.04, d_hull);
-        outline_mask = smoothstep(0.24, 0.06, d_hull);
-        fill_col = hex_rgb(78.0, 255.0, 154.0) * 0.94;
+        let cabin = sd_box(rp - vec2<f32>(0.0, 0.06), vec2<f32>(0.15, 0.09));
+        fill_mask = smoothstep(0.05, -0.035, d_hull);
+        outline_mask = smoothstep(0.18, 0.045, d_hull);
+        let cab_m = smoothstep(0.035, -0.02, cabin);
+        let base_fish = hex_rgb(76.0, 248.0, 152.0) * 0.88;
+        fill_col = mix(base_fish, hex_rgb(212.0, 255.0, 228.0), cab_m * 0.45);
+
+        if (zoom_cue > 0.05 && sog_norm > 0.09) {
+            let wake_len = 0.20 + 0.30 * sog_norm;
+            extra_mask = ship_wake_alpha(rp, -0.34, wake_len, zoom_cue * (0.42 + 0.50 * sog_norm));
+            extra_col = hex_rgb(168.0, 255.0, 212.0);
+        }
     }
     case 24u: {
         // Live Surface Weather Station (METAR): hollow ring + center barometer dot
@@ -531,10 +676,12 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
     }
     }
 
-    let alpha = clamp(max(fill_mask, outline_mask * 0.72), 0.0, 1.0);
+    let body_alpha = clamp(max(fill_mask, outline_mask * 0.74), 0.0, 1.0);
+    let alpha = clamp(max(body_alpha, extra_mask), 0.0, 1.0);
     if (alpha < 0.02) {
         discard;
     }
-    let final_col = mix(outline_dark, fill_col, clamp(fill_mask / max(alpha, 0.001), 0.0, 1.0));
+    let body_col = mix(outline_dark, fill_col, clamp(fill_mask / max(body_alpha, 0.001), 0.0, 1.0));
+    let final_col = mix(extra_col, body_col, clamp(body_alpha / max(alpha, 0.001), 0.0, 1.0));
     return vec4<f32>(final_col, alpha);
 }
