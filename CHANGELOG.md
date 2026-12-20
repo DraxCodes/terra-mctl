@@ -9,6 +9,33 @@ This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0
 
 ---
 
+## [0.2.0-beta.3] - 2026-12-20
+
+### Added
+- **Hardware-Probed Platform-Tiered Quality Engine (`src/quality.rs`)**:
+  - Probes real dedicated GPU VRAM via DXGI (Windows), DRM sysfs (Linux), and GPU heuristics so high-VRAM standalone desktops (e.g., 16 GB RX 7800 XT) automatically boot into **`DESKTOP ULTRA`** with **4× MSAA** (up to 4K), 3-level Dual-Filter Kawase bloom, 5-level satellite mipmaps + 8× anisotropy, and 3D extruded buildings.
+  - Strict platform isolation: browser (`WebStandard`) and Wallpaper Engine (`WallpaperEco`) budgets never restrict standalone native desktops, and every quality setting is user-tunable live via the `[GFX]` popover.
+- **Map Legibility, 4× MSAA, Kawase Bloom & Tilted 3D Buildings**:
+  - Calibrated linear HDR road palettes with dark road casings across all 6 themes (eliminating blinding white zoomed-in road washout) and fixed postprocess near-plane/focal-length projection.
+  - Added numeric MVT building height parsing (`render_height`, `height`, `building:levels`) and a depth-tested **3D Extruded Building** pipeline paired with a smooth **Tilted Orbital Inspection Camera** (`0°–55°`, `Q`/`E` or `PageUp`/`PageDown`, `R` reset).
+  - Upgraded satellite imagery with Robin Hood bounded-probe hashing, 5-level CPU mipmaps + 8× anisotropic filtering, bathymetric relief, dual-wave ocean specular glint, land hillshade, and Rayleigh/Mie dusk limb scattering.
+  - Replaced dual overlapping label lists with a **Unified Single-List Cartographic Label Engine** featuring 8-direction dark halos, merged `CITY · TEMP` labels, altitude-tiered budgets, repeat spacing, and cross-layer city deduplication.
+- **Curated Real-World 3D Site Wireframes, Skinned CAD Modes & Engineering Dossiers**:
+  - Added shared metre-scale closed-surface `ModelGeometry` with hidden-line occlusion, silhouette edges, provenance tags, and interactive **`[WIRE | X-RAY | SKINNED]`** viewport modes.
+  - Hand-crafted real-world flagship nuclear & infrastructure blueprints synced to IAEA PRIS / WRI metadata across all 75 nuclear stations and 35 mega power plants — including **Sizewell B** (single white PWR dome, coastal turbine hall, North Sea cooling, zero cooling towers), **Hinkley Point C**, **Heysham 1 & 2**, **Torness**, **Gravelines** (6 inline coastal PWRs), **Flamanville**, **Chooz B**, **Byron**, **Bruce**, **Zaporizhzhia**, **Palo Verde**, **Kashiwazaki-Kariwa**, **Barakah**, arch vs. gravity dams, CSP vs. PV solar, offshore wind + HVDC, carrier hotels vs. hyperscale datacenters, AIS-proportioned ships, JWST, and ocean gliders.
+  - Redesigned the Technical Dossier with tabs (`OVERVIEW | 3D BLUEPRINT | SYSTEMS & SCHEMATIC | LIVE & NEWS`), per-family reactor/system engineering schematics, live worldwide zero-key grid telemetry (**UK Elexon BMRS**, **UK Carbon Intensity**, **Canada IESO**, **EU Energy-Charts `/public_power`**, **US NRC**), and a **FlightAware-style Aviation Card** with Mode-S EHS telemetry (IAS, TAS, Mach, FL Wind/Headwind, OAT, QNH, Autopilot modes), `adsb.lol/routeset`, and Planespotters attribution.
+- **Two-Stage Aircraft Overhaul — 32 Wireframes, GGX PBR Re-Skin & Dedicated 3D Cockpit**:
+  - Upgraded all 32 aircraft wireframes (adding 8 split airframe families: B767, A340, RegionalJetAft, F-22, F/A-18, E-7 Wedgetail, A400M, RQ-4 Global Hawk) with hierarchical ICAO classification.
+  - Re-skinned all 32 solid 3D aircraft (3,200–7,000 tris each) with seam-free UVs, baked vertex AO, Cook-Torrance GGX PBR shading, **63 calibrated global airline liveries**, procedural single/double-deck/747-hump cabin windows with twilight glow, recessed fan ducts, titanium exhausts, and HDR nav/strobe/beacon/landing lights.
+  - Added a dedicated **`0.04 m` near-plane 4× MSAA 3D Cockpit Interior Pass** across 4 cockpit families (`Airliner`, `BizjetGa`, `Fighter`, `Helicopter`), damped Chase Camera presets (`REAR 3/4 | CLOSE | WING | TOP`), mathematically exact FOV pitch ladder + Flight Path Marker, and decluttered Flight View.
+- **Global Zero-Key News Expansion & `WORLD NEWS` Layer Preset**:
+  - Integrated 56 free zero-key Tier 1 & Tier 2 regional feeds (BBC/France24/Guardian/UN regional + continental outlets across all 6 inhabited continents) aggregated via `terra-relay` `/api/news/bundle` for instant 1-request Native + WASM parity.
+  - Added stable FNV-1a URL IDs, ~180-country + demonyms + 100+ cities hardened gazetteer, Jaccard story clustering, 240-item macro-region quotas, zoom-adaptive LOD, symmetrical `ALL LIVE` + `2×6` preset grid, interactive **News Desk Filter Ribbon**, Priority 4e non-overlapping headline pills, and `M4.5+` seismic filtering.
+- **System, Backend & Client Health Monitor (`[F8]`)**:
+  - Added top-bar `[SYS]` live status pill and full-height 4-section Health Monitor drawer listing pinned **Active Issues** with one-click copyable secret-redacted **`T3 FIX`** prompts, live `terra-relay` `/api/system/status` hydration/cache/PMTiles metrics, concise client cache utilization, and a filterable endpoint matrix.
+
+---
+
 ## [Unreleased — Beta `0.2.0-beta.1` Feature Complete]
 
 ### Added
