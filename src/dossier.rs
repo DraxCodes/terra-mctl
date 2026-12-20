@@ -1002,7 +1002,12 @@ fn draw_dossier_specs_column(
                         dossier_kv(ui, "AIRFRAME", spec.map(|s| s.model).or_else(|| enrich.map(|e| e.model.as_str()).filter(|s| !s.is_empty())).unwrap_or(&ac.aircraft_type), pal.accent_bright, pal);
                         dossier_kv(ui, "OPERATOR", enrich.map(|e| e.owner_operator.as_str()).filter(|s| !s.is_empty()).unwrap_or(&ac.origin_country), pal.info, pal);
                         dossier_kv(ui, "REGISTRATION", if !ac.registration.is_empty() { &ac.registration } else { enrich.map(|e| e.registration.as_str()).unwrap_or("--") }, pal.text, pal);
-                        dossier_kv(ui, "ALTITUDE", &format!("{:.0} ft ({:.0} m)", alt_m * 3.280_84, alt_m), pal.ok, pal);
+                        let alt_label = if ac.on_ground {
+                            "ON GROUND".to_string()
+                        } else {
+                            format!("{:.0} ft ({:.0} m)", alt_m * 3.280_84, alt_m)
+                        };
+                        dossier_kv(ui, "ALTITUDE", &alt_label, pal.ok, pal);
                         dossier_kv(ui, "GROUND SPEED", &format!("{:.0} kt ({:.0} km/h)", ac.velocity_mps / 0.514_444, ac.velocity_mps * 3.6), pal.text, pal);
                         dossier_kv(ui, "TRACK / V-RATE", &format!("{:03.0}°  |  {:+.0} fpm", ac.heading_deg, ac.vertical_rate_mps * 196.85), pal.text, pal);
                         if let Some(s) = spec {

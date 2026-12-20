@@ -139,6 +139,27 @@ struct RelayAircraftWire {
     #[serde(default)]
     g: bool,
     ts: i64,
+    #[serde(default)]
+    tr: f64,
+    #[serde(default)]
+    rl: f64,
+    #[serde(default)]
+    th: Option<f64>,
+    #[serde(default)]
+    nh: Option<f64>,
+    #[serde(default)]
+    na: Option<f64>,
+    #[serde(default)]
+    qt: u8,
+    #[serde(default)]
+    np: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DiskGlobalAircraftSnapshot {
+    updated_unix: i64,
+    source: String,
+    aircraft: Vec<RelayAircraftWire>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -910,16 +931,23 @@ fn load_routes_disk_cache(cache_dir: &Path) -> HashMap<String, CachedRoute> {
         .unwrap_or_default()
 }
 
+const MAX_SAT_CACHE_BYTES: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB open satellite tile NVMe LRU budget
+
 /// Computes total disk bytes under `dir` and evicts oldest files if over `max_bytes`.
-fn enforce_disk_cache_budget(dir: &Path, max_bytes: u64) -> u64 {
+fn enforce_disk_cache_budget(dir: &Path, max_bytes: u64, skip_dir_name: Option<&str>) -> u64 {
     let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    fn walk(d: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
+    fn walk(d: &Path, skip: Option<&str>, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
         if let Ok(rd) = fs::read_dir(d) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 if let Ok(meta) = ent.metadata() {
                     if meta.is_dir() {
-                        walk(&p, out);
+                        if let Some(sk) = skip {
+                            if p.file_name().and_then(|n| n.to_str()) == Some(sk) {
+                                continue;
+                            }
+                        }
+                        walk(&p, skip, out);
                     } else if meta.is_file() {
                         let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
                         out.push((p, meta.len(), mtime));
@@ -928,7 +956,7 @@ fn enforce_disk_cache_budget(dir: &Path, max_bytes: u64) -> u64 {
             }
         }
     }
-    walk(dir, &mut files);
+    walk(dir, skip_dir_name, &mut files);
     let mut total: u64 = files.iter().map(|(_, sz, _)| *sz).sum();
     if total > max_bytes {
         // Evict oldest files until down to 85% of budget
@@ -1121,6 +1149,7 @@ async fn main() {
     let _ = fs::create_dir_all(config.cache_dir.join("vcache_ofm"));
     let _ = fs::create_dir_all(config.cache_dir.join("radar"));
     let _ = fs::create_dir_all(config.cache_dir.join("gibs"));
+    let _ = fs::create_dir_all(config.cache_dir.join("sat_tiles"));
 
     let client = match reqwest::Client::builder()
         .user_agent("TERRA-MCTL-Relay/0.2 (+https://github.com/DraxCodes/terra-mctl)")
@@ -1171,6 +1200,14 @@ async fn main() {
 
     let init_routes = load_routes_disk_cache(&config.cache_dir);
     let init_wx = load_disk_global_weather(&config.cache_dir);
+    let init_air = load_disk_global_aircraft(&config.cache_dir).unwrap_or_else(|| GlobalAircraftSnapshot {
+        json_bytes: Arc::new(
+            br#"{"updated_unix":0,"source":"BOOTING","aircraft":[]}"#.to_vec(),
+        ),
+        count: 0,
+        source: "BOOTING".to_string(),
+        updated_unix: 0,
+    });
     let lightning = Arc::new(Mutex::new(VecDeque::with_capacity(LIGHTNING_MAX_STRIKES)));
     let state = AppState {
         started_at: Instant::now(),
@@ -1184,14 +1221,7 @@ async fn main() {
         aviation_db: Arc::new(RwLock::new(Arc::new(StaticAviationDb::default()))),
         routes_cache: Arc::new(RwLock::new(init_routes)),
         disk_cache_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        global_aircraft: Arc::new(RwLock::new(GlobalAircraftSnapshot {
-            json_bytes: Arc::new(
-                br#"{"updated_unix":0,"source":"BOOTING","aircraft":[]}"#.to_vec(),
-            ),
-            count: 0,
-            source: "BOOTING".to_string(),
-            updated_unix: 0,
-        })),
+        global_aircraft: Arc::new(RwLock::new(init_air)),
         global_satellites: Arc::new(RwLock::new(init_sats)),
         global_ships: Arc::new(RwLock::new(GlobalShipsState {
             ships: HashMap::with_capacity(4_000),
@@ -1215,17 +1245,22 @@ async fn main() {
             }
         });
     }
-    // Enforce hard 2.0 GiB cap on /data/cache so total server storage stays well below 250 GiB!
+    // Enforce hard 2.0 GiB cap on feed cache + 32.0 GiB cap on open satellite tiles (total well below 250 GiB!)
     {
         let st = state.clone();
         tokio::spawn(async move {
             loop {
                 let dir = st.cache_dir.clone();
-                if let Ok(bytes) =
-                    tokio::task::spawn_blocking(move || enforce_disk_cache_budget(&dir, MAX_DISK_CACHE_BYTES)).await
+                let sat_dir = dir.join("sat_tiles");
+                if let Ok((feed_b, sat_b)) = tokio::task::spawn_blocking(move || {
+                    let fb = enforce_disk_cache_budget(&dir, MAX_DISK_CACHE_BYTES, Some("sat_tiles"));
+                    let sb = enforce_disk_cache_budget(&sat_dir, MAX_SAT_CACHE_BYTES, None);
+                    (fb, sb)
+                })
+                .await
                 {
                     st.disk_cache_bytes
-                        .store(bytes, std::sync::atomic::Ordering::Relaxed);
+                        .store(feed_b + sat_b, std::sync::atomic::Ordering::Relaxed);
                 }
                 tokio::time::sleep(Duration::from_secs(3600)).await;
             }
@@ -1294,32 +1329,104 @@ async fn run_pmtiles_hot_watcher(state: AppState) {
     }
 }
 
-/// Continuously collects live global ADS-B aircraft from OpenSky (polite 60s cadence w/ 5m 429 cooldown)
-/// + rotating 20 global hubs (`adsb.lol` + `opendata.adsb.fi` fallback) + military & LADD,
-/// maintaining a merged 240s global airspace snapshot served at `/api/aircraft/global`.
+fn load_disk_global_aircraft(cache_dir: &Path) -> Option<GlobalAircraftSnapshot> {
+    let p = cache_dir.join("aircraft_global.json");
+    let bytes = fs::read(&p).ok()?;
+    let parsed: DiskGlobalAircraftSnapshot = serde_json::from_slice(&bytes).ok()?;
+    if parsed.aircraft.is_empty() {
+        return None;
+    }
+    Some(GlobalAircraftSnapshot {
+        count: parsed.aircraft.len(),
+        source: format!("DISK/{}", parsed.source),
+        updated_unix: parsed.updated_unix,
+        json_bytes: Arc::new(bytes),
+    })
+}
+
+async fn fetch_opensky_oauth_token(
+    client: &reqwest::Client,
+    client_id: &str,
+    client_secret: &str,
+) -> Option<(String, Instant)> {
+    let resp = client
+        .post("https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token")
+        .form(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+        ])
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Value = resp.json().await.ok()?;
+    let tok = v.get("access_token")?.as_str()?.to_string();
+    let exp = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(1800);
+    Some((tok, Instant::now() + Duration::from_secs(exp.saturating_sub(120).max(60))))
+}
+
+/// Continuously collects live global ADS-B aircraft from OpenSky (optional OAuth2 4k credits/day + `?extended=1`),
+/// global military/LADD/PIA slices (`adsb.lol` w/ optional `ADSBLOL_API_KEY` + `airplanes.live`/`adsb.fi` fallback),
+/// and 20 rotating global hubs pooled across `airplanes.live`, `opendata.adsb.fi` v3, `adsb.one`, and `adsb.lol`,
+/// maintaining a quality-fused, NVMe-backed global snapshot served at `/api/aircraft/global`.
 async fn run_global_aircraft_collector(state: AppState) {
-    let mut store: HashMap<String, RelayAircraftWire> = HashMap::with_capacity(12_000);
+    let mut store: HashMap<String, RelayAircraftWire> = HashMap::with_capacity(14_000);
+    if let Ok(bytes) = fs::read(state.cache_dir.join("aircraft_global.json")) {
+        if let Ok(disk) = serde_json::from_slice::<DiskGlobalAircraftSnapshot>(&bytes) {
+            for ac in disk.aircraft {
+                store.insert(ac.h.clone(), ac);
+            }
+        }
+    }
     let mut hub_idx: usize = 0;
     let mut opensky_cooldown_until = Instant::now();
     let mut last_opensky: Option<Instant> = None;
+    let opensky_cid = std::env::var("OPENSKY_CLIENT_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let opensky_secret = std::env::var("OPENSKY_CLIENT_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut opensky_token: Option<(String, Instant)> = None;
+    let adsblol_key = std::env::var("ADSBLOL_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
     loop {
         let now_inst = Instant::now();
         let now_unix = Utc::now().timestamp();
         let mut active_sources: Vec<&'static str> = Vec::new();
 
-        // 1. OpenSky global snapshot (polite 60s cadence, 5m backoff on 429)
+        // 1. OpenSky global snapshot (60s cadence with OAuth2, 90s anonymous, 5m backoff on 429)
+        let os_cadence = if opensky_cid.is_some() && opensky_secret.is_some() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(90)
+        };
         let poll_opensky = now_inst >= opensky_cooldown_until
-            && last_opensky.map_or(true, |t| t.elapsed() >= Duration::from_secs(60));
+            && last_opensky.map_or(true, |t| t.elapsed() >= os_cadence);
         if poll_opensky {
             last_opensky = Some(now_inst);
-            match state
+            if let (Some(ref cid), Some(ref csec)) = (&opensky_cid, &opensky_secret) {
+                let needs_tok = opensky_token
+                    .as_ref()
+                    .map_or(true, |(_, exp)| Instant::now() >= *exp);
+                if needs_tok {
+                    opensky_token = fetch_opensky_oauth_token(&state.client, cid, csec).await;
+                }
+            }
+            let mut req = state
                 .client
-                .get("https://opensky-network.org/api/states/all")
-                .timeout(Duration::from_secs(12))
-                .send()
-                .await
-            {
+                .get("https://opensky-network.org/api/states/all?extended=1")
+                .timeout(Duration::from_secs(12));
+            if let Some((ref tok, _)) = opensky_token {
+                req = req.bearer_auth(tok);
+            }
+            match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(body) = resp.text().await {
                         let parsed = parse_opensky_wire(&body, now_unix);
@@ -1333,25 +1440,31 @@ async fn run_global_aircraft_collector(state: AppState) {
                 }
                 Ok(resp) if resp.status().as_u16() == 429 => {
                     opensky_cooldown_until = Instant::now() + Duration::from_secs(300);
-                    eprintln!("[terra-relay] OpenSky 429; cooling down 5m (20 global hubs still active)");
+                    eprintln!("[terra-relay] OpenSky 429; cooling down 5m (multi-network hubs active)");
                 }
                 _ => {}
             }
         }
 
-        // 2. Military + LADD feeds
-        let (mil_r, ladd_r) = tokio::join!(
-            state
-                .client
-                .get("https://api.adsb.lol/v2/mil")
-                .timeout(Duration::from_secs(8))
-                .send(),
-            state
-                .client
-                .get("https://api.adsb.lol/v2/ladd")
-                .timeout(Duration::from_secs(8))
-                .send(),
-        );
+        // 2. Global Military + LADD + PIA slices (with optional adsblol key + airplanes.live/adsb.fi fallback)
+        let mut mil_req = state
+            .client
+            .get("https://api.adsb.lol/v2/mil")
+            .timeout(Duration::from_secs(8));
+        let mut ladd_req = state
+            .client
+            .get("https://api.adsb.lol/v2/ladd")
+            .timeout(Duration::from_secs(8));
+        let mut pia_req = state
+            .client
+            .get("https://api.adsb.lol/v2/pia")
+            .timeout(Duration::from_secs(8));
+        if let Some(ref key) = adsblol_key {
+            mil_req = mil_req.header("x-api-key", key);
+            ladd_req = ladd_req.header("x-api-key", key);
+            pia_req = pia_req.header("x-api-key", key);
+        }
+        let (mil_r, ladd_r, pia_r) = tokio::join!(mil_req.send(), ladd_req.send(), pia_req.send());
         let mut got_mil = false;
         if let Ok(resp) = mil_r {
             if resp.status().is_success() {
@@ -1368,78 +1481,27 @@ async fn run_global_aircraft_collector(state: AppState) {
             }
         }
         if !got_mil {
-            if let Ok(resp) = state
-                .client
-                .get("https://opendata.adsb.fi/api/v2/mil")
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(body) = resp.text().await {
-                        let parsed = parse_adsbv2_wire(&body, true, now_unix);
-                        if !parsed.is_empty() {
-                            active_sources.push("ADSB.FI-MIL");
-                            for ac in parsed {
-                                merge_wire_aircraft(&mut store, ac);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(resp) = ladd_r {
-            if resp.status().is_success() {
-                if let Ok(body) = resp.text().await {
-                    for ac in parse_adsbv2_wire(&body, false, now_unix) {
-                        merge_wire_aircraft(&mut store, ac);
-                    }
-                }
-            }
-        }
-
-        // 3. Sweep 5 global hubs per cycle (full 20-hub planet sweep every ~40 seconds!)
-        let mut any_lol = false;
-        let mut any_fi = false;
-        for step in 0..5 {
-            let (hlat, hlon) = GLOBAL_ADSB_HUBS[(hub_idx + step) % GLOBAL_ADSB_HUBS.len()];
-            let lol_url = format!("https://api.adsb.lol/v2/point/{hlat:.2}/{hlon:.2}/250");
-            let mut got_hub = false;
-            if let Ok(resp) = state
-                .client
-                .get(&lol_url)
-                .timeout(Duration::from_secs(7))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(body) = resp.text().await {
-                        let parsed = parse_adsbv2_wire(&body, false, now_unix);
-                        if !parsed.is_empty() {
-                            got_hub = true;
-                            any_lol = true;
-                            for ac in parsed {
-                                merge_wire_aircraft(&mut store, ac);
-                            }
-                        }
-                    }
-                }
-            }
-            if !got_hub {
-                let fi_url =
-                    format!("https://opendata.adsb.fi/api/v2/lat/{hlat:.2}/lon/{hlon:.2}/dist/250");
-                if let Ok(resp) = state
+            let (al_mil, fi_mil) = tokio::join!(
+                state
                     .client
-                    .get(&fi_url)
-                    .timeout(Duration::from_secs(7))
-                    .send()
-                    .await
-                {
+                    .get("https://api.airplanes.live/v2/mil")
+                    .timeout(Duration::from_secs(8))
+                    .send(),
+                state
+                    .client
+                    .get("https://opendata.adsb.fi/api/v2/mil")
+                    .timeout(Duration::from_secs(8))
+                    .send(),
+            );
+            for (res, tag) in [(al_mil, "AIRPLANES.LIVE-MIL"), (fi_mil, "ADSB.FI-MIL")] {
+                if let Ok(resp) = res {
                     if resp.status().is_success() {
                         if let Ok(body) = resp.text().await {
-                            let parsed = parse_adsbv2_wire(&body, false, now_unix);
+                            let parsed = parse_adsbv2_wire(&body, true, now_unix);
                             if !parsed.is_empty() {
-                                any_fi = true;
+                                if !active_sources.contains(&tag) {
+                                    active_sources.push(tag);
+                                }
                                 for ac in parsed {
                                     merge_wire_aircraft(&mut store, ac);
                                 }
@@ -1448,20 +1510,127 @@ async fn run_global_aircraft_collector(state: AppState) {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        for opt_r in [ladd_r, pia_r] {
+            if let Ok(resp) = opt_r {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.text().await {
+                        for ac in parse_adsbv2_wire(&body, false, now_unix) {
+                            merge_wire_aircraft(&mut store, ac);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Sweep 5 global hubs per cycle across airplanes.live, opendata.adsb.fi v3, and adsb.one
+        // in parallel pairs per step (stays strictly <= 1 req/s per provider while fusing all meshes!)
+        let mut any_al = false;
+        let mut any_fi = false;
+        let mut any_one = false;
+        for step in 0..5 {
+            let idx = (hub_idx + step) % GLOBAL_ADSB_HUBS.len();
+            let (hlat, hlon) = GLOBAL_ADSB_HUBS[idx];
+            let al_url = format!("https://api.airplanes.live/v2/point/{hlat:.2}/{hlon:.2}/250");
+            let fi_url = format!("https://opendata.adsb.fi/api/v3/lat/{hlat:.2}/lon/{hlon:.2}/dist/250");
+            let one_url = format!("https://api.adsb.one/v2/point/{hlat:.2}/{hlon:.2}/250");
+
+            // Query 2 complementary networks in parallel per hub, falling back to the 3rd if needed
+            let (r_a, r_b, tag_a, tag_b, fb_url, fb_tag) = match idx % 3 {
+                0 => (
+                    state.client.get(&al_url).timeout(Duration::from_secs(7)).send(),
+                    state.client.get(&fi_url).timeout(Duration::from_secs(7)).send(),
+                    "AIRPLANES.LIVE",
+                    "ADSB.FI",
+                    one_url,
+                    "ADSB.ONE",
+                ),
+                1 => (
+                    state.client.get(&fi_url).timeout(Duration::from_secs(7)).send(),
+                    state.client.get(&one_url).timeout(Duration::from_secs(7)).send(),
+                    "ADSB.FI",
+                    "ADSB.ONE",
+                    al_url,
+                    "AIRPLANES.LIVE",
+                ),
+                _ => (
+                    state.client.get(&al_url).timeout(Duration::from_secs(7)).send(),
+                    state.client.get(&one_url).timeout(Duration::from_secs(7)).send(),
+                    "AIRPLANES.LIVE",
+                    "ADSB.ONE",
+                    fi_url,
+                    "ADSB.FI",
+                ),
+            };
+
+            let (res_a, res_b) = tokio::join!(r_a, r_b);
+            let mut got_any = false;
+            for (res, tag) in [(res_a, tag_a), (res_b, tag_b)] {
+                if let Ok(resp) = res {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            let parsed = parse_adsbv2_wire(&body, false, now_unix);
+                            if !parsed.is_empty() {
+                                got_any = true;
+                                match tag {
+                                    "AIRPLANES.LIVE" => any_al = true,
+                                    "ADSB.FI" => any_fi = true,
+                                    _ => any_one = true,
+                                }
+                                for ac in parsed {
+                                    merge_wire_aircraft(&mut store, ac);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !got_any {
+                if let Ok(resp) = state
+                    .client
+                    .get(&fb_url)
+                    .timeout(Duration::from_secs(7))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            let parsed = parse_adsbv2_wire(&body, false, now_unix);
+                            if !parsed.is_empty() {
+                                match fb_tag {
+                                    "AIRPLANES.LIVE" => any_al = true,
+                                    "ADSB.FI" => any_fi = true,
+                                    _ => any_one = true,
+                                }
+                                for ac in parsed {
+                                    merge_wire_aircraft(&mut store, ac);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1150)).await;
         }
         hub_idx = hub_idx.wrapping_add(5);
 
-        if any_lol && !active_sources.contains(&"ADSB.LOL") {
-            active_sources.push("ADSB.LOL");
+        if any_al && !active_sources.contains(&"AIRPLANES.LIVE") {
+            active_sources.push("AIRPLANES.LIVE");
         }
         if any_fi && !active_sources.contains(&"ADSB.FI") {
             active_sources.push("ADSB.FI");
         }
+        if any_one && !active_sources.contains(&"ADSB.ONE") {
+            active_sources.push("ADSB.ONE");
+        }
 
-        // Retain active tracks up to 240 seconds across full 20-hub planet rotation
+        // Retain cruise tracks up to 240s; expire grounded/low-altitude tracks after 75s
         let cutoff = now_unix - 240;
-        store.retain(|_, ac| ac.ts >= cutoff);
+        let gnd_cutoff = now_unix - 75;
+        store.retain(|_, ac| {
+            let min_ts = if ac.g || ac.al < 600.0 { gnd_cutoff } else { cutoff };
+            ac.ts >= min_ts
+        });
 
         let source_str = if active_sources.is_empty() {
             "CACHED".to_string()
@@ -1475,6 +1644,7 @@ async fn run_global_aircraft_collector(state: AppState) {
             aircraft: list,
         };
         if let Ok(json_bytes) = serde_json::to_vec(&resp_obj) {
+            let _ = fs::write(state.cache_dir.join("aircraft_global.json"), &json_bytes);
             let mut snap = state.global_aircraft.write().await;
             snap.count = store.len();
             snap.source = source_str;
@@ -1482,7 +1652,54 @@ async fn run_global_aircraft_collector(state: AppState) {
             snap.json_bytes = Arc::new(json_bytes);
         }
 
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+}
+
+#[inline]
+fn wire_surface_distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let mean_lat = ((lat1 + lat2) * 0.5).to_radians();
+    let dlat_m = (lat2 - lat1) * 111_132.0;
+    let mut dlon = lon2 - lon1;
+    if dlon > 180.0 {
+        dlon -= 360.0;
+    } else if dlon < -180.0 {
+        dlon += 360.0;
+    }
+    let dlon_m = dlon * 111_320.0 * mean_lat.cos().abs().max(0.05);
+    dlat_m.hypot(dlon_m)
+}
+
+fn backfill_wire_metadata(dst: &mut RelayAircraftWire, src: &RelayAircraftWire) {
+    if src.m {
+        dst.m = true;
+    }
+    if dst.c.is_empty() && !src.c.is_empty() {
+        dst.c = src.c.clone();
+    }
+    if dst.r.is_empty() && !src.r.is_empty() {
+        dst.r = src.r.clone();
+    }
+    if dst.t.is_empty() && !src.t.is_empty() {
+        dst.t = src.t.clone();
+    }
+    if dst.o.is_empty() && !src.o.is_empty() {
+        dst.o = src.o.clone();
+    }
+    if dst.cat.is_empty() && !src.cat.is_empty() {
+        dst.cat = src.cat.clone();
+    }
+    if dst.sq.is_empty() && !src.sq.is_empty() {
+        dst.sq = src.sq.clone();
+    }
+    if dst.th.is_none() {
+        dst.th = src.th;
+    }
+    if dst.nh.is_none() {
+        dst.nh = src.nh;
+    }
+    if dst.na.is_none() {
+        dst.na = src.na;
     }
 }
 
@@ -1490,24 +1707,57 @@ fn merge_wire_aircraft(store: &mut HashMap<String, RelayAircraftWire>, mut incom
     if incoming.h.is_empty() {
         return;
     }
-    if let Some(prev) = store.get(&incoming.h) {
-        if prev.m {
-            incoming.m = true;
-        }
-        if incoming.r.is_empty() && !prev.r.is_empty() {
-            incoming.r = prev.r.clone();
-        }
-        if incoming.t.is_empty() && !prev.t.is_empty() {
-            incoming.t = prev.t.clone();
-        }
-        if incoming.o.is_empty() && !prev.o.is_empty() {
-            incoming.o = prev.o.clone();
-        }
-        if incoming.cat.is_empty() && !prev.cat.is_empty() {
-            incoming.cat = prev.cat.clone();
+    let Some(prev) = store.get_mut(&incoming.h) else {
+        store.insert(incoming.h.clone(), incoming);
+        return;
+    };
+
+    let dt = (incoming.ts - prev.ts) as f64;
+    // Reject MLAT / lower-tier kinematic teleport spikes against high-tier ADS-B fixes
+    if dt > 0.5 && incoming.qt <= 2 && prev.qt >= 3 {
+        let jump_m = wire_surface_distance_m(prev.la, prev.lo, incoming.la, incoming.lo);
+        let max_v = prev.v.max(incoming.v).max(120.0);
+        if (jump_m / dt) > (max_v * 1.7 + 85.0).max(380.0) {
+            backfill_wire_metadata(prev, &incoming);
+            return;
         }
     }
-    store.insert(incoming.h.clone(), incoming);
+
+    let accept = if incoming.qt > prev.qt {
+        dt >= -2.0
+    } else if incoming.qt == prev.qt {
+        dt > 0.0 || (dt >= -1.0 && incoming.np >= prev.np.saturating_add(2))
+    } else {
+        dt > 6.0
+    };
+
+    if accept {
+        backfill_wire_metadata(&mut incoming, prev);
+        *prev = incoming;
+    } else {
+        backfill_wire_metadata(prev, &incoming);
+    }
+}
+
+fn is_non_aircraft_emitter_wire(
+    adsb_type: &str,
+    aircraft_type: &str,
+    registration: &str,
+    emitter_category: &str,
+) -> bool {
+    if adsb_type.eq_ignore_ascii_case("adsb_icao_nt") {
+        return true;
+    }
+    let t = aircraft_type.trim().to_ascii_uppercase();
+    if matches!(t.as_str(), "TWR" | "GND" | "GRND" | "SERV" | "VEH") {
+        return true;
+    }
+    let r = registration.trim().to_ascii_uppercase();
+    if matches!(r.as_str(), "TWR" | "GND") {
+        return true;
+    }
+    let cat = emitter_category.trim().to_ascii_uppercase();
+    cat.starts_with('C') || cat == "B7"
 }
 
 fn parse_opensky_wire(json: &str, now_unix: i64) -> Vec<RelayAircraftWire> {
@@ -1523,17 +1773,33 @@ fn parse_opensky_wire(json: &str, now_unix: i64) -> Vec<RelayAircraftWire> {
         if arr.len() < 14 {
             continue;
         }
+        if let Some(cat) = arr.get(17).and_then(|v| v.as_u64()) {
+            if cat >= 16 {
+                continue;
+            }
+        }
         let Some(lon) = arr[5].as_f64() else { continue };
         let Some(lat) = arr[6].as_f64() else { continue };
         if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
             continue;
         }
+        let pos_unix = arr[3]
+            .as_i64()
+            .or_else(|| arr[4].as_i64())
+            .unwrap_or(now_unix);
+        if now_unix - pos_unix > 90 {
+            continue;
+        }
         let on_ground = arr[8].as_bool().unwrap_or(false);
-        let alt_m = arr[13]
-            .as_f64()
-            .or_else(|| arr[7].as_f64())
-            .unwrap_or(if on_ground { 50.0 } else { 9500.0 })
-            .max(50.0);
+        let alt_m = if on_ground {
+            0.0
+        } else {
+            arr[13]
+                .as_f64()
+                .or_else(|| arr[7].as_f64())
+                .unwrap_or(9500.0)
+                .max(0.0)
+        };
         let icao24 = arr[0].as_str().unwrap_or("").trim().to_ascii_uppercase();
         if icao24.is_empty() {
             continue;
@@ -1555,7 +1821,14 @@ fn parse_opensky_wire(json: &str, now_unix: i64) -> Vec<RelayAircraftWire> {
             vr: arr[11].as_f64().unwrap_or(0.0),
             sq: arr.get(14).and_then(|v| v.as_str()).unwrap_or("").to_string(),
             g: on_ground,
-            ts: now_unix,
+            ts: pos_unix.clamp(now_unix - 90, now_unix),
+            tr: 0.0,
+            rl: 0.0,
+            th: None,
+            nh: None,
+            na: None,
+            qt: if arr.get(16).and_then(|v| v.as_u64()) == Some(2) { 2 } else { 3 },
+            np: 8,
         });
     }
     out
@@ -1588,35 +1861,109 @@ fn parse_adsbv2_wire(json: &str, force_mil: bool, now_unix: i64) -> Vec<RelayAir
         if icao24.is_empty() {
             continue;
         }
-        let alt_val = ac.get("alt_geom").or_else(|| ac.get("alt_baro"));
-        let on_ground = alt_val
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("ground"));
-        let alt_m = if on_ground {
-            50.0
-        } else {
-            (alt_val.and_then(|v| v.as_f64()).unwrap_or(0.0) * 0.3048).max(100.0)
-        };
-        let db_flags = ac.get("dbFlags").and_then(|v| v.as_u64()).unwrap_or(0);
+        let adsb_type = ac.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let r = ac.get("r").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let t = ac
             .get("t")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim()
             .to_ascii_uppercase();
+        let cat = ac.get("category").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if is_non_aircraft_emitter_wire(adsb_type, &t, &r, &cat) {
+            continue;
+        }
+        let seen_pos = ac
+            .get("seen_pos")
+            .or_else(|| ac.get("seen"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if seen_pos > 90.0 {
+            continue;
+        }
+        let alt_baro = ac.get("alt_baro");
+        let alt_geom = ac.get("alt_geom");
+        let on_ground = alt_baro
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("ground"))
+            || alt_geom
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("ground"));
+        let alt_ft = if let Some(g_ft) = alt_geom.and_then(|v| v.as_f64()) {
+            g_ft
+        } else if let Some(b_ft) = alt_baro.and_then(|v| v.as_f64()) {
+            if b_ft < 18_000.0 {
+                if let Some(qnh) = ac.get("nav_qnh").and_then(|v| v.as_f64()) {
+                    if (900.0..=1080.0).contains(&qnh) {
+                        b_ft + (qnh - 1013.25) * 27.3
+                    } else {
+                        b_ft
+                    }
+                } else {
+                    b_ft
+                }
+            } else {
+                b_ft
+            }
+        } else {
+            0.0
+        };
+        let alt_m = if on_ground {
+            0.0
+        } else {
+            (alt_ft * 0.3048).max(0.0)
+        };
+        let db_flags = ac.get("dbFlags").and_then(|v| v.as_u64()).unwrap_or(0);
         let o = ac
             .get("ownOp")
             .or_else(|| ac.get("desc"))
             .and_then(|v| v.as_str())
             .unwrap_or(&t)
             .to_string();
+        let v_mps = ac.get("gs").and_then(|v| v.as_f64()).unwrap_or(0.0) * 0.514_444;
+        let th = ac.get("true_heading").and_then(|v| v.as_f64());
+        let hd = ac
+            .get("track")
+            .and_then(|v| v.as_f64())
+            .or(th)
+            .or_else(|| ac.get("mag_heading").and_then(|v| v.as_f64()))
+            .unwrap_or(0.0);
+        let rl = ac.get("roll").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let tas_mps = ac
+            .get("tas")
+            .and_then(|v| v.as_f64())
+            .map(|kt| kt * 0.514_444)
+            .unwrap_or(v_mps);
+        let tr = ac
+            .get("track_rate")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| {
+                if rl.abs() > 1.0 && tas_mps > 25.0 {
+                    (9.80665 * rl.to_radians().tan() / tas_mps).to_degrees()
+                } else {
+                    0.0
+                }
+            });
+        let nh = ac.get("nav_heading").and_then(|v| v.as_f64());
+        let na = ac
+            .get("nav_altitude_mcp")
+            .or_else(|| ac.get("nav_altitude_fms"))
+            .and_then(|v| v.as_f64())
+            .map(|ft| (ft * 0.3048).clamp(0.0, 22_000.0));
+        let qt = match adsb_type.trim().to_ascii_lowercase().as_str() {
+            "adsb_icao" | "adsb_other" => 4,
+            "adsr_icao" | "tisb_icao" | "adsr_other" => 3,
+            "mlat" => 2,
+            _ => 1,
+        };
+        let np = ac.get("nac_p").and_then(|v| v.as_u64()).unwrap_or(8).min(11) as u8;
         out.push(RelayAircraftWire {
             h: icao24,
             c: ac.get("flight").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
-            r: ac.get("r").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+            r,
             t,
             o,
-            cat: ac.get("category").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+            cat,
             em: ac
                 .get("emergency")
                 .and_then(|v| v.as_str())
@@ -1627,12 +1974,8 @@ fn parse_adsbv2_wire(json: &str, force_mil: bool, now_unix: i64) -> Vec<RelayAir
             la: lat,
             lo: lon,
             al: alt_m,
-            v: ac.get("gs").and_then(|v| v.as_f64()).unwrap_or(0.0) * 0.514_444,
-            hd: ac
-                .get("track")
-                .or_else(|| ac.get("true_heading"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
+            v: v_mps,
+            hd,
             vr: ac
                 .get("geom_rate")
                 .or_else(|| ac.get("baro_rate"))
@@ -1641,7 +1984,14 @@ fn parse_adsbv2_wire(json: &str, force_mil: bool, now_unix: i64) -> Vec<RelayAir
                 * 0.005_08,
             sq: ac.get("squawk").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             g: on_ground,
-            ts: now_unix,
+            ts: now_unix - seen_pos.clamp(0.0, 90.0).round() as i64,
+            tr,
+            rl,
+            th,
+            nh,
+            na,
+            qt,
+            np,
         });
     }
     out
@@ -2367,6 +2717,11 @@ async fn handle_single_request(
         return handle_aircraft_enrich(stream, state, query, accept_gzip).await;
     }
 
+    // Multi-source quality-fused viewport point query (airplanes.live + opendata.adsb.fi v3 + adsb.one fallback)
+    if path == "/api/aircraft/point" {
+        return handle_aircraft_point(stream, state, query, accept_gzip).await;
+    }
+
     // Unified 24/7 Active Global AIS Ships Snapshot (instant RAM hit!)
     if path == "/api/ships/global" {
         let guard = state.global_ships.read().await;
@@ -2440,6 +2795,11 @@ async fn handle_single_request(
                 .await
             }
         };
+    }
+
+    // NVMe-cached Open Satellite Imagery Tiles (`/api/sat/{layer}/{z}/{x}/{y}`, NASA GIBS + EOX Sentinel-2 + USGS/IGN/Swisstopo)
+    if let Some(rest) = path.strip_prefix("/api/sat/") {
+        return handle_sat_tile(&stream, &state, rest).await;
     }
 
     // NVMe-cached RainViewer Doppler Radar & NASA GIBS Satellite PNG tiles
@@ -2979,6 +3339,14 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
         "/api/aircraft/adsblol-ladd" => Ok(UpstreamSpec {
             cache_key: "aircraft:adsblol-ladd".into(),
             url: "https://api.adsb.lol/v2/ladd".into(),
+            ttl: TTL_ADSBLOL,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/aircraft/adsblol-pia" => Ok(UpstreamSpec {
+            cache_key: "aircraft:adsblol-pia".into(),
+            url: "https://api.adsb.lol/v2/pia".into(),
             ttl: TTL_ADSBLOL,
             content_type: "application/json; charset=utf-8",
             extra_headers: vec![("Accept", "application/json")],
@@ -3718,6 +4086,130 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
     }
 }
 
+async fn handle_aircraft_point(
+    stream: &TcpStream,
+    state: &AppState,
+    query: &str,
+    accept_gzip: bool,
+) -> Result<(), String> {
+    let params = parse_query_params(query);
+    let Some(lat) = params.get("lat").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && (-90.0..=90.0).contains(v)) else {
+        return send_json_error(stream, 400, "Bad Request", "Missing or invalid 'lat'").await;
+    };
+    let Some(lon) = params.get("lon").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && (-180.0..=180.0).contains(v)) else {
+        return send_json_error(stream, 400, "Bad Request", "Missing or invalid 'lon'").await;
+    };
+    let dist = params
+        .get("dist")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(250.0)
+        .clamp(10.0, 250.0);
+
+    // Tighter 5s RAM cache for close-zoom airport queries (<=90 NM), 12s for regional 250 NM
+    let ttl = if dist <= 90.0 {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(12)
+    };
+    let cache_key = format!("aircraft:pt:{:.1}:{:.1}:{:.0}", lat, lon, dist);
+    {
+        let cache = state.cache.read().await;
+        if let Some(entry) = cache.get(&cache_key) {
+            if entry.is_fresh() {
+                return send_response(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    Some("HIT"),
+                    &[],
+                    accept_gzip,
+                    entry.body.as_slice(),
+                )
+                .await;
+            }
+        }
+    }
+
+    let now_unix = Utc::now().timestamp();
+    let al_url = format!("https://api.airplanes.live/v2/point/{lat:.2}/{lon:.2}/{dist:.0}");
+    let fi_url = format!("https://opendata.adsb.fi/api/v3/lat/{lat:.2}/lon/{lon:.2}/dist/{dist:.0}");
+    let (al_res, fi_res) = tokio::join!(
+        state.client.get(&al_url).timeout(Duration::from_secs(6)).send(),
+        state.client.get(&fi_url).timeout(Duration::from_secs(6)).send(),
+    );
+
+    let mut merged: HashMap<String, RelayAircraftWire> = HashMap::with_capacity(512);
+    let mut srcs: Vec<&'static str> = Vec::new();
+    for (res, tag) in [(al_res, "AIRPLANES.LIVE"), (fi_res, "ADSB.FI")] {
+        if let Ok(resp) = res {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    let parsed = parse_adsbv2_wire(&body, false, now_unix);
+                    if !parsed.is_empty() {
+                        srcs.push(tag);
+                        for ac in parsed {
+                            merge_wire_aircraft(&mut merged, ac);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if merged.is_empty() {
+        let one_url = format!("https://api.adsb.one/v2/point/{lat:.2}/{lon:.2}/{dist:.0}");
+        if let Ok(resp) = state.client.get(&one_url).timeout(Duration::from_secs(6)).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    let parsed = parse_adsbv2_wire(&body, false, now_unix);
+                    if !parsed.is_empty() {
+                        srcs.push("ADSB.ONE");
+                        for ac in parsed {
+                            merge_wire_aircraft(&mut merged, ac);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let source_str = if srcs.is_empty() {
+        "EMPTY".to_string()
+    } else {
+        srcs.join("+")
+    };
+    let list: Vec<&RelayAircraftWire> = merged.values().collect();
+    let resp_obj = RelayGlobalAircraftResponse {
+        updated_unix: now_unix,
+        source: &source_str,
+        aircraft: list,
+    };
+    let bytes = serde_json::to_vec(&resp_obj).unwrap_or_else(|_| b"{}".to_vec());
+    if !merged.is_empty() {
+        let mut cache = state.cache.write().await;
+        cache.insert(
+            cache_key,
+            CacheEntry {
+                body: Arc::new(bytes.clone()),
+                content_type: Arc::new("application/json; charset=utf-8".to_string()),
+                fetched_at: Instant::now(),
+                ttl,
+            },
+        );
+    }
+    send_response(
+        stream,
+        200,
+        "OK",
+        "application/json; charset=utf-8",
+        Some("MISS"),
+        &[("X-Terra-Source", source_str.as_str())],
+        accept_gzip,
+        &bytes,
+    )
+    .await
+}
+
 async fn handle_aircraft_enrich(
     stream: &TcpStream,
     state: &AppState,
@@ -3809,12 +4301,13 @@ async fn handle_aircraft_enrich(
             source_parts.push("ROUTE-CACHE");
             Some(cr)
         } else {
-            let url = format!("https://hexdb.io/api/v1/route/icao/{callsign}");
             let mut found: Option<CachedRoute> = None;
+            // 1) Try HexDB route lookup
+            let url = format!("https://hexdb.io/api/v1/route/icao/{callsign}");
             if let Ok(resp) = state
                 .client
                 .get(&url)
-                .timeout(Duration::from_secs(6))
+                .timeout(Duration::from_secs(5))
                 .send()
                 .await
             {
@@ -3825,6 +4318,7 @@ async fn handle_aircraft_enrich(
                             let orig = parts.next().unwrap_or("").trim().to_ascii_uppercase();
                             let dest = parts.next_back().unwrap_or("").trim().to_ascii_uppercase();
                             if orig.len() >= 3 && dest.len() >= 3 && orig != dest {
+                                source_parts.push("HEXDB-ROUTE");
                                 found = Some(CachedRoute {
                                     origin_icao: orig,
                                     dest_icao: dest,
@@ -3836,8 +4330,57 @@ async fn handle_aircraft_enrich(
                     }
                 }
             }
+            // 2) Fallback to adsbdb.com (rich commercial route + airframe DB, keyless <512 req/min!)
+            if found.is_none() {
+                let db_url = format!("https://api.adsbdb.com/v0/aircraft/{icao24}?callsign={callsign}");
+                if let Ok(resp) = state
+                    .client
+                    .get(&db_url)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(v) = resp.json::<Value>().await {
+                            if let Some(r) = v.get("response") {
+                                if payload.model.is_empty() {
+                                    if let Some(ac) = r.get("aircraft") {
+                                        if let Some(s) = ac.get("registration").and_then(|x| x.as_str()) {
+                                            if payload.registration.is_empty() { payload.registration = s.trim().to_string(); }
+                                        }
+                                        if let Some(s) = ac.get("manufacturer").and_then(|x| x.as_str()) {
+                                            if payload.manufacturer.is_empty() { payload.manufacturer = s.trim().to_string(); }
+                                        }
+                                        if let Some(s) = ac.get("type").and_then(|x| x.as_str()) {
+                                            payload.model = s.trim().to_string();
+                                        }
+                                        if let Some(s) = ac.get("icao_type").and_then(|x| x.as_str()) {
+                                            if payload.icao_type.is_empty() { payload.icao_type = s.trim().to_ascii_uppercase(); }
+                                        }
+                                        if let Some(s) = ac.get("registered_owner").and_then(|x| x.as_str()) {
+                                            if payload.owner_operator.is_empty() { payload.owner_operator = s.trim().to_string(); }
+                                        }
+                                    }
+                                }
+                                if let Some(fr) = r.get("flightroute") {
+                                    let orig = fr.get("origin").and_then(|o| o.get("icao_code")).and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+                                    let dest = fr.get("destination").and_then(|d| d.get("icao_code")).and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+                                    if orig.len() >= 3 && dest.len() >= 3 && orig != dest {
+                                        source_parts.push("ADSBDB-ROUTE");
+                                        found = Some(CachedRoute {
+                                            origin_icao: orig.clone(),
+                                            dest_icao: dest.clone(),
+                                            route_str: format!("{orig}-{dest}"),
+                                            fetched_unix: now_unix,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(ref cr) = found {
-                source_parts.push("HEXDB-ROUTE");
                 let mut guard = state.routes_cache.write().await;
                 guard.insert(callsign.clone(), cr.clone());
                 if guard.len() > 20_000 {
@@ -4346,6 +4889,144 @@ async fn handle_rainviewer_tile(
         },
         Ok(resp) => send_json_error(stream, resp.status().as_u16(), "Upstream Error", "RainViewer tile unavailable").await,
         Err(e) => send_json_error(stream, 502, "Bad Gateway", &format!("RV err: {e}")).await,
+    }
+}
+
+async fn handle_sat_tile(
+    stream: &TcpStream,
+    state: &AppState,
+    rest: &str,
+) -> Result<(), String> {
+    // Expected: `{layer}/{z}/{x}/{y}` (optional `.jpg`/`.jpeg` suffix on y)
+    let mut parts = rest.split('/');
+    let layer = parts.next().unwrap_or("");
+    let z: u32 = match parts.next().and_then(|s| s.parse().ok()) {
+        Some(v) if v <= 16 => v,
+        _ => return send_json_error(stream, 400, "Bad Request", "Invalid satellite tile zoom").await,
+    };
+    let max_coord = 1u32 << z;
+    let x: u32 = match parts.next().and_then(|s| s.parse().ok()) {
+        Some(v) if v < max_coord => v,
+        _ => return send_json_error(stream, 400, "Bad Request", "Invalid satellite tile x").await,
+    };
+    let y_raw = parts.next().unwrap_or("");
+    let y_str = y_raw
+        .strip_suffix(".jpg")
+        .or_else(|| y_raw.strip_suffix(".jpeg"))
+        .unwrap_or(y_raw);
+    let y: u32 = match y_str.parse() {
+        Ok(v) if v < max_coord => v,
+        _ => return send_json_error(stream, 400, "Bad Request", "Invalid satellite tile y").await,
+    };
+
+    // Convert tile center to (lat, lon) for regional open-ortho auto-routing at z14..z16
+    let n = max_coord as f64;
+    let lon_deg = ((x as f64 + 0.5) / n) * 360.0 - 180.0;
+    let lat_rad = (std::f64::consts::PI * (1.0 - 2.0 * (y as f64 + 0.5) / n)).sinh().atan();
+    let lat_deg = lat_rad.to_degrees();
+
+    let resolved_layer = match layer {
+        "auto" => {
+            if z <= 4 {
+                "gibs"
+            } else if z <= 13 {
+                "s2"
+            } else if (24.0..=50.0).contains(&lat_deg) && (-125.5..=-66.5).contains(&lon_deg) {
+                "usgs"
+            } else if (45.8..=47.85).contains(&lat_deg) && (5.95..=10.55).contains(&lon_deg) {
+                "swisstopo"
+            } else if (41.3..=51.15).contains(&lat_deg) && (-5.2..=9.6).contains(&lon_deg) {
+                "ign"
+            } else if z == 14 {
+                "s2"
+            } else {
+                return send_json_error(stream, 404, "Not Found", "No open high-res ortho for tile").await;
+            }
+        }
+        "gibs" | "s2" | "usgs" | "ign" | "swisstopo" => layer,
+        _ => return send_json_error(stream, 400, "Bad Request", "Unsupported satellite layer").await,
+    };
+
+    let (url, attr) = match resolved_layer {
+        "gibs" => (
+            format!(
+                "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_NextGeneration/default/GoogleMapsCompatible_Level8/{z}/{y}/{x}.jpeg"
+            ),
+            "NASA Earth Observatory / GIBS",
+        ),
+        "s2" => (
+            format!(
+                "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg"
+            ),
+            "EOxCloudless 2025 (Copernicus Sentinel-2)",
+        ),
+        "usgs" => (
+            format!(
+                "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}"
+            ),
+            "USGS The National Map / NAIP",
+        ),
+        "swisstopo" => (
+            format!(
+                "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/3857/{z}/{x}/{y}.jpeg"
+            ),
+            "swisstopo SWISSIMAGE",
+        ),
+        "ign" => (
+            format!(
+                "https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=ORTHOIMAGERY.ORTHOPHOTOS&STYLE=normal&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/jpeg"
+            ),
+            "IGN Geoplateforme",
+        ),
+        _ => unreachable!(),
+    };
+
+    let tile_dir = state.cache_dir.join("sat_tiles").join(resolved_layer).join(z.to_string()).join(x.to_string());
+    let disk_file = tile_dir.join(format!("{y}.jpg"));
+    if let Ok(bytes) = fs::read(&disk_file) {
+        if bytes.len() > 200 {
+            return send_response(
+                stream,
+                200,
+                "OK",
+                "image/jpeg",
+                Some("HIT-DISK"),
+                &[
+                    ("Cache-Control", "public, max-age=2592000, immutable"),
+                    ("X-Terra-Attribution", attr),
+                ],
+                false,
+                &bytes,
+            )
+            .await;
+        }
+    }
+
+    match state.client.get(&url).timeout(Duration::from_secs(10)).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) if bytes.len() > 200 => {
+                let raw = bytes.to_vec();
+                let _ = fs::create_dir_all(&tile_dir);
+                let _ = fs::write(&disk_file, &raw);
+                send_response(
+                    stream,
+                    200,
+                    "OK",
+                    "image/jpeg",
+                    Some("MISS-CACHED"),
+                    &[
+                        ("Cache-Control", "public, max-age=2592000, immutable"),
+                        ("X-Terra-Attribution", attr),
+                    ],
+                    false,
+                    &raw,
+                )
+                .await
+            }
+            _ => send_json_error(stream, 404, "Not Found", "Empty satellite tile").await,
+        },
+        Ok(resp) => send_json_error(stream, resp.status().as_u16(), "Upstream Error", "Satellite tile unavailable").await,
+        Err(e) => send_json_error(stream, 502, "Bad Gateway", &format!("Sat tile err: {e}")).await,
     }
 }
 

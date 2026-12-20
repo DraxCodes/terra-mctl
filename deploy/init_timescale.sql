@@ -49,3 +49,27 @@ CREATE TABLE IF NOT EXISTS track_points (
 SELECT create_hypertable('track_points', 'ts', if_not_exists => TRUE);
 CREATE INDEX IF NOT EXISTS idx_track_points_domain_entity ON track_points (domain, entity_id, ts DESC);
 SELECT add_retention_policy('track_points', INTERVAL '14 days', if_not_exists => TRUE);
+
+-- 5. Shared aircraft callsign -> route cache (12h+ flight legs, synced with terra-relay NVMe cache)
+CREATE TABLE IF NOT EXISTS aircraft_routes (
+    callsign    TEXT PRIMARY KEY,
+    origin_icao TEXT NOT NULL,
+    dest_icao   TEXT NOT NULL,
+    route_str   TEXT NOT NULL,
+    source_name TEXT NOT NULL,
+    fetched_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_aircraft_routes_fetched ON aircraft_routes (fetched_at DESC);
+
+-- 6. Satellite & DEM tile cache index metadata (raw JPEGs/PNGs live on NVMe; DB tracks LRU/hits)
+CREATE TABLE IF NOT EXISTS tile_cache_index (
+    layer       TEXT NOT NULL,
+    z           SMALLINT NOT NULL,
+    x           INTEGER NOT NULL,
+    y           INTEGER NOT NULL,
+    byte_size   INTEGER NOT NULL,
+    hit_count   INTEGER NOT NULL DEFAULT 1,
+    last_hit_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (layer, z, x, y)
+);
+CREATE INDEX IF NOT EXISTS idx_tile_cache_lru ON tile_cache_index (layer, last_hit_at ASC);

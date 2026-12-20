@@ -2,6 +2,8 @@
 //! live breadcrumb flight trails, military vs. civil classification,
 //! HexDB public aircraft/route/airport enrichment, and ICAO type capacity lookup.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,6 +21,22 @@ pub struct CachedAirport {
     pub label: String,
     pub lat_deg: f64,
     pub lon_deg: f64,
+}
+
+/// Evaluated real-time aircraft state for 60fps globe rendering, picking, and Cockpit/Chase cameras.
+#[derive(Debug, Clone, Copy)]
+pub struct AircraftKinematics {
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub alt_m: f64,
+    /// Ground track / movement direction (deg clockwise from True North)
+    pub track_deg: f64,
+    /// Fuselage nose heading (prefers true_heading when available to show crosswind crabbing)
+    pub fuselage_heading_deg: f64,
+    /// Estimated pitch angle in degrees (+nose up, -nose down)
+    pub pitch_deg: f64,
+    /// Estimated bank / roll angle in degrees (+right wing down)
+    pub roll_deg: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +61,25 @@ pub struct Aircraft {
     pub source: &'static str,
     /// Recent recorded live track points `(lat_deg, lon_deg, alt_m)` for selected flight path rendering
     pub trail: Vec<(f64, f64, f64)>,
+    /// Turn rate in deg/sec (from `track_rate`, or derived from bank `roll` & speed)
+    pub track_rate_dps: f64,
+    /// Bank angle in degrees (+right wing down) from ADS-B EHS `roll`
+    pub roll_deg: f64,
+    /// True fuselage heading (deg) when distinct from ground track (crosswind crabbing)
+    pub true_heading_deg: Option<f64>,
+    /// Autopilot selected heading (deg) for clamping turn prediction
+    pub nav_heading_deg: Option<f64>,
+    /// Autopilot MCP target altitude (meters) for clamping climb/descent extrapolation
+    pub nav_altitude_m: Option<f64>,
+    /// Source quality tier: 4=adsb_icao, 3=adsr/tisb_icao, 2=mlat, 1=other/adsc
+    pub source_tier: u8,
+    /// DO-260B horizontal navigation accuracy category (0..11)
+    pub nac_p: u8,
+    /// Exponentially-damped visual residual offset from previous displayed position (eliminates poll snap-jumps!)
+    pub blend_offset_lat: f64,
+    pub blend_offset_lon: f64,
+    pub blend_offset_alt_m: f64,
+    pub blend_start_utc: DateTime<Utc>,
 }
 
 /// On-demand public enrichment for a selected aircraft (HexDB aircraft + route + airports),
@@ -103,37 +140,244 @@ pub struct AircraftTypeSpec {
     pub is_military: bool,
 }
 
+#[inline]
+fn shortest_angle_diff_deg(from_deg: f64, to_deg: f64) -> f64 {
+    ((to_deg - from_deg + 540.0).rem_euclid(360.0)) - 180.0
+}
+
+#[inline]
+fn approx_surface_distance_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let mean_lat = ((lat1 + lat2) * 0.5).to_radians();
+    let dlat_m = (lat2 - lat1) * 111_132.0;
+    let mut dlon = lon2 - lon1;
+    if dlon > 180.0 {
+        dlon -= 360.0;
+    } else if dlon < -180.0 {
+        dlon += 360.0;
+    }
+    let dlon_m = dlon * 111_320.0 * mean_lat.cos().abs().max(0.05);
+    dlat_m.hypot(dlon_m)
+}
+
+/// Map `readsb` v2 `"type"` string to a numeric source-quality tier for multi-source fusion.
+#[inline]
+pub fn adsb_source_tier(adsb_type: &str) -> u8 {
+    match adsb_type.trim().to_ascii_lowercase().as_str() {
+        "adsb_icao" | "adsb_other" => 4,
+        "adsr_icao" | "tisb_icao" | "adsr_other" => 3,
+        "mlat" => 2,
+        _ => 1,
+    }
+}
+
 impl Aircraft {
-    /// Current dead-reckoned position `(lat_deg, lon_deg, alt_m)` at `now`.
-    pub fn current_position(&self, now: DateTime<Utc>) -> (f64, f64, f64) {
+    /// Raw extrapolated kinematics `(lat, lon, alt, track, fuselage_hdg, pitch, roll)` WITHOUT
+    /// residual visual blend offset (used internally when computing poll-transition blends).
+    fn raw_kinematics(&self, now: DateTime<Utc>) -> AircraftKinematics {
         if self.on_ground {
-            return (self.lat_deg, self.lon_deg, self.alt_m.max(50.0));
+            let fuse_hdg = self.true_heading_deg.unwrap_or(self.heading_deg);
+            return AircraftKinematics {
+                lat_deg: self.lat_deg,
+                lon_deg: self.lon_deg,
+                alt_m: 0.0,
+                track_deg: self.heading_deg,
+                fuselage_heading_deg: fuse_hdg,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+            };
         }
         let dt = (now - self.updated_utc).num_milliseconds() as f64 / 1000.0;
-        let dt_clamped = dt.clamp(0.0, 90.0);
-        let (lat, lon) = dead_reckon(
-            self.lat_deg,
-            self.lon_deg,
-            self.velocity_mps,
-            self.heading_deg,
-            dt_clamped,
-        );
-        let alt = (self.alt_m + self.vertical_rate_mps * dt_clamped).clamp(100.0, 22_000.0);
-        (lat, lon, alt)
+        // Phase-aware dead-reckoning cap: never overshoot runways/turns during landing or low-level maneuvering!
+        let mut max_dt: f64 = if self.alt_m < 1_000.0 || self.velocity_mps < 60.0 {
+            12.0
+        } else if self.alt_m < 3_000.0 {
+            25.0
+        } else {
+            45.0
+        };
+        if self.vertical_rate_mps < -0.5 && self.alt_m > 0.0 {
+            let time_to_ground = self.alt_m / (-self.vertical_rate_mps);
+            max_dt = max_dt.min(time_to_ground);
+        }
+        let dt_clamped = dt.clamp(0.0, max_dt.max(0.0));
+
+        // Curved constant-turn-rate integration (with exponential decay & nav_heading clamp!)
+        let mut lat = self.lat_deg;
+        let mut lon = self.lon_deg;
+        let mut hdg = self.heading_deg;
+        let omega0 = self.track_rate_dps.clamp(-8.0, 8.0);
+        let eff_roll = if self.roll_deg.abs() > 0.25 {
+            self.roll_deg.clamp(-45.0, 45.0)
+        } else if omega0.abs() > 0.1 && self.velocity_mps > 25.0 {
+            (omega0.to_radians() * self.velocity_mps / 9.80665)
+                .atan()
+                .to_degrees()
+                .clamp(-35.0, 35.0)
+        } else {
+            0.0
+        };
+
+        let mut cur_roll = eff_roll;
+        if omega0.abs() > 0.05 && dt_clamped > 0.05 && self.velocity_mps > 5.0 {
+            // 4-step RK2/midpoint curved arc with tau = 10s exponential turn-rate decay
+            let substeps = 4usize;
+            let h_step = dt_clamped / substeps as f64;
+            let mut t_acc = 0.0;
+            for _ in 0..substeps {
+                let t_mid = t_acc + h_step * 0.5;
+                let decay = (-t_mid / 10.0).exp();
+                let mut d_hdg = omega0 * decay * h_step;
+                // If autopilot nav_heading is set and we're turning toward it, roll out cleanly on target!
+                if let Some(target_hdg) = self.nav_heading_deg {
+                    let rem = shortest_angle_diff_deg(hdg, target_hdg);
+                    if rem.signum() == d_hdg.signum() && d_hdg.abs() > rem.abs() {
+                        d_hdg = rem;
+                    }
+                }
+                let mid_hdg = (hdg + d_hdg * 0.5).rem_euclid(360.0);
+                let (nlat, nlon) = dead_reckon(lat, lon, self.velocity_mps, mid_hdg, h_step);
+                lat = nlat;
+                lon = nlon;
+                hdg = (hdg + d_hdg).rem_euclid(360.0);
+                t_acc += h_step;
+            }
+            cur_roll = eff_roll * (-dt_clamped / 10.0).exp();
+        } else {
+            let (nlat, nlon) =
+                dead_reckon(lat, lon, self.velocity_mps, self.heading_deg, dt_clamped);
+            lat = nlat;
+            lon = nlon;
+        }
+
+        // Altitude integration with autopilot MCP target clamp (prevents climb/descent overshoot!)
+        let mut alt = (self.alt_m + self.vertical_rate_mps * dt_clamped).clamp(0.0, 22_000.0);
+        if let Some(mcp_alt) = self.nav_altitude_m {
+            if self.vertical_rate_mps > 0.5 && self.alt_m <= mcp_alt && alt > mcp_alt {
+                alt = mcp_alt;
+            } else if self.vertical_rate_mps < -0.5 && self.alt_m >= mcp_alt && alt < mcp_alt {
+                alt = mcp_alt;
+            }
+        }
+
+        let crab_delta = self
+            .true_heading_deg
+            .map(|th| shortest_angle_diff_deg(self.heading_deg, th).clamp(-25.0, 25.0))
+            .unwrap_or(0.0);
+        let fuselage_heading_deg = (hdg + crab_delta).rem_euclid(360.0);
+        let pitch_deg = if self.velocity_mps > 15.0 {
+            (self.vertical_rate_mps / self.velocity_mps)
+                .atan()
+                .to_degrees()
+                .clamp(-18.0, 22.0)
+        } else {
+            0.0
+        };
+
+        AircraftKinematics {
+            lat_deg: lat,
+            lon_deg: lon,
+            alt_m: alt,
+            track_deg: hdg,
+            fuselage_heading_deg,
+            pitch_deg,
+            roll_deg: cur_roll,
+        }
     }
 
-    /// Merge historical trail from previous snapshot and append current position if moved significantly.
-    pub fn carry_trail_from(&mut self, prev: &Aircraft) {
-        self.trail = prev.trail.clone();
-        if self.aircraft_type.is_empty() && !prev.aircraft_type.is_empty() {
-            self.aircraft_type = prev.aircraft_type.clone();
+    /// Full smoothed 60fps position & attitude at `now` (curved kinematics + exponential poll-blend).
+    pub fn current_kinematics(&self, now: DateTime<Utc>) -> AircraftKinematics {
+        let mut k = self.raw_kinematics(now);
+        if self.blend_offset_lat.abs() > 1e-8
+            || self.blend_offset_lon.abs() > 1e-8
+            || self.blend_offset_alt_m.abs() > 0.05
+        {
+            let dt_blend = (now - self.blend_start_utc).num_milliseconds() as f64 / 1000.0;
+            if dt_blend >= 0.0 && dt_blend < 6.0 {
+                // Critically smooth decay (tau = 0.85s) eliminates snap-jumps on poll arrival
+                let w = (-dt_blend / 0.85).exp();
+                k.lat_deg = (k.lat_deg + self.blend_offset_lat * w).clamp(-89.99, 89.99);
+                let mut lon = k.lon_deg + self.blend_offset_lon * w;
+                if lon > 180.0 {
+                    lon -= 360.0;
+                } else if lon < -180.0 {
+                    lon += 360.0;
+                }
+                k.lon_deg = lon;
+                if !self.on_ground {
+                    k.alt_m = (k.alt_m + self.blend_offset_alt_m * w).clamp(0.0, 22_000.0);
+                }
+            }
         }
-        if self.registration.is_empty() && !prev.registration.is_empty() {
-            self.registration = prev.registration.clone();
+        k
+    }
+
+    /// Current dead-reckoned & smoothly blended position `(lat_deg, lon_deg, alt_m)` at `now`.
+    pub fn current_position(&self, now: DateTime<Utc>) -> (f64, f64, f64) {
+        let k = self.current_kinematics(now);
+        (k.lat_deg, k.lon_deg, k.alt_m)
+    }
+
+    /// Backfill missing static/nav metadata from another observation without touching kinematics.
+    pub fn backfill_metadata_from(&mut self, other: &Aircraft) {
+        if self.callsign.is_empty() && !other.callsign.is_empty() {
+            self.callsign = other.callsign.clone();
         }
-        if prev.is_military {
+        if self.aircraft_type.is_empty() && !other.aircraft_type.is_empty() {
+            self.aircraft_type = other.aircraft_type.clone();
+        }
+        if self.registration.is_empty() && !other.registration.is_empty() {
+            self.registration = other.registration.clone();
+        }
+        if self.origin_country.is_empty() && !other.origin_country.is_empty() {
+            self.origin_country = other.origin_country.clone();
+        }
+        if self.emitter_category.is_empty() && !other.emitter_category.is_empty() {
+            self.emitter_category = other.emitter_category.clone();
+        }
+        if self.squawk.is_empty() && !other.squawk.is_empty() {
+            self.squawk = other.squawk.clone();
+        }
+        if self.nav_heading_deg.is_none() {
+            self.nav_heading_deg = other.nav_heading_deg;
+        }
+        if self.nav_altitude_m.is_none() {
+            self.nav_altitude_m = other.nav_altitude_m;
+        }
+        if self.true_heading_deg.is_none() {
+            self.true_heading_deg = other.true_heading_deg;
+        }
+        if other.is_military {
             self.is_military = true;
         }
+    }
+
+    /// Merge historical trail & initialize smooth visual correction blend from previous snapshot.
+    pub fn carry_trail_from(&mut self, prev: &Aircraft) {
+        let now = Utc::now();
+        let prev_k = prev.current_kinematics(now);
+        let new_k = self.raw_kinematics(now);
+        let jump_m = approx_surface_distance_m(
+            prev_k.lat_deg,
+            prev_k.lon_deg,
+            new_k.lat_deg,
+            new_k.lon_deg,
+        );
+        // Smoothly damp normal poll drift (< 25 km) over ~1.5s; snap immediately if teleporting across regions
+        if jump_m > 1.0 && jump_m < 25_000.0 {
+            let mut dlon = prev_k.lon_deg - new_k.lon_deg;
+            if dlon > 180.0 {
+                dlon -= 360.0;
+            } else if dlon < -180.0 {
+                dlon += 360.0;
+            }
+            self.blend_offset_lat = prev_k.lat_deg - new_k.lat_deg;
+            self.blend_offset_lon = dlon;
+            self.blend_offset_alt_m = (prev_k.alt_m - new_k.alt_m).clamp(-1_200.0, 1_200.0);
+            self.blend_start_utc = now;
+        }
+
+        self.trail = prev.trail.clone();
+        self.backfill_metadata_from(prev);
         let should_push = match self.trail.last() {
             Some(&(plat, plon, _)) => {
                 (plat - self.lat_deg).abs() > 0.015 || (plon - self.lon_deg).abs() > 0.015
@@ -147,6 +391,87 @@ impl Aircraft {
                 self.trail.drain(0..excess);
             }
         }
+    }
+
+    /// Serialize into compact `RelayAircraftWire` for fast local disk snapshot caching.
+    pub fn to_wire(&self) -> RelayAircraftWire {
+        RelayAircraftWire {
+            h: self.icao24.clone(),
+            c: self.callsign.clone(),
+            r: self.registration.clone(),
+            t: self.aircraft_type.clone(),
+            o: self.origin_country.clone(),
+            cat: self.emitter_category.clone(),
+            em: self.emergency.clone(),
+            m: self.is_military,
+            la: self.lat_deg,
+            lo: self.lon_deg,
+            al: self.alt_m,
+            v: self.velocity_mps,
+            hd: self.heading_deg,
+            vr: self.vertical_rate_mps,
+            sq: self.squawk.clone(),
+            g: self.on_ground,
+            ts: self.updated_utc.timestamp(),
+            tr: self.track_rate_dps,
+            rl: self.roll_deg,
+            th: self.true_heading_deg,
+            nh: self.nav_heading_deg,
+            na: self.nav_altitude_m,
+            qt: self.source_tier,
+            np: self.nac_p,
+        }
+    }
+}
+
+/// Quality-aware, timestamp-gated multi-source fusion per ICAO24:
+/// - Never lets an older observation overwrite a fresher fix (unless strictly higher tier within 2s)
+/// - Rejects kinematic teleport outliers from lower-tier (MLAT/TIS-B) feeds
+/// - Always backfills richer metadata (reg, type, military flag, nav targets) from both feeds
+pub fn merge_aircraft_into(map: &mut HashMap<String, Aircraft>, mut incoming: Aircraft) {
+    if incoming.icao24.is_empty() {
+        return;
+    }
+    let Some(existing) = map.get_mut(&incoming.icao24) else {
+        map.insert(incoming.icao24.clone(), incoming);
+        return;
+    };
+
+    let dt_sec = (incoming.updated_utc - existing.updated_utc).num_milliseconds() as f64 / 1000.0;
+
+    // 1. Kinematic outlier gate for lower-tier or cross-source position spikes
+    if dt_sec > 0.25 && incoming.source_tier <= 2 && existing.source_tier >= 3 {
+        let jump_m = approx_surface_distance_m(
+            existing.lat_deg,
+            existing.lon_deg,
+            incoming.lat_deg,
+            incoming.lon_deg,
+        );
+        let max_v = existing.velocity_mps.max(incoming.velocity_mps).max(120.0);
+        let implied_v = jump_m / dt_sec;
+        if implied_v > (max_v * 1.7 + 85.0).max(380.0) {
+            existing.backfill_metadata_from(&incoming);
+            return;
+        }
+    }
+
+    // 2. Hysteresis-aware freshness & signal-quality selection
+    let accept_kinematics = if incoming.source_tier > existing.source_tier {
+        // Strictly better source tier (e.g. direct ADS-B over MLAT) wins if within 2s of existing
+        dt_sec >= -2.0
+    } else if incoming.source_tier == existing.source_tier {
+        // Same tier: require fresher timestamp (or >= +2 NACp accuracy improvement if near-simultaneous)
+        dt_sec > 0.25 || (dt_sec >= -1.0 && incoming.nac_p >= existing.nac_p.saturating_add(2))
+    } else {
+        // Lower tier only wins if existing fix is getting stale (> 6s newer)
+        dt_sec > 6.0
+    };
+
+    if accept_kinematics {
+        incoming.carry_trail_from(existing);
+        *existing = incoming;
+    } else {
+        existing.backfill_metadata_from(&incoming);
     }
 }
 
@@ -252,6 +577,29 @@ fn infer_military(icao24: &str, callsign: &str, aircraft_type: &str, source_tag:
     MIL_PREFIXES.iter().any(|p| cs.starts_with(p))
 }
 
+/// Returns `true` for non-aircraft surface emitters (airport calibration towers `TWR`,
+/// ground vehicles `GND`/`C1`/`C2`, fixed obstacles `C3`/`B7`, non-transponder `adsb_icao_nt`).
+pub fn is_non_aircraft_emitter(
+    adsb_type: &str,
+    aircraft_type: &str,
+    registration: &str,
+    emitter_category: &str,
+) -> bool {
+    if adsb_type.eq_ignore_ascii_case("adsb_icao_nt") {
+        return true;
+    }
+    let t = aircraft_type.trim().to_ascii_uppercase();
+    if matches!(t.as_str(), "TWR" | "GND" | "GRND" | "SERV" | "VEH") {
+        return true;
+    }
+    let r = registration.trim().to_ascii_uppercase();
+    if matches!(r.as_str(), "TWR" | "GND") {
+        return true;
+    }
+    let cat = emitter_category.trim().to_ascii_uppercase();
+    cat.starts_with('C') || cat == "B7"
+}
+
 /// Parse OpenSky Network `/api/states/all` JSON response.
 pub fn parse_opensky_states(json: &str) -> Vec<Aircraft> {
     let Ok(root) = serde_json::from_str::<Value>(json) else {
@@ -262,18 +610,43 @@ pub fn parse_opensky_states(json: &str) -> Vec<Aircraft> {
     };
 
     let now = Utc::now();
+    let now_unix = now.timestamp();
     let mut out = Vec::with_capacity(states.len());
     for st in states {
         let Some(arr) = st.as_array() else { continue };
         if arr.len() < 14 {
             continue;
         }
+        // OpenSky category (index 17 when extended=1): 16=Surface Emergency, 17=Surface Service, 18..=20=Obstacles
+        if let Some(cat) = arr.get(17).and_then(|v| v.as_u64()) {
+            if cat >= 16 {
+                continue;
+            }
+        }
         let Some(lon) = arr[5].as_f64() else { continue };
         let Some(lat) = arr[6].as_f64() else { continue };
+        if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
+            continue;
+        }
+        let pos_unix = arr[3]
+            .as_i64()
+            .or_else(|| arr[4].as_i64())
+            .unwrap_or(now_unix);
+        let age_sec = now_unix - pos_unix;
+        if age_sec > 90 {
+            continue;
+        }
+        let updated_utc = DateTime::<Utc>::from_timestamp(pos_unix.clamp(now_unix - 90, now_unix), 0)
+            .unwrap_or(now);
+
         let on_ground = arr[8].as_bool().unwrap_or(false);
         let baro_alt = arr[7].as_f64();
         let geo_alt = arr[13].as_f64();
-        let alt_m = geo_alt.or(baro_alt).unwrap_or(if on_ground { 50.0 } else { 9_500.0 });
+        let alt_m = if on_ground {
+            0.0
+        } else {
+            geo_alt.or(baro_alt).unwrap_or(9_500.0).max(0.0)
+        };
         let velocity_mps = arr[9].as_f64().unwrap_or(0.0);
         let heading_deg = arr[10].as_f64().unwrap_or(0.0);
         let vertical_rate_mps = arr[11].as_f64().unwrap_or(0.0);
@@ -286,12 +659,7 @@ pub fn parse_opensky_states(json: &str) -> Vec<Aircraft> {
             .unwrap_or("")
             .to_string();
 
-        if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
-            continue;
-        }
-
         let is_military = infer_military(&icao24, &callsign, "", "OPENSKY", 0);
-        let alt_clamped = alt_m.max(50.0);
 
         out.push(Aircraft {
             icao24,
@@ -304,15 +672,30 @@ pub fn parse_opensky_states(json: &str) -> Vec<Aircraft> {
             is_military,
             lat_deg: lat,
             lon_deg: lon,
-            alt_m: alt_clamped,
+            alt_m,
             velocity_mps,
             heading_deg,
             vertical_rate_mps,
             squawk,
             on_ground,
-            updated_utc: now,
+            updated_utc,
             source: "OPENSKY",
-            trail: vec![(lat, lon, alt_clamped)],
+            trail: vec![(lat, lon, alt_m)],
+            track_rate_dps: 0.0,
+            roll_deg: 0.0,
+            true_heading_deg: None,
+            nav_heading_deg: None,
+            nav_altitude_m: None,
+            source_tier: if arr.get(16).and_then(|v| v.as_u64()) == Some(2) {
+                2 // OpenSky position_source 2 = MLAT
+            } else {
+                3
+            },
+            nac_p: 8,
+            blend_offset_lat: 0.0,
+            blend_offset_lon: 0.0,
+            blend_offset_alt_m: 0.0,
+            blend_start_utc: updated_utc,
         });
     }
     out
@@ -340,23 +723,10 @@ pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
         let Some(lon) = ac.get("lon").and_then(|v| v.as_f64()) else {
             continue;
         };
-        let icao24 = ac
-            .get("hex")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase();
-        let callsign = ac
-            .get("flight")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let squawk = ac
-            .get("squawk")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
+            continue;
+        }
+        let adsb_type = ac.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let registration = ac
             .get("r")
             .and_then(|v| v.as_str())
@@ -375,6 +745,37 @@ pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
             .unwrap_or("")
             .trim()
             .to_string();
+        if is_non_aircraft_emitter(adsb_type, &aircraft_type, &registration, &emitter_category) {
+            continue;
+        }
+        let seen_pos = ac
+            .get("seen_pos")
+            .or_else(|| ac.get("seen"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if seen_pos > 90.0 {
+            continue;
+        }
+        let updated_utc = now
+            - chrono::Duration::milliseconds((seen_pos.clamp(0.0, 90.0) * 1000.0).round() as i64);
+
+        let icao24 = ac
+            .get("hex")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let callsign = ac
+            .get("flight")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let squawk = ac
+            .get("squawk")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let emergency = ac
             .get("emergency")
             .and_then(|v| v.as_str())
@@ -383,24 +784,79 @@ pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
             .to_string();
         let db_flags = ac.get("dbFlags").and_then(|v| v.as_u64()).unwrap_or(0);
 
-        let alt_val = ac.get("alt_geom").or_else(|| ac.get("alt_baro"));
-        let on_ground = alt_val
+        // Always inspect BOTH alt_baro and alt_geom for "ground": landing aircraft commonly
+        // flip alt_baro -> "ground" while alt_geom still reports airport elevation (~250-1000 ft)!
+        let alt_baro = ac.get("alt_baro");
+        let alt_geom = ac.get("alt_geom");
+        let on_ground = alt_baro
             .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("ground"))
-            .unwrap_or(false);
-        let alt_ft = alt_val.and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let alt_m = if on_ground {
-            50.0
+            .is_some_and(|s| s.eq_ignore_ascii_case("ground"))
+            || alt_geom
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("ground"));
+        // Prefer alt_geom when valid; if falling back to alt_baro below transition altitude
+        // (18,000 ft) and Mode-S EHS broadcast nav_qnh, apply local pressure-altitude correction!
+        let alt_ft = if let Some(g_ft) = alt_geom.and_then(|v| v.as_f64()) {
+            g_ft
+        } else if let Some(b_ft) = alt_baro.and_then(|v| v.as_f64()) {
+            if b_ft < 18_000.0 {
+                if let Some(qnh) = ac.get("nav_qnh").and_then(|v| v.as_f64()) {
+                    if (900.0..=1080.0).contains(&qnh) {
+                        b_ft + (qnh - 1013.25) * 27.3
+                    } else {
+                        b_ft
+                    }
+                } else {
+                    b_ft
+                }
+            } else {
+                b_ft
+            }
         } else {
-            (alt_ft * 0.3048).max(100.0)
+            0.0
+        };
+        let alt_m = if on_ground {
+            0.0
+        } else {
+            (alt_ft * 0.3048).max(0.0)
         };
         let gs_knots = ac.get("gs").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let velocity_mps = gs_knots * 0.514_444;
+        let true_heading_deg = ac.get("true_heading").and_then(|v| v.as_f64());
         let heading_deg = ac
             .get("track")
-            .or_else(|| ac.get("true_heading"))
             .and_then(|v| v.as_f64())
+            .or(true_heading_deg)
+            .or_else(|| ac.get("mag_heading").and_then(|v| v.as_f64()))
             .unwrap_or(0.0);
+        let roll_deg = ac.get("roll").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let tas_mps = ac
+            .get("tas")
+            .and_then(|v| v.as_f64())
+            .map(|kt| kt * 0.514_444)
+            .unwrap_or(velocity_mps);
+        let track_rate_dps = ac
+            .get("track_rate")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| {
+                if roll_deg.abs() > 1.0 && tas_mps > 25.0 {
+                    (9.80665 * roll_deg.to_radians().tan() / tas_mps).to_degrees()
+                } else {
+                    0.0
+                }
+            });
+        let nav_heading_deg = ac.get("nav_heading").and_then(|v| v.as_f64());
+        let nav_altitude_m = ac
+            .get("nav_altitude_mcp")
+            .or_else(|| ac.get("nav_altitude_fms"))
+            .and_then(|v| v.as_f64())
+            .map(|ft| (ft * 0.3048).clamp(0.0, 22_000.0));
+        let source_tier = adsb_source_tier(adsb_type);
+        let nac_p = ac
+            .get("nac_p")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(8)
+            .min(11) as u8;
         let geom_rate_fpm = ac
             .get("geom_rate")
             .or_else(|| ac.get("baro_rate"))
@@ -433,9 +889,20 @@ pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
             vertical_rate_mps,
             squawk,
             on_ground,
-            updated_utc: now,
+            updated_utc,
             source: source_tag,
             trail: vec![(lat, lon, alt_m)],
+            track_rate_dps,
+            roll_deg,
+            true_heading_deg,
+            nav_heading_deg,
+            nav_altitude_m,
+            source_tier,
+            nac_p,
+            blend_offset_lat: 0.0,
+            blend_offset_lon: 0.0,
+            blend_offset_alt_m: 0.0,
+            blend_start_utc: updated_utc,
         });
     }
     out
@@ -502,7 +969,7 @@ pub fn opensky_url(relay_url: Option<&str>) -> String {
     if let Some(relay) = relay_url {
         format!("{}/api/aircraft/opensky", relay.trim_end_matches('/'))
     } else {
-        "https://opensky-network.org/api/states/all".to_string()
+        "https://opensky-network.org/api/states/all?extended=1".to_string()
     }
 }
 
@@ -514,12 +981,139 @@ pub fn adsblol_mil_url(relay_url: Option<&str>) -> String {
     }
 }
 
+pub fn adsblol_pia_url(relay_url: Option<&str>) -> String {
+    if let Some(relay) = relay_url {
+        format!("{}/api/aircraft/adsblol-pia", relay.trim_end_matches('/'))
+    } else {
+        "https://api.adsb.lol/v2/pia".to_string()
+    }
+}
+
 pub fn adsbfi_mil_url() -> &'static str {
     "https://opendata.adsb.fi/api/v2/mil"
 }
 
 pub fn adsbfi_point_url(lat: f64, lon: f64, dist_nm: u32) -> String {
-    format!("https://opendata.adsb.fi/api/v2/lat/{lat:.2}/lon/{lon:.2}/dist/{dist_nm}")
+    format!("https://opendata.adsb.fi/api/v3/lat/{lat:.2}/lon/{lon:.2}/dist/{dist_nm}")
+}
+
+pub fn airplanes_live_point_url(lat: f64, lon: f64, dist_nm: u32) -> String {
+    format!("https://api.airplanes.live/v2/point/{lat:.2}/{lon:.2}/{dist_nm}")
+}
+
+pub fn airplanes_live_mil_url() -> &'static str {
+    "https://api.airplanes.live/v2/mil"
+}
+
+pub fn adsbone_point_url(lat: f64, lon: f64, dist_nm: u32) -> String {
+    format!("https://api.adsb.one/v2/point/{lat:.2}/{lon:.2}/{dist_nm}")
+}
+
+pub fn adsbdb_aircraft_url(icao24: &str, callsign: &str) -> String {
+    let hex = icao24.trim().to_ascii_uppercase();
+    let cs = callsign.trim().to_ascii_uppercase();
+    if cs.len() >= 3 {
+        format!("https://api.adsbdb.com/v0/aircraft/{hex}?callsign={cs}")
+    } else {
+        format!("https://api.adsbdb.com/v0/aircraft/{hex}")
+    }
+}
+
+/// Parse `adsbdb.com` `/v0/aircraft/{hex}?callsign={cs}` combined aircraft + flightroute JSON.
+pub fn parse_adsbdb_enrichment(json: &str, target: &mut AircraftEnrichment) -> bool {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return false;
+    };
+    let Some(resp) = root.get("response") else {
+        return false;
+    };
+    let mut updated = false;
+    if let Some(ac) = resp.get("aircraft") {
+        if target.registration.is_empty() {
+            if let Some(s) = ac.get("registration").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                target.registration = s.trim().to_string();
+                updated = true;
+            }
+        }
+        if target.manufacturer.is_empty() {
+            if let Some(s) = ac.get("manufacturer").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                target.manufacturer = s.trim().to_string();
+                updated = true;
+            }
+        }
+        if target.model.is_empty() {
+            if let Some(s) = ac.get("type").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                target.model = s.trim().to_string();
+                updated = true;
+            }
+        }
+        if target.icao_type.is_empty() {
+            if let Some(s) = ac.get("icao_type").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                target.icao_type = s.trim().to_ascii_uppercase();
+                updated = true;
+            }
+        }
+        if target.owner_operator.is_empty() {
+            if let Some(s) = ac.get("registered_owner").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                target.owner_operator = s.trim().to_string();
+                updated = true;
+            }
+        }
+    }
+    if target.origin_icao.is_empty() {
+        if let Some(fr) = resp.get("flightroute") {
+            let orig = fr.get("origin");
+            let dest = fr.get("destination");
+            if let (Some(o_icao), Some(d_icao)) = (
+                orig.and_then(|o| o.get("icao_code")).and_then(|v| v.as_str()),
+                dest.and_then(|d| d.get("icao_code")).and_then(|v| v.as_str()),
+            ) {
+                let o = o_icao.trim().to_ascii_uppercase();
+                let d = d_icao.trim().to_ascii_uppercase();
+                if o.len() >= 3 && d.len() >= 3 && o != d {
+                    target.origin_icao = o.clone();
+                    target.dest_icao = d.clone();
+                    target.route_str = format!("{o}-{d}");
+                    if let Some(o_obj) = orig {
+                        let name = o_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let iata = o_obj.get("iata_code").and_then(|v| v.as_str()).unwrap_or("");
+                        target.origin_name = if !iata.is_empty() && !name.is_empty() {
+                            format!("{iata} · {name}")
+                        } else {
+                            name.to_string()
+                        };
+                        if let (Some(la), Some(lo)) = (
+                            o_obj.get("latitude").and_then(|v| v.as_f64()),
+                            o_obj.get("longitude").and_then(|v| v.as_f64()),
+                        ) {
+                            if la.is_finite() && lo.is_finite() {
+                                target.origin_lat_lon = Some((la, lo));
+                            }
+                        }
+                    }
+                    if let Some(d_obj) = dest {
+                        let name = d_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let iata = d_obj.get("iata_code").and_then(|v| v.as_str()).unwrap_or("");
+                        target.dest_name = if !iata.is_empty() && !name.is_empty() {
+                            format!("{iata} · {name}")
+                        } else {
+                            name.to_string()
+                        };
+                        if let (Some(la), Some(lo)) = (
+                            d_obj.get("latitude").and_then(|v| v.as_f64()),
+                            d_obj.get("longitude").and_then(|v| v.as_f64()),
+                        ) {
+                            if la.is_finite() && lo.is_finite() {
+                                target.dest_lat_lon = Some((la, lo));
+                            }
+                        }
+                    }
+                    updated = true;
+                }
+            }
+        }
+    }
+    updated
 }
 
 pub fn adsblol_ladd_url(relay_url: Option<&str>) -> String {
@@ -599,6 +1193,20 @@ pub struct RelayAircraftWire {
     #[serde(default)]
     pub g: bool,           // on_ground
     pub ts: i64,           // updated_utc unix timestamp
+    #[serde(default)]
+    pub tr: f64,           // track_rate_dps (deg/s)
+    #[serde(default)]
+    pub rl: f64,           // roll_deg (deg)
+    #[serde(default)]
+    pub th: Option<f64>,   // true_heading_deg
+    #[serde(default)]
+    pub nh: Option<f64>,   // nav_heading_deg
+    #[serde(default)]
+    pub na: Option<f64>,   // nav_altitude_m
+    #[serde(default)]
+    pub qt: u8,            // source_tier (4=adsb_icao, 3=tisb/adsr, 2=mlat, 1=other)
+    #[serde(default)]
+    pub np: u8,            // nac_p (0..11)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -616,8 +1224,11 @@ pub fn parse_relay_global_aircraft(json: &str) -> Option<(String, Vec<Aircraft>)
         if !w.la.is_finite() || !w.lo.is_finite() || w.la.abs() > 90.0 || w.lo.abs() > 180.0 {
             continue;
         }
+        if is_non_aircraft_emitter("", &w.t, &w.r, &w.cat) {
+            continue;
+        }
         let updated_utc = DateTime::<Utc>::from_timestamp(w.ts, 0).unwrap_or_else(Utc::now);
-        let alt_clamped = w.al.max(50.0);
+        let alt_clamped = if w.g { 0.0 } else { w.al.max(0.0) };
         out.push(Aircraft {
             icao24: w.h,
             callsign: w.c,
@@ -638,6 +1249,17 @@ pub fn parse_relay_global_aircraft(json: &str) -> Option<(String, Vec<Aircraft>)
             updated_utc,
             source: "TERRA-RELAY",
             trail: vec![(w.la, w.lo, alt_clamped)],
+            track_rate_dps: w.tr,
+            roll_deg: w.rl,
+            true_heading_deg: w.th,
+            nav_heading_deg: w.nh,
+            nav_altitude_m: w.na,
+            source_tier: if w.qt > 0 { w.qt } else { 3 },
+            nac_p: if w.np > 0 { w.np } else { 8 },
+            blend_offset_lat: 0.0,
+            blend_offset_lon: 0.0,
+            blend_offset_alt_m: 0.0,
+            blend_start_utc: updated_utc,
         });
     }
     Some((parsed.source, out))
@@ -703,5 +1325,131 @@ mod tests {
         assert!(enr.needs_route_refresh("BAW117", now + 3600 * 7));
         // After 31 days airframe refreshes
         assert!(enr.needs_airframe_refresh(now + 3600 * 24 * 26));
+    }
+
+    #[test]
+    fn filters_ground_beacons_and_detects_landed_planes_with_numeric_alt_geom() {
+        // Real Manchester Airport ADSB.lol snapshot:
+        // - 425852 is an airport calibration tower (adsb_icao_nt / TWR) -> must be filtered out!
+        // - 407e82 (RUK6887) just landed: alt_baro="ground", alt_geom=425, gs=93 -> MUST be on_ground=true!
+        // - 010245 (MSR782) taxiing with seen_pos=3.0 -> must be kept, on_ground=true, updated_utc adjusted!
+        let json = r#"{
+            "ac": [
+                {"hex":"425852","type":"adsb_icao_nt","r":"TWR","t":"TWR","alt_baro":"ground","gs":0.0,"lat":53.3409,"lon":-2.2833,"seen_pos":1.0},
+                {"hex":"407e82","type":"adsb_icao","flight":"RUK6887 ","r":"G-RUKI","t":"B738","category":"A3","alt_baro":"ground","alt_geom":425,"gs":93.0,"track":230.3,"lat":53.3547,"lon":-2.2729,"seen_pos":37.1},
+                {"hex":"010245","type":"adsb_icao","flight":"MSR782  ","r":"SU-GFU","t":"A21N","category":"A3","alt_baro":"ground","gs":10.8,"true_heading":53.44,"lat":53.3564,"lon":-2.2740,"seen_pos":3.0},
+                {"hex":"abc123","type":"adsb_icao","r":"VEH1","t":"GND","category":"C2","alt_baro":"ground","gs":12.0,"lat":53.355,"lon":-2.275,"seen_pos":0.5}
+            ]
+        }"#;
+        let acs = parse_adsblol_v2(json, "ADSB.LOL");
+        assert_eq!(acs.len(), 2, "TWR beacon and C2 ground vehicle must be filtered out");
+
+        let ruk = acs.iter().find(|a| a.icao24 == "407E82").unwrap();
+        assert!(ruk.on_ground, "alt_baro=\"ground\" must mark aircraft on_ground even when alt_geom is numeric");
+        assert_eq!(ruk.alt_m, 0.0);
+        // Grounded aircraft must NOT dead-reckon off the runway!
+        let future = Utc::now() + chrono::Duration::seconds(60);
+        let (lat, lon, alt) = ruk.current_position(future);
+        assert!((lat - ruk.lat_deg).abs() < 1e-9 && (lon - ruk.lon_deg).abs() < 1e-9 && alt == 0.0);
+
+        let msr = acs.iter().find(|a| a.icao24 == "010245").unwrap();
+        assert!(msr.on_ground);
+        assert!((msr.heading_deg - 53.44).abs() < 0.01);
+        let age_ms = (Utc::now() - msr.updated_utc).num_milliseconds();
+        assert!(age_ms >= 2_500 && age_ms <= 6_000, "seen_pos must adjust updated_utc: {age_ms}ms");
+    }
+
+    #[test]
+    fn descending_approach_dead_reckoning_stops_at_touchdown() {
+        let now = Utc::now();
+        let ac = Aircraft {
+            icao24: "APPROACH".into(),
+            callsign: "BAW1".into(),
+            origin_country: "UK".into(),
+            registration: String::new(),
+            aircraft_type: "A320".into(),
+            emitter_category: "A3".into(),
+            emergency: String::new(),
+            is_military: false,
+            lat_deg: 53.36,
+            lon_deg: -2.27,
+            alt_m: 60.0,           // 60m AGL (~200 ft)
+            velocity_mps: 70.0,    // ~136 kt
+            heading_deg: 230.0,
+            vertical_rate_mps: -4.0, // ~-800 fpm -> touchdown in 15s, capped by low-alt 12s
+            squawk: String::new(),
+            on_ground: false,
+            updated_utc: now,
+            source: "TEST",
+            trail: vec![],
+            track_rate_dps: 0.0,
+            roll_deg: 0.0,
+            true_heading_deg: None,
+            nav_heading_deg: None,
+            nav_altitude_m: None,
+            source_tier: 4,
+            nac_p: 10,
+            blend_offset_lat: 0.0,
+            blend_offset_lon: 0.0,
+            blend_offset_alt_m: 0.0,
+            blend_start_utc: now,
+        };
+        let (lat_12, lon_12, _) = ac.current_position(now + chrono::Duration::seconds(12));
+        let (lat_60, lon_60, _) = ac.current_position(now + chrono::Duration::seconds(60));
+        assert!((lat_12 - lat_60).abs() < 1e-9 && (lon_12 - lon_60).abs() < 1e-9);
+    }
+
+    #[test]
+    fn curved_turn_prediction_nav_clamps_and_quality_fusion_rejects_stale_and_mlat_outliers() {
+        let now = Utc::now();
+        let json = r#"{
+            "ac": [
+                {"hex":"406a91","type":"adsb_icao","flight":"BAW117","t":"B789","alt_baro":8000,"nav_qnh":990.0,"gs":250.0,"track":90.0,"track_rate":2.5,"roll":18.0,"nav_heading":100.0,"nav_altitude_mcp":10000,"geom_rate":2000,"nac_p":10,"lat":51.50,"lon":-0.10,"seen_pos":0.2}
+            ]
+        }"#;
+        let acs = parse_adsblol_v2(json, "AIRPLANES.LIVE");
+        assert_eq!(acs.len(), 1);
+        let ac = &acs[0];
+        // QNH 990 hPa (23.25 hPa below 1013.25) lowers pressure altitude by ~635 ft (~193 m)
+        let uncorrected_m = 8000.0 * 0.3048;
+        assert!(ac.alt_m < uncorrected_m - 150.0 && ac.alt_m > uncorrected_m - 240.0);
+
+        // Curved turn should rotate heading toward 100 deg and clamp cleanly at nav_heading = 100!
+        let k = ac.current_kinematics(ac.updated_utc + chrono::Duration::seconds(12));
+        assert!(k.track_deg > 95.0 && k.track_deg <= 100.01, "heading={}", k.track_deg);
+        // Climb should clamp cleanly at MCP 10,000 ft (3,048 m)!
+        let k_climb = ac.current_kinematics(ac.updated_utc + chrono::Duration::seconds(35));
+        assert!(k_climb.alt_m <= 10_000.0 * 0.3048 + 1.0);
+
+        // Multi-source fusion: stale OpenSky fix must NOT overwrite fresher ADS-B fix
+        let mut map: HashMap<String, Aircraft> = HashMap::new();
+        merge_aircraft_into(&mut map, ac.clone());
+
+        let mut stale = ac.clone();
+        stale.lat_deg = 51.40;
+        stale.updated_utc = ac.updated_utc - chrono::Duration::seconds(15);
+        stale.source = "OPENSKY";
+        stale.source_tier = 3;
+        stale.registration = "G-ZBKA".into();
+        merge_aircraft_into(&mut map, stale);
+        let kept = map.get("406A91").unwrap();
+        assert!((kept.lat_deg - 51.50).abs() < 1e-6, "stale fix must not clobber fresher ADS-B");
+        assert_eq!(kept.registration, "G-ZBKA", "metadata must still backfill from rejected fix");
+
+        // MLAT teleport outlier (10 km in 1s -> 10,000 m/s) must be rejected
+        let mut mlat_spike = ac.clone();
+        mlat_spike.lat_deg = 51.60;
+        mlat_spike.updated_utc = ac.updated_utc + chrono::Duration::seconds(1);
+        mlat_spike.source_tier = 2;
+        merge_aircraft_into(&mut map, mlat_spike);
+        assert!((map.get("406A91").unwrap().lat_deg - 51.50).abs() < 1e-6);
+
+        // Valid newer ADS-B fix should be accepted and smoothly blended
+        let mut newer = ac.clone();
+        newer.lat_deg = 51.501;
+        newer.lon_deg = -0.085;
+        newer.updated_utc = now + chrono::Duration::seconds(2);
+        merge_aircraft_into(&mut map, newer);
+        assert!((map.get("406A91").unwrap().lon_deg - (-0.085)).abs() < 1e-6);
     }
 }
