@@ -88,17 +88,6 @@
     "credit": "Australian Antarctic Division"
   },
   {
-    "id": "curated-aad-rsv-nuyina",
-    "name": "RSV Nuyina Icebreaker",
-    "provider": "Australian Antarctic Program",
-    "country": "Antarctica",
-    "category": "maritime",
-    "lat": -66.0,
-    "lon": 110.0,
-    "page": "https://www.antarctica.gov.au/antarctic-operations/webcams/rsv-nuyina/",
-    "credit": "Australian Antarctic Division"
-  },
-  {
     "id": "curated-dgac-scrm",
     "name": "Teniente R. Marsh Airport (SCRM), King George Island",
     "provider": "DGAC Chile IFIS",

@@ -191,7 +191,7 @@ impl Filter {
     }
 }
 
-/// Matching camera indices: favorites first, then by name.
+/// Keep global highlights visible above dense regional road networks.
 fn filtered(cameras: &[Camera], filter: &Filter) -> Vec<usize> {
     let mut out: Vec<usize> = (0..cameras.len())
         .filter(|&i| filter.matches(&cameras[i]))
@@ -199,6 +199,7 @@ fn filtered(cameras: &[Camera], filter: &Filter) -> Vec<usize> {
     out.sort_by_cached_key(|&i| {
         (
             !filter.favorites.contains(&cameras[i].id),
+            !cameras[i].id.starts_with("curated-"),
             cameras[i].name.to_lowercase(),
         )
     });
@@ -361,6 +362,30 @@ pub(crate) fn draw_map_pins(
             let r = if cluster.members.len() > 1 { 3.2 } else { 2.2 };
             painter.circle_filled(cluster.pos, r + 1.2, with_alpha(pal.bg_deep, 170));
             painter.circle_filled(cluster.pos, r, with_alpha(pal.info, 165));
+        }
+        // Wallpaper may display a single explicitly saved still. Never start
+        // playback or expose navigation controls in the passive viewport.
+        if config.wallpaper_mode && ctx.screen_rect().width() >= 720.0 {
+            if let Some(cam) = config.camera_favorites.iter().find_map(|id| {
+                index
+                    .cameras
+                    .iter()
+                    .find(|cam| &cam.id == id && !cam.image.is_empty())
+            }) {
+                Area::new(Id::new("terra_wallpaper_camera"))
+                    .anchor(Align2::LEFT_TOP, Vec2::splat(12.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        panel_frame(config.theme, pal).show(ui, |ui| {
+                            ui.set_width(240.);
+                            ui.add(
+                                egui::Label::new(mono(&cam.name, 10., pal.accent_bright))
+                                    .truncate(),
+                            );
+                            crate::cam_client::preview(ui, config, cam, pal);
+                        })
+                    });
+            }
         }
         return;
     }
@@ -1072,17 +1097,21 @@ pub(crate) fn draw_nearby_section(
 ) {
     let width = 324.0_f32;
     if let Some((label, url)) = crate::cam_links::special(telemetry) {
-        let iss = Camera {
-            id: "iss-nasa".into(),
-            page: url.into(),
-            youtube: "-7rurBIgjgw".into(),
-            name: label.into(),
-            provider: "NASA".into(),
-            ..Default::default()
-        };
-        ui.label(mono("ISS · NASA LIVE", 9.5, pal.info));
-        crate::cam_client::preview(ui, config, &iss, pal);
-        return;
+        if matches!(telemetry.selected, Some(SelectedTarget::Ship(_))) {
+            ui.hyperlink_to(mono(format!("{label} ↗"), 10.0, pal.info), url);
+        } else {
+            let iss = Camera {
+                id: "iss-nasa".into(),
+                page: url.into(),
+                youtube: "-7rurBIgjgw".into(),
+                name: label.into(),
+                provider: "NASA".into(),
+                ..Default::default()
+            };
+            ui.label(mono("ISS · NASA LIVE", 9.5, pal.info));
+            crate::cam_client::preview(ui, config, &iss, pal);
+            return;
+        }
     }
     let Some(index) = index.filter(|_| config.world_cams) else {
         if !config.world_cams

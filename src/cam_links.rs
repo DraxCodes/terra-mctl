@@ -49,8 +49,31 @@ pub fn nearby(
 
 /// Returns an official live feed page associated with the selected object.
 pub fn special(telemetry: &TelemetryState) -> Option<(&'static str, &'static str)> {
-    (telemetry.selected == Some(SelectedTarget::Satellite(ISS_NORAD_ID)))
-        .then_some(("NASA Live", "https://www.nasa.gov/live/"))
+    match telemetry.selected.as_ref()? {
+        SelectedTarget::Satellite(ISS_NORAD_ID) => {
+            Some(("NASA Live", "https://www.nasa.gov/live/"))
+        }
+        SelectedTarget::Ship(id) => vessel_feed(&telemetry.ships.get(id)?.name),
+        _ => None,
+    }
+}
+
+fn vessel_feed(name: &str) -> Option<(&'static str, &'static str)> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "NUYINA" | "RSV NUYINA" => Some((
+            "RSV Nuyina webcam",
+            "https://www.antarctica.gov.au/antarctic-operations/webcams/rsv-nuyina/",
+        )),
+        "SIR DAVID ATTENBOROUGH" | "RRS SIR DAVID ATTENBOROUGH" | "SIR DAVID ATTENBOROU" => Some((
+            "British Antarctic Survey webcams",
+            "https://www.bas.ac.uk/data/our-data/images/webcams/",
+        )),
+        "OKEANOS EXPLORER" | "NOAAS OKEANOS EXPLORER" => {
+            Some(("NOAA expedition", "https://oceanexplorer.noaa.gov/"))
+        }
+        "E/V NAUTILUS" | "EV NAUTILUS" => Some(("Nautilus Live", "https://nautiluslive.org/")),
+        _ => None,
+    }
 }
 
 fn selection_position(telemetry: &TelemetryState, geo: &GeoDataset) -> Option<(Position, Range)> {
@@ -272,6 +295,13 @@ mod tests {
             ranked_cameras((0.0, 0.0), CITY, &cameras),
             (0..6).map(|i| (i, 0.0)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn ship_cameras_do_not_match_by_substring() {
+        assert!(vessel_feed(" RSV Nuyina ").is_some());
+        assert!(vessel_feed("NAUTILUS").is_none());
+        assert!(vessel_feed("NUYINA II").is_none());
     }
 
     #[test]

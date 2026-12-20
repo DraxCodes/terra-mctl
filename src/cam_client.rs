@@ -161,6 +161,15 @@ impl Catalog {
                 }
             }
         } else {
+            // Bilbao may decline datacentre requests. Its public catalogue can
+            // still be requested locally, with IDs shared by both paths.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((id, url, ttl)) = crate::cam_extra::sources()
+                .into_iter()
+                .find(|(id, _, _)| id == "bilbao")
+            {
+                add(id, url, ttl, crate::cam_extra::parse, vec![]);
+            }
             add(
                 "relay".into(),
                 format!("{url}/api/cameras"),
@@ -240,7 +249,11 @@ pub fn catalogue(ctx: &Context, config: &AppConfig) -> Arc<Vec<Camera>> {
                     return;
                 }
                 let now = chrono::Utc::now().timestamp();
-                let warm = id == "relay" && now - c.started < 35;
+                let warm = id == "relay"
+                    && now - c.started < 35
+                    && rows.as_ref().is_none_or(|rows| {
+                        rows.is_empty() || rows.len() != c.sources[&id].rows.len()
+                    });
                 let s = c.sources.get_mut(&id).unwrap();
                 s.busy = false;
                 s.next = now + if warm { 4 } else { s.interval.max(30) };
@@ -249,7 +262,7 @@ pub fn catalogue(ctx: &Context, config: &AppConfig) -> Arc<Vec<Camera>> {
                     s.rows = rows;
                     c.dirty = true;
                 } else {
-                    s.failed = true;
+                    s.failed = !warm;
                     s.next = now + if warm { 3 } else { 60 };
                 }
             });
@@ -283,7 +296,11 @@ pub fn status(ctx: &Context) -> String {
     } else if busy {
         format!("{count} views · syncing")
     } else {
-        format!("{count} views")
+        if c.sources.contains_key("relay") {
+            "Relay · catalogue ready".into()
+        } else {
+            "Direct · catalogue ready".into()
+        }
     }
 }
 
@@ -378,6 +395,13 @@ const NETWORKS: &[(&str, &str)] = &[
     ("EarthCam", "https://www.earthcam.com/"),
     ("Webcamtaxi", "https://www.webcamtaxi.com/"),
     ("WorldCam", "https://worldcam.eu/"),
+    ("YouTube Live", "https://www.youtube.com/live"),
+    (
+        "Twitch · travel & outdoors",
+        "https://www.twitch.tv/directory/category/travel-and-outdoors",
+    ),
+    ("PeerTube · live discovery", "https://sepiasearch.org/"),
+    ("Vimeo · live", "https://vimeo.com/watch"),
     ("Explore · wildlife", "https://explore.org/livecams"),
     ("Africam", "https://explore.org/livecams/africam"),
     ("FAA · weather", "https://weathercams.faa.gov/"),
@@ -399,6 +423,10 @@ const NETWORKS: &[(&str, &str)] = &[
         "https://www.portofrotterdam.com/en/experience-online/webcams",
     ),
     ("Nautilus · expeditions", "https://nautiluslive.org/"),
+    (
+        "RSV Nuyina · icebreaker",
+        "https://www.antarctica.gov.au/antarctic-operations/webcams/rsv-nuyina/",
+    ),
     (
         "NOAA · ocean exploration",
         "https://oceanexplorer.noaa.gov/",
@@ -507,11 +535,15 @@ fn still(ui: &mut Ui, config: &AppConfig, cam: &Camera, pal: &HudPalette) {
     if !s.busy && s.next <= now {
         let request = s.request;
         let url = snapshot_url(cam, relay(config));
+        let direct = cam.image.clone();
         let ttl = cam.interval.clamp(15, 1800) as i64;
         let state = state.clone();
         s.busy = true;
         launch(async move {
-            let frame = read(&url, 6 * 1024 * 1024).await.and_then(decode);
+            let mut frame = read(&url, 6 * 1024 * 1024).await.and_then(decode);
+            if frame.is_none() && url != direct {
+                frame = read(&direct, 6 * 1024 * 1024).await.and_then(decode);
+            }
             let mut s = state.lock().unwrap();
             if request != s.request {
                 return;
@@ -582,7 +614,6 @@ pub fn preview(ui: &mut Ui, config: &AppConfig, cam: &Camera, pal: &HudPalette) 
                     &cam.page,
                 );
             }
-            #[cfg(not(target_arch = "wasm32"))]
             if !cam.youtube.is_empty() {
                 ui.hyperlink_to(
                     "YouTube ↗",
@@ -639,7 +670,7 @@ mod tests {
     fn wallpaper_excludes_player_and_page_only_cameras() {
         let mut c = Catalog::default();
         c.init("https://example.test", true, 100);
-        assert_eq!(c.sources.len(), 1);
+        assert!(!c.sources.contains_key("!places"));
         let mut camera = curated().remove(0);
         camera.image = "https://example.test/frame.jpg".into();
         camera.hls = "https://example.test/program.m3u8".into();
