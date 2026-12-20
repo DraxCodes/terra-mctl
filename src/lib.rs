@@ -2190,7 +2190,7 @@ pub fn render_headless_screenshot(
             Some((nt, z, is_night))
         });
         if let Some((nt, z, is_night)) = maybe_nreq {
-            for _ in 0..8 {
+            for _ in 0..16 {
                 feeds::satellite_tiles::request_nadir_tiles(
                     telemetry.clone(),
                     nt.lat_deg,
@@ -2201,7 +2201,14 @@ pub fn render_headless_screenshot(
                     is_night,
                     config.relay_url.clone(),
                 );
-                std::thread::sleep(std::time::Duration::from_millis(240));
+                let done = telemetry
+                    .lock()
+                    .map(|g| g.nadir_tiles.tiles.len() >= 9 && g.nadir_tiles.inflight.is_empty())
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(220));
             }
         }
     }

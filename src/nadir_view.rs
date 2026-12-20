@@ -723,17 +723,16 @@ pub fn draw_nadir_viewport(
     let rot_pt = |lx: f32, ly: f32| -> Pos2 {
         pos2(compass_c.x + lx * ca - ly * sa, compass_c.y + lx * sa + ly * ca)
     };
-    let arrow_pts = vec![
-        rot_pt(0.0, -6.8),
-        rot_pt(4.8, 5.4),
-        rot_pt(0.0, 2.5),
-        rot_pt(-4.8, 5.4),
-    ];
-    p.add(egui::Shape::convex_polygon(
-        arrow_pts,
-        Color32::from_rgba_unmultiplied(245, 250, 252, 235),
-        Stroke::new(1.1_f32, Color32::from_rgb(245, 250, 252)),
-    ));
+    let tip = rot_pt(0.0, -7.2);
+    let r_wing = rot_pt(5.2, 5.6);
+    let notch = rot_pt(0.0, 2.6);
+    let l_wing = rot_pt(-5.2, 5.6);
+    // Render crisp sleek outlined chevron (two convex halves + crisp closed stroke, matching reference)
+    let fill_col = Color32::from_rgba_unmultiplied(245, 250, 252, 48);
+    let stroke_col = Stroke::new(1.5_f32, Color32::from_rgb(245, 250, 252));
+    p.add(egui::Shape::convex_polygon(vec![tip, r_wing, notch], fill_col, Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(vec![tip, notch, l_wing], fill_col, Stroke::NONE));
+    p.add(egui::Shape::closed_line(vec![tip, r_wing, notch, l_wing], stroke_col));
     let comp_tip = match target.heading_deg {
         Some(h) => format!(
             "Heading {:03.0}° · {} (click to toggle North-Up / Track-Up)",
