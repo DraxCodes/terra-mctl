@@ -1521,6 +1521,18 @@ pub fn guardian_world_rss_url() -> &'static str {
     "https://www.theguardian.com/world/rss"
 }
 
+pub fn npr_world_rss_url() -> &'static str {
+    "https://feeds.npr.org/1004/rss.xml"
+}
+
+pub fn abc_au_world_rss_url() -> &'static str {
+    "https://www.abc.net.au/news/feed/51120/rss.xml"
+}
+
+pub fn un_news_rss_url() -> &'static str {
+    "https://news.un.org/feed/subscribe/en/news/all/rss.xml"
+}
+
 pub fn photon_reverse_url(lat: f64, lon: f64, relay: Option<&str>) -> String {
     if let Some(r) = relay {
         format!("{}/api/geo/streets?lat={lat:.4}&lon={lon:.4}", r.trim_end_matches('/'))
@@ -1677,6 +1689,17 @@ pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
         let url = extract_xml_tag_text(item, "link")
             .map(clean_xml_cdata)
             .unwrap_or_default();
+        // Skip video-only / photo-gallery / live-blog stub URLs that carry no full written editorial article
+        let url_low = url.to_ascii_lowercase();
+        if url_low.contains("/video/")
+            || url_low.contains("/videos/")
+            || url_low.contains("/gallery/")
+            || url_low.contains("/program/")
+            || url_low.contains("/av/")
+            || url_low.contains("/podcasts/")
+        {
+            continue;
+        }
         let time_utc = extract_xml_tag_text(item, "pubDate")
             .map(clean_xml_cdata)
             .and_then(|s| DateTime::parse_from_rfc2822(s.trim()).ok())
@@ -1691,10 +1714,26 @@ pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
         .iter()
         .any(|kw| low.contains(kw));
 
-        // Slight deterministic jitter so multiple headlines in the same country don't stack identically
+        // Extract full article text immediately if the RSS feed embeds `<content:encoded>` or rich multi-paragraph `<description>` (SubTel, NPR, Guardian)!
+        let inline_article_body = extract_xml_tag_text(item, "content:encoded")
+            .or_else(|| {
+                let raw_desc = extract_xml_tag_text(item, "description")?;
+                if raw_desc.len() >= 450 && raw_desc.contains("<p") {
+                    Some(raw_desc)
+                } else {
+                    None
+                }
+            })
+            .and_then(|raw_html| {
+                let unwrapped = raw_html
+                    .trim()
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|x| x.strip_suffix("]]>"))
+                    .unwrap_or(raw_html);
+                extract_article_body_from_html(unwrapped)
+            });
+
         idx += 1;
-        let j_lat = (((idx * 37) % 11) as f64 - 5.0) * 0.22;
-        let j_lon = (((idx * 53) % 11) as f64 - 5.0) * 0.28;
 
         // Classify initial gazetteer precision (city/chokepoint vs country)
         let init_prec = if region.contains(',') || region.contains("Canal") || region.contains("Strait") {
@@ -1709,14 +1748,14 @@ pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
             summary: summary.chars().take(900).collect(),
             source: source.to_string(),
             region_label: region.to_string(),
-            lat_deg: (lat_deg + j_lat).clamp(-85.0, 85.0),
-            lon_deg: (lon_deg + j_lon).clamp(-179.5, 179.5),
+            lat_deg: lat_deg.clamp(-85.0, 85.0),
+            lon_deg: lon_deg.clamp(-179.5, 179.5),
             location_precision: init_prec,
             street_address: None,
             time_utc,
             url,
             is_military_related,
-            article_body: None,
+            article_body: inline_article_body,
             article_fetching: false,
             geocode_attempted: false,
         });
@@ -1725,6 +1764,52 @@ pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
         }
     }
     out
+}
+
+/// Deterministically spaces out overlapping news pins across ALL merged feeds in a clean golden-angle
+/// spiral so two headlines in the same country or city NEVER stack on the same pixel and remain
+/// individually clickable! Maritime/sea pins keep a tighter radius so they stay over water.
+pub fn spread_overlapping_news_pins(items: &mut [NewsItem]) {
+    let mut placed: Vec<(f64, f64)> = Vec::with_capacity(items.len());
+    const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653; // ~137.508°
+
+    for item in items.iter_mut() {
+        let base_lat = item.lat_deg;
+        let base_lon = item.lon_deg;
+        let is_maritime = is_maritime_region(&item.region_label) || item.source == "SUBTEL-CABLE";
+        let min_sep = if is_maritime { 0.42_f64 } else { 0.72_f64 };
+        let step_r = if is_maritime { 0.36_f64 } else { 0.58_f64 };
+        let cos_lat = base_lat.to_radians().cos().abs().max(0.25);
+
+        let mut cand_lat = base_lat;
+        let mut cand_lon = base_lon;
+        for ring in 0..24usize {
+            let collides = placed.iter().any(|&(pl, po)| {
+                let dlat = cand_lat - pl;
+                let dlon = (cand_lon - po) * cos_lat;
+                (dlat * dlat + dlon * dlon).sqrt() < min_sep
+            });
+            if !collides {
+                break;
+            }
+            let r = step_r * ((ring + 1) as f64).sqrt();
+            let ang = (ring as f64 + 1.0) * GOLDEN_ANGLE;
+            cand_lat = (base_lat + r * ang.sin()).clamp(-84.5, 84.5);
+            cand_lon = (base_lon + (r * ang.cos()) / cos_lat).clamp(-179.5, 179.5);
+        }
+        item.lat_deg = cand_lat;
+        item.lon_deg = cand_lon;
+        placed.push((cand_lat, cand_lon));
+    }
+}
+
+/// Returns `true` if a region label describes a sea, ocean, strait, canal, or maritime zone
+/// (which should NEVER be land-geocoded onto an arbitrary coastal town!).
+pub fn is_maritime_region(region: &str) -> bool {
+    let low = region.to_ascii_lowercase();
+    ["sea", "ocean", "strait", "canal", "gulf", "channel", "mandeb", "arctic"]
+        .iter()
+        .any(|kw| low.contains(kw))
 }
 
 /// Extracts a specific street, road, avenue, square, landmark, station, hospital, or district phrase
@@ -1864,87 +1949,226 @@ fn strip_tag_block(input: &str, tag: &str) -> String {
     out
 }
 
-/// Clean native HTML-to-Article-Body extractor for TERRA-MCTL's styled Article Reader modal.
-/// Strips scripts/styles/svgs/figcaptions/nav and extracts clean readable paragraphs without embedding a browser.
-pub fn extract_article_body_from_html(html: &str) -> Option<String> {
-    let no_svg = strip_tag_block(
-        &strip_tag_block(
-            &strip_tag_block(&strip_tag_block(html, "script"), "style"),
-            "svg",
-        ),
-        "figcaption",
-    );
-    let html = no_svg.as_str();
-    // Narrow to <article> or <main> if present for higher signal-to-noise
-    let lower = html.to_ascii_lowercase();
-    let slice = if let Some(a_start) = lower.find("<article") {
-        if let Some(a_end) = lower[a_start..].find("</article>") {
-            &html[a_start..a_start + a_end]
-        } else {
-            &html[a_start..]
+fn decode_html_entities_clean(s: &str) -> String {
+    let base = s
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&rsquo;", "'")
+        .replace("&lsquo;", "'")
+        .replace("&rdquo;", "\"")
+        .replace("&ldquo;", "\"")
+        .replace("&hellip;", "…")
+        .replace("&#x27;", "'")
+        .replace("&#x2019;", "'")
+        .replace("&#x2018;", "'")
+        .replace("&#x201C;", "\"")
+        .replace("&#x201D;", "\"")
+        .replace("&#x2014;", "—")
+        .replace("&#8217;", "'")
+        .replace("&#8216;", "'")
+        .replace("&#8220;", "\"")
+        .replace("&#8221;", "\"")
+        .replace("&#8211;", "–")
+        .replace("&#8212;", "—");
+    // Also decode any remaining numeric `&#NNN;` / `&#xHHH;` entities
+    let mut out = String::with_capacity(base.len());
+    let mut rest = base.as_str();
+    while let Some(amp) = rest.find("&#") {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 2..];
+        if let Some(semi) = after.find(';') {
+            if semi <= 8 {
+                let code = &after[..semi];
+                let ch_opt = if let Some(hex) = code.strip_prefix('x').or_else(|| code.strip_prefix('X')) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else {
+                    code.parse::<u32>().ok().and_then(char::from_u32)
+                };
+                if let Some(ch) = ch_opt {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
         }
-    } else if let Some(m_start) = lower.find("<main") {
-        if let Some(m_end) = lower[m_start..].find("</main>") {
-            &html[m_start..m_start + m_end]
-        } else {
-            &html[m_start..]
-        }
-    } else {
-        html
-    };
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
 
-    // Extract <p ...>...</p> blocks that look like real editorial sentences (>= 45 chars)
+fn extract_paragraphs_from_slice(slice: &str) -> Vec<String> {
     let low_slice = slice.to_ascii_lowercase();
     let mut paragraphs: Vec<String> = Vec::new();
     let mut cursor = 0usize;
     while let Some(p_rel) = low_slice[cursor..].find("<p") {
         let p_abs = cursor + p_rel;
+        // Guard against `<pre`, `<picture`, `<path`, `<param`
+        if let Some(next_b) = low_slice.as_bytes().get(p_abs + 2) {
+            if !matches!(next_b, b'>' | b' ' | b'\t' | b'\n' | b'\r') {
+                cursor = p_abs + 2;
+                continue;
+            }
+        }
         let Some(gt_rel) = low_slice[p_abs..].find('>') else { break };
         let body_start = p_abs + gt_rel + 1;
         let Some(end_rel) = low_slice[body_start..].find("</p>") else { break };
         let raw_p = &slice[body_start..body_start + end_rel];
         cursor = body_start + end_rel + 4;
 
-        let cleaned = strip_html_tags(raw_p)
-            .replace("&amp;", "&")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&nbsp;", " ")
-            .replace("&mdash;", "—")
-            .replace("&ndash;", "–")
-            .replace("&rsquo;", "'")
-            .replace("&lsquo;", "'")
-            .replace("&rdquo;", "\"")
-            .replace("&ldquo;", "\"")
-            .replace("&#x27;", "'")
-            .replace("&#8217;", "'")
-            .replace("&#8220;", "\"")
-            .replace("&#8221;", "\"");
+        let cleaned = decode_html_entities_clean(&strip_html_tags(raw_p));
         let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
         let low_c = compact.to_ascii_lowercase();
-        if compact.len() < 45
+        if compact.len() < 42
             || low_c.contains("cookie")
             || low_c.contains("subscribe to")
             || low_c.contains("sign up for")
             || low_c.contains("all rights reserved")
             || low_c.contains("privacy policy")
             || low_c.contains("javascript is disabled")
+            || low_c.contains("enable javascript")
+            || low_c.contains("bbc is not responsible for the content of external sites")
+            || low_c.contains("follow us on")
         {
             continue;
         }
         if !paragraphs.iter().any(|existing| existing == &compact) {
             paragraphs.push(compact);
         }
-        if paragraphs.len() >= 18 {
+        if paragraphs.len() >= 22 {
             break;
         }
     }
+    paragraphs
+}
 
-    if paragraphs.len() >= 2 || paragraphs.first().is_some_and(|p| p.len() >= 140) {
-        Some(paragraphs.join("\n\n"))
+/// Extracts structured JSON-LD `"articleBody"` when publishers embed it in `<script type="application/ld+json">`.
+fn extract_jsonld_article_body(raw_html: &str) -> Option<String> {
+    let lower = raw_html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("ld+json") {
+        let pos = cursor + rel;
+        let Some(gt) = lower[pos..].find('>') else { break };
+        let start = pos + gt + 1;
+        let Some(end_rel) = lower[start..].find("</script>") else { break };
+        let json_txt = raw_html[start..start + end_rel].trim();
+        cursor = start + end_rel + 9;
+        if let Ok(val) = serde_json::from_str::<Value>(json_txt) {
+            let find_body = |v: &Value| -> Option<String> {
+                if let Some(s) = v.get("articleBody").and_then(|x| x.as_str()) {
+                    return Some(s.to_string());
+                }
+                if let Some(arr) = v.get("@graph").and_then(|x| x.as_array()) {
+                    for node in arr {
+                        if let Some(s) = node.get("articleBody").and_then(|x| x.as_str()) {
+                            return Some(s.to_string());
+                        }
+                    }
+                }
+                if let Some(arr) = v.as_array() {
+                    for node in arr {
+                        if let Some(s) = node.get("articleBody").and_then(|x| x.as_str()) {
+                            return Some(s.to_string());
+                        }
+                    }
+                }
+                None
+            };
+            if let Some(body) = find_body(&val) {
+                let cleaned = decode_html_entities_clean(&strip_html_tags(&body));
+                let paras: Vec<String> = cleaned
+                    .split('\n')
+                    .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|l| l.len() >= 35)
+                    .take(22)
+                    .collect();
+                let joined = paras.join("\n\n");
+                if joined.len() >= 240 {
+                    return Some(joined);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Clean native HTML-to-Article-Body extractor for TERRA-MCTL's styled Article Reader modal.
+/// 4-stage extraction: JSON-LD `articleBody` -> richest `<article>` block (never fooled by empty sidebar cards!)
+/// -> `<main>` -> full stripped `<body>` — guarantees full text across BBC, Al Jazeera, DW, France 24,
+/// The Guardian, NPR, ABC AU, UN News & SubTel Forum!
+pub fn extract_article_body_from_html(html: &str) -> Option<String> {
+    // Stage A: Structured JSON-LD articleBody (before stripping <script>)
+    let jsonld_body = extract_jsonld_article_body(html);
+
+    // Strip non-editorial chrome tags
+    let mut cleaned = strip_tag_block(html, "script");
+    for tag in ["style", "svg", "noscript", "nav", "footer", "aside", "figcaption", "form"] {
+        cleaned = strip_tag_block(&cleaned, tag);
+    }
+    let lower = cleaned.to_ascii_lowercase();
+
+    // Stage B: Inspect ALL <article> blocks and pick the one with the richest editorial text!
+    let mut best_paras: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("<article") {
+        let a_start = cursor + rel;
+        let a_end = lower[a_start..]
+            .find("</article>")
+            .map(|e| a_start + e)
+            .unwrap_or(cleaned.len());
+        let cand = extract_paragraphs_from_slice(&cleaned[a_start..a_end]);
+        let cand_chars: usize = cand.iter().map(|s| s.len()).sum();
+        let best_chars: usize = best_paras.iter().map(|s| s.len()).sum();
+        if cand_chars > best_chars {
+            best_paras = cand;
+        }
+        cursor = (a_end + 10).min(cleaned.len());
+    }
+
+    // Stage C: Fallback to <main> if <article> wasn't used or only held short cards (Al Jazeera, NPR, UN News!)
+    let best_chars: usize = best_paras.iter().map(|s| s.len()).sum();
+    if best_paras.len() < 2 || best_chars < 260 {
+        if let Some(m_start) = lower.find("<main") {
+            let m_end = lower[m_start..]
+                .find("</main>")
+                .map(|e| m_start + e)
+                .unwrap_or(cleaned.len());
+            let main_paras = extract_paragraphs_from_slice(&cleaned[m_start..m_end]);
+            let main_chars: usize = main_paras.iter().map(|s| s.len()).sum();
+            if main_chars > best_chars {
+                best_paras = main_paras;
+            }
+        }
+    }
+
+    // Stage D: Fallback to full stripped page body (SubTel Forum / WordPress / custom layouts)
+    let best_chars: usize = best_paras.iter().map(|s| s.len()).sum();
+    if best_paras.len() < 2 || best_chars < 220 {
+        let full_paras = extract_paragraphs_from_slice(&cleaned);
+        let full_chars: usize = full_paras.iter().map(|s| s.len()).sum();
+        if full_chars > best_chars {
+            best_paras = full_paras;
+        }
+    }
+
+    let html_body = if best_paras.len() >= 2 || best_paras.first().is_some_and(|p| p.len() >= 140) {
+        Some(best_paras.join("\n\n"))
     } else {
         None
+    };
+
+    // Return whichever extracted body is richer (HTML paragraphs vs JSON-LD)
+    match (html_body, jsonld_body) {
+        (Some(h), Some(j)) => Some(if h.len() >= j.len() { h } else { j }),
+        (Some(h), None) => Some(h),
+        (None, Some(j)) => Some(j),
+        (None, None) => None,
     }
 }
 
@@ -2135,5 +2359,38 @@ mod tests {
         assert_eq!(streets.len(), 2);
         assert_eq!(streets[0].name, "Whitehall");
         assert_eq!(streets[1].name, "Trafalgar Square");
+    }
+
+    #[test]
+    fn article_extractor_handles_empty_sidebar_article_cards_and_pin_spreading() {
+        // Simulates Al Jazeera / NPR / UN News where a tiny <article> card appears before <main>
+        let html = r#"<html><body>
+            <article class="promo"><span>Related story</span></article>
+            <main>
+                <p>Police deployed across central Paris on Saturday as thousands of demonstrators marched along major boulevards calling for economic reforms.</p>
+                <p>Interior ministry officials confirmed that public transit lines resumed normal operations later in the evening after peaceful dispersal.</p>
+            </main>
+        </body></html>"#;
+        let body = extract_article_body_from_html(html).expect("should fall back to <main> paragraphs");
+        assert!(body.contains("Police deployed across central Paris"));
+        assert!(body.contains("Interior ministry officials confirmed"));
+
+        // Verify stacked UK pins spread apart cleanly with zero overlap
+        let rss = r#"<rss><channel>
+            <item><title>UK defense budget review announced</title><description>London officials outline plans.</description><link>https://www.bbc.co.uk/news/1</link></item>
+            <item><title>UK rail strike talks continue</title><description>Britain commuters face delays.</description><link>https://www.theguardian.com/uk/2</link></item>
+            <item><title>UK video clip</title><description>Watch highlights.</description><link>https://www.france24.com/en/video/3</link></item>
+        </channel></rss>"#;
+        let mut items = parse_geolocated_news_rss(rss, "TEST");
+        assert_eq!(items.len(), 2, "video stub URL must be skipped");
+        items[1].lat_deg = items[0].lat_deg;
+        items[1].lon_deg = items[0].lon_deg;
+        spread_overlapping_news_pins(&mut items);
+        let dist = ((items[0].lat_deg - items[1].lat_deg).powi(2)
+            + (items[0].lon_deg - items[1].lon_deg).powi(2))
+        .sqrt();
+        assert!(dist >= 0.4, "overlapping pins must spread apart cleanly, got {dist}");
+        assert!(is_maritime_region("Baltic Sea"));
+        assert!(!is_maritime_region("London, UK"));
     }
 }

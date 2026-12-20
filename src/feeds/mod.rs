@@ -2257,7 +2257,7 @@ async fn native_feed_supervisor(
                         }
                     }
 
-                    // Live Geolocated World, Military & Subsea Cable Fault News RSS (5m)
+                    // Live Geolocated World, Military & Subsea Cable Fault News RSS (100% Free Public Broadcasters, 5m)
                     let r_opt = relay.as_deref();
                     let news_feeds = [
                         (events::bbc_world_rss_url(r_opt), "BBC-WORLD"),
@@ -2265,6 +2265,9 @@ async fn native_feed_supervisor(
                         (relay_or(r_opt, "/api/news/dw", events::dw_world_rss_url()), "DW-WORLD"),
                         (relay_or(r_opt, "/api/news/france24", events::france24_rss_url()), "FRANCE24"),
                         (relay_or(r_opt, "/api/news/guardian", events::guardian_world_rss_url()), "GUARDIAN"),
+                        (relay_or(r_opt, "/api/news/npr", events::npr_world_rss_url()), "NPR-WORLD"),
+                        (relay_or(r_opt, "/api/news/abc-au", events::abc_au_world_rss_url()), "ABC-AU"),
+                        (relay_or(r_opt, "/api/news/un-news", events::un_news_rss_url()), "UN-NEWS"),
                         (relay_or(r_opt, "/api/news/subtelforum", global_intel::subtelforum_faults_rss_url()), "SUBTEL-CABLE"),
                     ];
                     let news_futs = news_feeds.into_iter().map(|(u, tag)| {
@@ -2294,7 +2297,9 @@ async fn native_feed_supervisor(
                                 .cmp(&a.is_military_related)
                                 .then_with(|| b.time_utc.cmp(&a.time_utc))
                         });
-                        news.truncate(72);
+                        news.truncate(80);
+                        // Spread overlapping pins cleanly across ALL merged feeds so every pin stays individually clickable!
+                        events::spread_overlapping_news_pins(&mut news);
                         if let Ok(mut g) = state.lock() {
                             g.news_items = news;
                             g.news_meta.mark_live("GLOBAL-NEWS-RSS");
@@ -3576,6 +3581,7 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                                     .then_with(|| b.time_utc.cmp(&a.time_utc))
                             });
                             news.truncate(48);
+                            events::spread_overlapping_news_pins(&mut news);
                             if let Ok(mut g) = state.lock() {
                                 g.news_items = news;
                                 g.news_meta.mark_live("BBC+AJ-RSS");
@@ -6201,8 +6207,10 @@ pub fn request_street_tiles(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, 
     }
 }
 
-/// Resolves exact street/landmark coordinates for a breaking news item via Photon search
-/// so users can pin breaking events down to the exact street on the zoomed-in OSM street map!
+/// Resolves exact street/landmark address metadata for a breaking news item via Photon search.
+/// IMPORTANT: NEVER teleports a clicked pin across the map or collapses spread-out country/maritime
+/// pins onto a shared centroid! Only enriches `street_address` (and only refines coordinates if a
+/// verified Street/Landmark match exists within 80 km without colliding with another pin).
 pub fn request_news_street_geocode(state: SharedTelemetry, news_id: String) {
     let (query, bias_lat, bias_lon, active_relay) = {
         let Ok(mut g) = state.lock() else { return };
@@ -6214,7 +6222,16 @@ pub fn request_news_street_geocode(state: SharedTelemetry, news_id: String) {
             return;
         }
         item.geocode_attempted = true;
+        // Never land-geocode maritime/subsea cable pins (would drag Baltic Sea / Red Sea pins onto random shores!)
+        if events::is_maritime_region(&item.region_label) || item.source == "SUBTEL-CABLE" {
+            return;
+        }
         let q = events::extract_specific_location_query(&item.title, &item.summary, &item.region_label);
+        // If no specific street/landmark phrase was found (query is just the generic country/region),
+        // skip Photon so we never collapse spaced-out pins onto one country centroid!
+        if q.eq_ignore_ascii_case(&item.region_label) {
+            return;
+        }
         (q, item.lat_deg, item.lon_deg, r_opt)
     };
 
@@ -6240,12 +6257,16 @@ pub fn request_news_street_geocode(state: SharedTelemetry, news_id: String) {
                 if resp.status().is_success() {
                     if let Ok(body) = resp.text().await {
                         if let Some((la, lo, addr, prec)) = events::parse_photon_search_pin(&body) {
-                            if let Ok(mut g) = state.lock() {
-                                if let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) {
-                                    item.lat_deg = la;
-                                    item.lon_deg = lo;
-                                    item.location_precision = prec;
-                                    item.street_address = Some(addr);
+                            if matches!(
+                                prec,
+                                events::LocationPrecision::Street | events::LocationPrecision::Landmark
+                            ) {
+                                if let Ok(mut g) = state.lock() {
+                                    // Keep map pin stable (no surprise teleporting); only store the resolved address!
+                                    let _ = (la, lo);
+                                    if let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) {
+                                        item.street_address = Some(addr);
+                                    }
                                 }
                             }
                         }

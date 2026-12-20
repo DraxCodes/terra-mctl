@@ -757,40 +757,49 @@ fn draw_screen_callouts(
             215,
         );
 
-        let mut draw_map_label = |pos_globe: glam::Vec3,
-                                  pos_flat: glam::Vec2,
-                                  text: &str,
-                                  font_sz: f32,
-                                  col: Color32,
-                                  draw_dot: bool| {
+        let draw_map_label = |label_rects: &mut Vec<Rect>,
+                              pos_globe: glam::Vec3,
+                              pos_flat: glam::Vec2,
+                              text: &str,
+                              font_sz: f32,
+                              col: Color32,
+                              draw_dot: bool,
+                              capsule_alpha: u8,
+                              border_col: Option<Color32>| {
             let Some(pt) = project_pt(pos_globe, pos_flat) else {
                 return;
             };
             let galley = painter.layout_no_wrap(text.to_string(), FontId::monospace(font_sz), col);
             let sz = galley.size();
-            let base_y = pt.y - if draw_dot { 8.0 } else { 0.0 };
-            // Try smart 4-way candidate nudging so nearby badges/weather pills never needlessly wipe out country/city names!
+            let pad = if capsule_alpha > 0 {
+                Vec2::new(4.5_f32, 1.5_f32)
+            } else {
+                Vec2::ZERO
+            };
+            let box_sz = sz + pad * 2.0_f32;
+            let base_y = pt.y - if draw_dot { 9.5 } else { 0.0 };
+            // Smart 4-way candidate nudging so nearby badges never needlessly wipe out country/city names
             let candidates = if draw_dot {
                 [
                     Pos2::new(pt.x, base_y),
-                    Pos2::new(pt.x, pt.y + 9.0),
-                    Pos2::new(pt.x + sz.x * 0.5 + 6.0, pt.y),
-                    Pos2::new(pt.x - sz.x * 0.5 - 6.0, pt.y),
+                    Pos2::new(pt.x, pt.y + 10.5),
+                    Pos2::new(pt.x + box_sz.x * 0.5 + 6.0, pt.y),
+                    Pos2::new(pt.x - box_sz.x * 0.5 - 6.0, pt.y),
                 ]
             } else {
                 [
                     Pos2::new(pt.x, pt.y),
-                    Pos2::new(pt.x, pt.y - 13.0),
-                    Pos2::new(pt.x, pt.y + 13.0),
-                    Pos2::new(pt.x + 18.0, pt.y),
+                    Pos2::new(pt.x, pt.y - 14.0),
+                    Pos2::new(pt.x, pt.y + 14.0),
+                    Pos2::new(pt.x + 20.0, pt.y),
                 ]
             };
 
             let mut chosen_rect: Option<Rect> = None;
             for cand in candidates {
-                let rect = Rect::from_center_size(cand, sz);
+                let rect = Rect::from_center_size(cand, box_sz);
                 if bounds.contains_rect(rect)
-                    && !label_rects.iter().any(|r| r.expand(2.5_f32).intersects(rect))
+                    && !label_rects.iter().any(|r| r.expand(3.0_f32).intersects(rect))
                 {
                     chosen_rect = Some(rect);
                     break;
@@ -801,47 +810,78 @@ fn draw_screen_callouts(
             };
             label_rects.push(rect);
             if draw_dot {
-                painter.circle_filled(pt, 2.2_f32, Color32::from_rgba_unmultiplied(2, 6, 10, 210));
+                painter.circle_filled(pt, 2.4_f32, Color32::from_rgba_unmultiplied(2, 6, 10, 225));
                 painter.circle_filled(pt, 1.5_f32, col);
             }
-            // Crisp dark halo backdrop keeps labels razor-legible even over bright Doppler radar!
-            let shadow_col = Color32::from_rgba_unmultiplied(2, 6, 10, 220);
-            for offset in [
-                Vec2::new(-1.0, 0.0),
-                Vec2::new(1.0, 0.0),
-                Vec2::new(0.0, -1.0),
-                Vec2::new(0.0, 1.0),
-            ] {
-                painter.galley(
-                    rect.min + offset,
-                    painter.layout_no_wrap(
-                        text.to_string(),
-                        FontId::monospace(font_sz),
-                        shadow_col,
+            if capsule_alpha > 0 {
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(
+                        pal.bg_deep.r(),
+                        pal.bg_deep.g(),
+                        pal.bg_deep.b(),
+                        capsule_alpha,
                     ),
-                    shadow_col,
                 );
+                if let Some(bc) = border_col {
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(2),
+                        Stroke::new(0.8_f32, bc),
+                        StrokeKind::Inside,
+                    );
+                }
+            } else {
+                // Crisp dark halo for transparent maritime/sea labels
+                let shadow_col = Color32::from_rgba_unmultiplied(2, 6, 10, 215);
+                for offset in [
+                    Vec2::new(-1.0, 0.0),
+                    Vec2::new(1.0, 0.0),
+                    Vec2::new(0.0, -1.0),
+                    Vec2::new(0.0, 1.0),
+                ] {
+                    painter.galley(
+                        rect.min + pad + offset,
+                        painter.layout_no_wrap(
+                            text.to_string(),
+                            FontId::monospace(font_sz),
+                            shadow_col,
+                        ),
+                        shadow_col,
+                    );
+                }
             }
-            painter.galley(rect.min, galley, col);
+            painter.galley(rect.min + pad, galley, col);
         };
+
+        let subtle_city_border = Some(Color32::from_rgba_unmultiplied(
+            pal.border_dim.r(),
+            pal.border_dim.g(),
+            pal.border_dim.b(),
+            175,
+        ));
 
         // Tier 0: Sovereign Countries (visible from orbit down to regional zoom, crisp & prominent)
         if alt_km > 900.0 {
             let country_sz = if alt_km > 10_000.0 {
-                9.5_f32
+                9.8_f32
             } else if alt_km > 4_000.0 {
-                10.5_f32
+                10.8_f32
             } else {
-                11.0_f32
+                11.4_f32
             };
             for lbl in geo.map_labels.iter().filter(|l| l.tier == 0) {
                 draw_map_label(
+                    &mut label_rects,
                     glam::Vec3::from_array(lbl.pos_globe),
                     glam::Vec2::from_array(lbl.pos_flat),
                     lbl.name,
                     country_sz,
                     country_col,
                     false,
+                    168,
+                    None,
                 );
             }
         }
@@ -850,12 +890,15 @@ fn draw_screen_callouts(
             let sea_sz = if alt_km > 8_000.0 { 9.0_f32 } else { 9.8_f32 };
             for lbl in geo.map_labels.iter().filter(|l| l.tier == 4) {
                 draw_map_label(
+                    &mut label_rects,
                     glam::Vec3::from_array(lbl.pos_globe),
                     glam::Vec2::from_array(lbl.pos_flat),
                     lbl.name,
                     sea_sz,
                     ocean_col,
                     false,
+                    0,
+                    None,
                 );
             }
         }
@@ -871,35 +914,41 @@ fn draw_screen_callouts(
 
         // Tier 1: Global Capitals & Megacities (< 12,500 km)
         if alt_km < 12_500.0 {
-            let cap_sz = if alt_km > 5_000.0 { 9.0_f32 } else { 9.8_f32 };
+            let cap_sz = if alt_km > 5_000.0 { 9.4_f32 } else { 10.2_f32 };
             for lbl in geo.map_labels.iter().filter(|l| l.tier == 1) {
                 if has_wx_badge(lbl.name) {
                     continue;
                 }
                 draw_map_label(
+                    &mut label_rects,
                     glam::Vec3::from_array(lbl.pos_globe),
                     glam::Vec2::from_array(lbl.pos_flat),
                     lbl.name,
                     cap_sz,
                     capital_col,
                     true,
+                    198,
+                    subtle_city_border,
                 );
             }
         }
         // Tier 2: Major Regional Cities (< 6,200 km)
         if alt_km < 6_200.0 {
-            let reg_sz = if alt_km > 3_500.0 { 8.6_f32 } else { 9.1_f32 };
+            let reg_sz = if alt_km > 3_500.0 { 8.9_f32 } else { 9.5_f32 };
             for lbl in geo.map_labels.iter().filter(|l| l.tier == 2) {
                 if has_wx_badge(lbl.name) {
                     continue;
                 }
                 draw_map_label(
+                    &mut label_rects,
                     glam::Vec3::from_array(lbl.pos_globe),
                     glam::Vec2::from_array(lbl.pos_flat),
                     lbl.name,
                     reg_sz,
                     city_col,
                     true,
+                    188,
+                    None,
                 );
             }
         }
@@ -910,73 +959,43 @@ fn draw_screen_callouts(
                     continue;
                 }
                 draw_map_label(
+                    &mut label_rects,
                     glam::Vec3::from_array(lbl.pos_globe),
                     glam::Vec2::from_array(lbl.pos_flat),
                     lbl.name,
-                    8.4_f32,
+                    8.8_f32,
                     city_col,
                     true,
+                    182,
+                    None,
                 );
             }
         }
-        // Native GPU Vector Map Typography (Highway Shields, Airports, Neighborhoods & Street Names — zero raster blur!)
+        // Native GPU Vector Map Typography (Ordered: Aerodromes & Cities FIRST -> Highway Shields -> Suburbs/Streets,
+        // all sharing unified `label_rects` collision tracking with high-contrast dark capsules so roads NEVER cut through names!)
         if config.layers.street_detail && alt_km < 1_150.0 && telemetry.vector_scene.valid {
             use crate::feeds::vector_tiles::VectorLabelKind;
+            // Pass 1: Aerodromes & Major Cities/Towns (highest readability priority — never stomped by highway shields!)
             for lbl in &telemetry.vector_scene.labels {
-                if lbl.kind == VectorLabelKind::StreetName && alt_km > 18.0 {
+                if !matches!(lbl.kind, VectorLabelKind::Aerodrome | VectorLabelKind::Place) {
                     continue;
                 }
-                if lbl.kind == VectorLabelKind::HighwayShield && alt_km > 320.0 && lbl.priority > 1 {
+                if lbl.kind == VectorLabelKind::Place && lbl.priority > 2 {
                     continue;
                 }
                 let g = geodetic_to_world_vec3(lbl.lat_deg, lbl.lon_deg, 3_600.0);
                 let f = geodetic_to_flat_vec2(lbl.lat_deg, lbl.lon_deg);
                 let Some(center) = project_pt(g, f) else { continue };
                 match lbl.kind {
-                    VectorLabelKind::HighwayShield => {
-                        let gal = painter.layout_no_wrap(
-                            lbl.text.clone(),
-                            FontId::monospace(8.5_f32),
-                            pal.accent_bright,
-                        );
-                        let pad = Vec2::new(4.5_f32, 1.5_f32);
-                        let rect = Rect::from_center_size(center, gal.size() + pad * 2.0_f32);
-                        if !bounds.contains_rect(rect)
-                            || placed_labels.iter().any(|r| r.expand(6.0_f32).intersects(rect))
-                        {
-                            continue;
-                        }
-                        placed_labels.push(rect);
-                        let border_col = if lbl.text.starts_with('M') || lbl.text.starts_with("I-") {
-                            pal.warn
-                        } else {
-                            pal.accent
-                        };
-                        painter.rect_filled(
-                            rect,
-                            CornerRadius::same(2),
-                            Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 230),
-                        );
-                        painter.rect_stroke(
-                            rect,
-                            CornerRadius::same(2),
-                            Stroke::new(1.0_f32, border_col),
-                            StrokeKind::Inside,
-                        );
-                        painter.galley(rect.min + pad, gal, pal.accent_bright);
-                    }
                     VectorLabelKind::Aerodrome => {
                         let txt = format!("✈ {}", lbl.text.to_ascii_uppercase());
-                        let gal = painter.layout_no_wrap(
-                            txt,
-                            FontId::monospace(9.0_f32),
-                            pal.info,
-                        );
+                        let gal = painter.layout_no_wrap(txt, FontId::monospace(9.4_f32), pal.info);
                         let pad = Vec2::new(5.5_f32, 2.0_f32);
                         let rect = Rect::from_center_size(center, gal.size() + pad * 2.0_f32);
                         if bounds.contains_rect(rect)
-                            && !placed_labels.iter().any(|r| r.expand(5.0_f32).intersects(rect))
+                            && !label_rects.iter().any(|r| r.expand(4.5_f32).intersects(rect))
                         {
+                            label_rects.push(rect);
                             placed_labels.push(rect);
                             painter.rect_filled(
                                 rect,
@@ -985,7 +1004,7 @@ fn draw_screen_callouts(
                                     pal.bg_deep.r(),
                                     pal.bg_deep.g(),
                                     pal.bg_deep.b(),
-                                    218,
+                                    232,
                                 ),
                             );
                             painter.rect_stroke(
@@ -998,13 +1017,108 @@ fn draw_screen_callouts(
                         }
                     }
                     VectorLabelKind::Place => {
-                        let sz = if lbl.priority <= 2 { 10.0_f32 } else { 8.8_f32 };
-                        let col = if lbl.priority <= 2 { pal.text } else { street_col };
-                        draw_map_label(g, f, &lbl.text.to_ascii_uppercase(), sz, col, false);
+                        if has_wx_badge(&lbl.text) {
+                            continue;
+                        }
+                        let (sz, col, bdr) = if lbl.priority == 0 {
+                            (11.2_f32, Color32::from_rgb(245, 252, 248), Some(pal.accent))
+                        } else {
+                            (10.0_f32, Color32::from_rgb(232, 245, 238), subtle_city_border)
+                        };
+                        draw_map_label(
+                            &mut label_rects,
+                            g,
+                            f,
+                            &lbl.text.to_ascii_uppercase(),
+                            sz,
+                            col,
+                            false,
+                            226,
+                            bdr,
+                        );
                     }
-                    VectorLabelKind::StreetName => {
-                        draw_map_label(g, f, &lbl.text, 8.2_f32, pal.text_dim, true);
+                    _ => {}
+                }
+            }
+
+            // Pass 2: Highway Shields, Neighborhoods/Suburbs & Street Names (placed cleanly around Cities!)
+            for lbl in &telemetry.vector_scene.labels {
+                match lbl.kind {
+                    VectorLabelKind::HighwayShield => {
+                        if alt_km > 320.0 && lbl.priority > 1 {
+                            continue;
+                        }
+                        let g = geodetic_to_world_vec3(lbl.lat_deg, lbl.lon_deg, 3_600.0);
+                        let f = geodetic_to_flat_vec2(lbl.lat_deg, lbl.lon_deg);
+                        let Some(center) = project_pt(g, f) else { continue };
+                        let gal = painter.layout_no_wrap(
+                            lbl.text.clone(),
+                            FontId::monospace(8.6_f32),
+                            pal.accent_bright,
+                        );
+                        let pad = Vec2::new(4.5_f32, 1.5_f32);
+                        let rect = Rect::from_center_size(center, gal.size() + pad * 2.0_f32);
+                        if !bounds.contains_rect(rect)
+                            || label_rects.iter().any(|r| r.expand(5.0_f32).intersects(rect))
+                        {
+                            continue;
+                        }
+                        label_rects.push(rect);
+                        placed_labels.push(rect);
+                        let border_col = if lbl.text.starts_with('M') || lbl.text.starts_with("I-") {
+                            pal.warn
+                        } else {
+                            pal.accent
+                        };
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(
+                                pal.bg_deep.r(),
+                                pal.bg_deep.g(),
+                                pal.bg_deep.b(),
+                                235,
+                            ),
+                        );
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0_f32, border_col),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(rect.min + pad, gal, pal.accent_bright);
                     }
+                    VectorLabelKind::Place if lbl.priority > 2 => {
+                        let g = geodetic_to_world_vec3(lbl.lat_deg, lbl.lon_deg, 3_600.0);
+                        let f = geodetic_to_flat_vec2(lbl.lat_deg, lbl.lon_deg);
+                        draw_map_label(
+                            &mut label_rects,
+                            g,
+                            f,
+                            &lbl.text.to_ascii_uppercase(),
+                            9.2_f32,
+                            street_col,
+                            false,
+                            212,
+                            None,
+                        );
+                    }
+                    VectorLabelKind::StreetName if alt_km <= 18.0 => {
+                        let g = geodetic_to_world_vec3(lbl.lat_deg, lbl.lon_deg, 3_600.0);
+                        let f = geodetic_to_flat_vec2(lbl.lat_deg, lbl.lon_deg);
+                        draw_map_label(
+                            &mut label_rects,
+                            g,
+                            f,
+                            &lbl.text,
+                            8.8_f32,
+                            pal.text,
+                            false,
+                            198,
+                            None,
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1013,7 +1127,17 @@ fn draw_screen_callouts(
             for st in &telemetry.street_labels {
                 let g = geodetic_to_world_vec3(st.lat_deg, st.lon_deg, 1_000.0);
                 let f = geodetic_to_flat_vec2(st.lat_deg, st.lon_deg);
-                draw_map_label(g, f, &st.name, 8.5_f32, street_col, true);
+                draw_map_label(
+                    &mut label_rects,
+                    g,
+                    f,
+                    &st.name,
+                    9.0_f32,
+                    street_col,
+                    true,
+                    200,
+                    None,
+                );
             }
         }
     }

@@ -31,7 +31,7 @@ use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
 use crate::feeds::{
     request_aggregated_weather, request_aircraft_enrichment, request_bbox_metars,
-    request_local_radar, request_news_article_body, request_news_street_geocode,
+    request_local_radar, request_news_article_body,
     request_regional_weather, request_regional_wind, request_street_labels,
     request_vector_map_tiles, request_viewport_aircraft, spawn_feeds, SelectedTarget,
     SharedTelemetry, TelemetryState, WeatherTargetSlot,
@@ -740,7 +740,6 @@ impl TerraApp {
             );
         }
         if let Some(news_id) = fetch_news {
-            request_news_street_geocode(self.telemetry.clone(), news_id.clone());
             request_news_article_body(self.telemetry.clone(), news_id);
         }
     }
@@ -1197,7 +1196,6 @@ impl TerraApp {
             );
         }
         if let Some(news_id) = hud_action.fetch_news_detail {
-            request_news_street_geocode(self.telemetry.clone(), news_id.clone());
             request_news_article_body(self.telemetry.clone(), news_id);
         }
     }
@@ -1646,7 +1644,6 @@ pub fn render_headless_screenshot(
         }
         drop(tele);
         if let Some(nid) = headless_news_fetch {
-            request_news_street_geocode(telemetry.clone(), nid.clone());
             request_news_article_body(telemetry.clone(), nid);
             std::thread::sleep(std::time::Duration::from_secs(3));
         }

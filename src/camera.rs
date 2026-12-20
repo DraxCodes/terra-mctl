@@ -124,7 +124,10 @@ impl CameraFrame {
         pos_flat: Vec2,
     ) -> f32 {
         if self.morph > 0.75 {
-            return -(heading_deg as f32).to_radians();
+            // In entities.wgsl: rp = rot2d(p, a) = (px*cos(a) - py*sin(a), px*sin(a) + py*cos(a)),
+            // with nose at rp=(0, +1). For clockwise heading +a from North (+Y), screen nose
+            // at p=(sin(a), cos(a)) maps to rp=(0, +1) when angle = +heading_rad!
+            return (heading_deg as f32).to_radians();
         }
         let (east, north, _) = enu_basis(lat_deg, lon_deg);
         let h_rad = heading_deg.to_radians();
@@ -149,16 +152,16 @@ impl CameraFrame {
         let c0 = self.vp * p0.extend(1.0);
         let c1 = self.vp * p1.extend(1.0);
         if c0.w.abs() < 1e-4 || c1.w.abs() < 1e-4 {
-            return -(heading_deg as f32).to_radians();
+            return (heading_deg as f32).to_radians();
         }
         let ndc0 = c0.truncate() / c0.w;
         let ndc1 = c1.truncate() / c1.w;
         let dx = (ndc1.x - ndc0.x) * self.aspect;
         let dy = ndc1.y - ndc0.y;
         if dx * dx + dy * dy < 1e-10 {
-            return -(heading_deg as f32).to_radians();
+            return (heading_deg as f32).to_radians();
         }
-        -dx.atan2(dy)
+        dx.atan2(dy)
     }
 }
 
@@ -546,7 +549,7 @@ impl PlanetCamera {
         pos_flat: Vec2,
     ) -> f32 {
         if self.morph > 0.75 {
-            return -(heading_deg as f32).to_radians();
+            return (heading_deg as f32).to_radians();
         }
         let (east, north, _) = enu_basis(lat_deg, lon_deg);
         let h_rad = heading_deg.to_radians();
@@ -564,16 +567,49 @@ impl PlanetCamera {
         let c0 = vp * p0.extend(1.0);
         let c1 = vp * p1.extend(1.0);
         if c0.w.abs() < 1e-4 || c1.w.abs() < 1e-4 {
-            return -(heading_deg as f32).to_radians();
+            return (heading_deg as f32).to_radians();
         }
         let ndc0 = c0.truncate() / c0.w;
         let ndc1 = c1.truncate() / c1.w;
         let dx = (ndc1.x - ndc0.x) * self.aspect as f32;
         let dy = ndc1.y - ndc0.y;
         if dx * dx + dy * dy < 1e-10 {
-            return -(heading_deg as f32).to_radians();
+            return (heading_deg as f32).to_radians();
         }
-        // In entities.wgsl rot2d(p, angle), +Y is nose up, so clockwise angle from +Y is -atan2(dx, dy)
-        -dx.atan2(dy)
+        // In entities.wgsl rot2d(p, a) = (px*cos a - py*sin a, px*sin a + py*cos a),
+        // +Y is nose up, so clockwise screen heading (dx, dy) aligns nose with (dx, dy) at +atan2(dx, dy)!
+        dx.atan2(dy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wgsl_rot2d(p: (f32, f32), a: f32) -> (f32, f32) {
+        let (c, s) = (a.cos(), a.sin());
+        (p.0 * c - p.1 * s, p.0 * s + p.1 * c)
+    }
+
+    #[test]
+    fn heading_projection_aligns_aircraft_nose_with_travel_direction() {
+        let cam = PlanetCamera::new(40.0, -70.0, 2_000.0, 16.0 / 9.0);
+        let frame = cam.frame(1920.0, 1080.0);
+        let anchor = WorldAnchor::from_geodetic(40.0, -70.0, 10_000.0);
+
+        // East (HDG 090°): screen right p=(+1, 0) must map to SDF nose rp=(0, +1)!
+        let a_east = frame.project_heading_rad(40.0, -70.0, 90.0, anchor.pos_globe, anchor.pos_flat);
+        let rp_east = wgsl_rot2d((1.0, 0.0), a_east);
+        assert!(rp_east.0.abs() < 0.05 && rp_east.1 > 0.95, "East nose mismatch: {rp_east:?}");
+
+        // West (HDG 270°): screen left p=(-1, 0) must map to SDF nose rp=(0, +1)!
+        let a_west = frame.project_heading_rad(40.0, -70.0, 270.0, anchor.pos_globe, anchor.pos_flat);
+        let rp_west = wgsl_rot2d((-1.0, 0.0), a_west);
+        assert!(rp_west.0.abs() < 0.05 && rp_west.1 > 0.95, "West nose mismatch: {rp_west:?}");
+
+        // North (HDG 000°): screen up p=(0, +1) must map to SDF nose rp=(0, +1)!
+        let a_north = frame.project_heading_rad(40.0, -70.0, 0.0, anchor.pos_globe, anchor.pos_flat);
+        let rp_north = wgsl_rot2d((0.0, 1.0), a_north);
+        assert!(rp_north.0.abs() < 0.05 && rp_north.1 > 0.95, "North nose mismatch: {rp_north:?}");
     }
 }

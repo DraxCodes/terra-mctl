@@ -660,12 +660,12 @@ fn draw_article_reader_body(
                         let status_hdr = if item.article_fetching {
                             "SYNCING FULL ARTICLE BODY..."
                         } else {
-                            "SOURCE SUMMARY (PUBLISHER FULL TEXT UNAVAILABLE / PAYWALLED)"
+                            "WIRE DISPATCH SUMMARY (FULL EDITORIAL TEXT NOT EMBEDDED)"
                         };
                         ui.label(
                             RichText::new(status_hdr)
                                 .font(FontId::monospace(8.8_f32))
-                                .color(pal.warn)
+                                .color(pal.info)
                                 .strong(),
                         );
                         if !item.summary.is_empty() {
@@ -685,10 +685,10 @@ fn draw_article_reader_body(
     ui.horizontal(|ui| {
         let pin_lbl = match item.location_precision {
             LocationPrecision::Street | LocationPrecision::Landmark => {
-                "PIN & ZOOM TO EXACT STREET (1.8 km)"
+                "FLY TO EVENT LOCATION (1.8 km)"
             }
             LocationPrecision::City => "FLY TO CITY & LOAD STREET MAP",
-            _ => "RESOLVE & FLY TO LOCATION",
+            _ => "FLY TO EVENT REGION",
         };
         if ui
             .add(

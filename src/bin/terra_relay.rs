@@ -3312,6 +3312,30 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             extra_headers: vec![("Accept", "application/xml, text/xml")],
             persist_disk: true,
         }),
+        "/api/news/npr" => Ok(UpstreamSpec {
+            cache_key: "news:npr".into(),
+            url: "https://feeds.npr.org/1004/rss.xml".into(),
+            ttl: TTL_EVENTS,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: true,
+        }),
+        "/api/news/abc-au" => Ok(UpstreamSpec {
+            cache_key: "news:abc_au".into(),
+            url: "https://www.abc.net.au/news/feed/51120/rss.xml".into(),
+            ttl: TTL_EVENTS,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: true,
+        }),
+        "/api/news/un-news" => Ok(UpstreamSpec {
+            cache_key: "news:un_news".into(),
+            url: "https://news.un.org/feed/subscribe/en/news/all/rss.xml".into(),
+            ttl: TTL_EVENTS,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: true,
+        }),
         "/api/news/article" => {
             let params = parse_query_params(query);
             let raw_url = params
@@ -3337,6 +3361,11 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
                 "france24.com",
                 "www.theguardian.com",
                 "theguardian.com",
+                "www.npr.org",
+                "npr.org",
+                "www.abc.net.au",
+                "abc.net.au",
+                "news.un.org",
                 "subtelforum.com",
                 "www.subtelforum.com",
             ];
