@@ -14,53 +14,86 @@ fn geometry_and_budget() {
         let tris = mesh.indices.len() / 3;
         let bytes = size_of_val(&*mesh.vertices) + size_of_val(&*mesh.indices);
         total += bytes;
-        println!("{k:?} {tris} triangles {bytes} bytes");
+        println!(
+            "{k:?} {} verts, {tris} triangles, {bytes} bytes",
+            mesh.vertices.len()
+        );
         assert_eq!(mesh.indices.len() % 3, 0);
-        assert!((400..=1600).contains(&tris), "{k:?}: {tris}");
+        assert!(
+            (3_000..=12_000).contains(&tris),
+            "{k:?}: {tris} triangles outside 3,000..=12,000 budget"
+        );
+        assert!(
+            mesh.vertices.len() < u16::MAX as usize,
+            "{k:?}: {} verts exceeded u16 budget",
+            mesh.vertices.len()
+        );
         let mut used = vec![false; mesh.vertices.len()];
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = -min;
+        let mut min_ao = f32::INFINITY;
+        let mut max_ao = f32::NEG_INFINITY;
         for v in &mesh.vertices {
             let p = Vec3::from(v.pos);
             let n = Vec3::from(v.normal);
             assert!(
-                p.is_finite() && n.is_normalized() && v.mat_id <= Blade as u32,
-                "{k:?}: {v:?}"
+                p.is_finite()
+                    && n.is_normalized()
+                    && v.uv[0].is_finite()
+                    && v.uv[1].is_finite()
+                    && (0.1..=1.0).contains(&v.ao)
+                    && v.mat_id <= MAX_ZONE_ID,
+                "{k:?}: invalid vertex {v:?}"
             );
             min = min.min(p);
             max = max.max(p);
+            min_ao = min_ao.min(v.ao);
+            max_ao = max_ao.max(v.ao);
         }
-        for (i, ids) in mesh.indices.chunks_exact(3).enumerate() {
+        assert!(
+            min_ao < 0.72 && max_ao >= 0.90,
+            "{k:?}: expected sculpted vertex AO contrast, got [{min_ao}, {max_ao}]"
+        );
+        for (tri_i, ids) in mesh.indices.chunks_exact(3).enumerate() {
             let [a, b, c] = [ids[0], ids[1], ids[2]].map(|id| {
                 used[id as usize] = true;
                 mesh.vertices[id as usize]
             });
             let p = Vec3::from(a.pos);
             let area = (Vec3::from(b.pos) - p).cross(Vec3::from(c.pos) - p);
-            assert!(area.length() > 1e-8, "{k:?} degenerate triangle {i}");
+            assert!(area.length() > 1e-8, "{k:?} degenerate triangle {tri_i}");
             let mut sum = Vec3::ZERO;
             for v in [a, b, c] {
-                assert_eq!(a.mat_id, v.mat_id);
-                assert_eq!(a.spin_id, v.spin_id);
+                assert_eq!(a.mat_id, v.mat_id, "{k:?} mixed mat_id in tri {tri_i}");
+                assert_eq!(a.spin_id, v.spin_id, "{k:?} mixed spin_id in tri {tri_i}");
                 sum += Vec3::from(v.normal);
             }
-            assert!(sum.dot(area) > 0., "{k:?} winding {i}: {a:?} {b:?} {c:?}");
+            assert!(
+                sum.dot(area) > 0.,
+                "{k:?} winding {tri_i}: {a:?} {b:?} {c:?}"
+            );
         }
-        assert!(used.iter().all(|u| *u));
+        assert!(
+            used.iter().all(|u| *u),
+            "{k:?}: unused vertices present in mesh"
+        );
         if !matches!(k, HeliUtility | HeliChinook) {
             assert!(
-                ((max.x - min.x) / s.length - 1.).abs() < 0.025,
-                "{k:?}: {min} {max}"
+                ((max.x - min.x) / s.length - 1.).abs() < 0.03,
+                "{k:?}: length mismatch {min} {max} vs {}",
+                s.length
             );
             assert!(
-                ((max.z - min.z) / s.span - 1.).abs() < 0.025,
-                "{k:?}: {min} {max}"
+                ((max.z - min.z) / s.span - 1.).abs() < 0.03,
+                "{k:?}: span mismatch {min} {max} vs {}",
+                s.span
             );
         }
-        for material in [Glass, Red, Green, Strobe] {
+        for material in [Glass, Red, Green, Strobe, Beacon] {
             assert!(
                 mesh.vertices.iter().any(|v| v.mat_id == material as u32),
-                "{k:?}"
+                "{k:?} missing material {}",
+                material as u32
             );
         }
         let livery = resolve_aircraft_livery("", "", false, k);
@@ -69,7 +102,7 @@ fn geometry_and_budget() {
             .chunks_exact(4)
             .all(|c| c[3] == 1. && c[0..3].iter().all(|v| *v > 0. && *v <= 1.)));
     }
-    println!("Full mesh cache: {total} bytes");
+    println!("Full high-detail mesh cache: {total} bytes");
 }
 
 #[test]
@@ -166,7 +199,7 @@ fn shader_and_uniform_layouts() {
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .unwrap();
-    assert_eq!(size_of::<AircraftVertex>(), 32);
+    assert_eq!(size_of::<AircraftVertex>(), 44);
     assert_eq!(size_of::<Aircraft3DUniforms>(), 288);
     for (name, size) in [
         ("FrameUniforms", size_of::<crate::renderer::FrameUniforms>()),

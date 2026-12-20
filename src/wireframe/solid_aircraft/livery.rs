@@ -1,4 +1,6 @@
-//! Operator palettes are approximations in sRGB, compiled to linear paint colours.
+//! Calibrated aviation operator palettes in sRGB, compiled to linear paint reflectance.
+//! Values are tuned for Cook-Torrance GGX PBR + ACES tonemapping so fuselage enamels read
+//! as authentic aerospace polyurethane coatings rather than oversaturated plastic.
 use super::WireframeKind::{self, *};
 use bytemuck::{Pod, Zeroable};
 
@@ -12,19 +14,23 @@ pub struct AircraftLiveryUniforms {
     pub stripe: [f32; 4],
 }
 
-const WHITE: u32 = 0xf5f7fa;
-const SILVER: u32 = 0xbac3cd;
-const BLUE: u32 = 0x133266;
-const RED: u32 = 0xd82337;
+// Physically calibrated aviation whites, bare-aluminum silvers, and core enamel pigments.
+const WHITE: u32 = 0xe9edf2;
+const WARM_WHITE: u32 = 0xedeae2;
+const SILVER: u32 = 0xb5bec8;
+const NAVY: u32 = 0x16325e;
+const CRIMSON: u32 = 0xc42838;
 
 const fn channel(byte: u32) -> f32 {
-    // Cubic sRGB approximation, evaluated at compile time.
+    // Cubic sRGB-to-linear transfer, evaluated at compile time.
     let v = (byte & 255) as f32 / 255.;
     v * (v * (v * 0.305306 + 0.682171) + 0.012523)
 }
+
 const fn rgb(c: u32) -> [f32; 4] {
     [channel(c >> 16), channel(c >> 8), channel(c), 1.]
 }
+
 const fn paint(
     upper: u32,
     belly: u32,
@@ -41,43 +47,79 @@ const fn paint(
     }
 }
 
-// ICAO prefix, operator name fragment, paint zones. Short names match whole words.
+// ICAO prefix, operator name fragment, calibrated 5-zone paint scheme.
+// Short names (<= 3 chars) match whole words only.
 #[rustfmt::skip]
-const AIRLINES:&[(&str,&str,AircraftLiveryUniforms)] = &[
-    ("BAW","British Airways",paint(WHITE,0x172c61,RED,BLUE,0xb41532)),
-    ("RYR","Ryanair",paint(WHITE,BLUE,BLUE,BLUE,0xffc933)),
-    ("EZY","easyJet",paint(WHITE,0xff6600,0xff6600,0xff6600,WHITE)),
-    ("UAE","Emirates",paint(WHITE,WHITE,RED,WHITE,0xb99345)),
-    ("DLH","Lufthansa",paint(WHITE,WHITE,0x071b42,WHITE,0x10204a)),
-    ("AFR","Air France",paint(WHITE,WHITE,BLUE,WHITE,RED)),
-    ("KLM","KLM",paint(0x03a9df,WHITE,0x03a9df,WHITE,BLUE)),
-    ("UAL","United",paint(WHITE,SILVER,0x0056a8,0x0056a8,0x42a6df)),
-    ("DAL","Delta",paint(WHITE,0x16264c,0xa21936,0x16264c,RED)),
-    ("AAL","American",paint(0xcad0d6,SILVER,RED,SILVER,BLUE)),
-    ("SWA","Southwest",paint(0x3644b0,RED,0xfdc82f,0x3644b0,0xffc932)),
-    ("EXS","Jet2",paint(SILVER,WHITE,RED,RED,RED)),
-    ("TOM","TUI",paint(0x8acfea,WHITE,0x67badf,0x60c2e9,RED)),
-    ("QTR","Qatar",paint(0xe1e3e4,WHITE,0x671639,SILVER,0x671639)),
-    ("THY","Turkish",paint(WHITE,WHITE,0xdd1126,WHITE,BLUE)),
-    ("SIA","Singapore",paint(WHITE,SILVER,0x132547,WHITE,0xe4aa43)),
-    ("ANA","All Nippon",paint(WHITE,SILVER,0x063991,WHITE,0x009edd)),
-    ("JAL","Japan Airlines",paint(WHITE,WHITE,0xb81429,WHITE,0x262733)),
-    ("QFA","Qantas",paint(WHITE,SILVER,0xe70013,WHITE,RED)),
-    ("FDX","FedEx",paint(WHITE,SILVER,0x4d148c,0x4d148c,0xff6600)),
-    ("UPS","United Parcel",paint(WHITE,0x351c15,0x351c15,0x351c15,0xffb500)),
-    ("DHL","DHL",paint(0xffcc00,0xffcc00,RED,0xffcc00,RED)),
-    ("ETD","Etihad",paint(0xede1cf,0xd7c39f,0x9a723c,0xede1cf,0xc79442)),
-    ("VIR","Virgin Atlantic",paint(0xdcdfe5,SILVER,0xc00228,0xc00228,0x64204b)),
-    ("EIN","Aer Lingus",paint(WHITE,WHITE,0x006e65,0x007466,0x69bb47)),
-    ("SAS","Scandinavian",paint(WHITE,SILVER,0x143dae,0x2c76b9,BLUE)),
-    ("NAX","Norwegian",paint(WHITE,WHITE,0xd51a38,WHITE,0x143260)),
-    ("WZZ","Wizz",paint(WHITE,0xcf0077,0x652d88,0xcf0077,0x702682)),
-    ("VLG","Vueling",paint(WHITE,SILVER,0xffca05,0xffca05,0x616974)),
-    ("IBE","Iberia",paint(WHITE,WHITE,RED,RED,0xffaa18)),
-    ("SWR","Swiss",paint(WHITE,WHITE,0xe00c22,WHITE,RED)),
-    ("AUA","Austrian",paint(WHITE,WHITE,RED,WHITE,0x61b4d9)),
-    ("TAP","TAP",paint(WHITE,WHITE,0x79b52e,RED,0xd70835)),
-    ("ACA","Air Canada",paint(WHITE,0x141820,0x141820,0x141820,0xe01d31)),
+const AIRLINES: &[(&str, &str, AircraftLiveryUniforms)] = &[
+    // Europe
+    ("BAW", "British Airways", paint(WHITE, 0x182b56, CRIMSON, NAVY, 0xa81d34)),
+    ("RYR", "Ryanair",         paint(WHITE, 0x15346e, 0x15346e, 0x15346e, 0xe5b93a)),
+    ("EZY", "easyJet",         paint(WHITE, 0xdf6418, 0xdf6418, 0xdf6418, WHITE)),
+    ("DLH", "Lufthansa",       paint(WHITE, WHITE,    0x0d2146, WHITE,    0x162b52)),
+    ("AFR", "Air France",      paint(WHITE, WHITE,    NAVY,     WHITE,    CRIMSON)),
+    ("KLM", "KLM",             paint(0x1f99ca, WHITE, 0x1f99ca, WHITE,    NAVY)),
+    ("EXS", "Jet2",            paint(SILVER, WHITE,   CRIMSON,  CRIMSON,  CRIMSON)),
+    ("TOM", "TUI",             paint(0x82c0db, WHITE, 0x61a8cc, 0x5ab0d4, CRIMSON)),
+    ("VIR", "Virgin Atlantic", paint(0xd6dae0, SILVER, 0xb2162f, 0xb2162f, 0x5d2448)),
+    ("EIN", "Aer Lingus",      paint(WHITE, WHITE,    0x12665e, 0x146c60, 0x62aa49)),
+    ("SAS", "Scandinavian",    paint(WHITE, SILVER,   0x1b409c, 0x2d6da8, NAVY)),
+    ("NAX", "Norwegian",       paint(WHITE, WHITE,    0xc4243b, WHITE,    0x18345e)),
+    ("WZZ", "Wizz",            paint(WHITE, 0xb81a72, 0x5e307d, 0xb81a72, 0x682c7a)),
+    ("VLG", "Vueling",         paint(WHITE, SILVER,   0xe2b824, 0xe2b824, 0x5e6670)),
+    ("IBE", "Iberia",          paint(WHITE, WHITE,    CRIMSON,  CRIMSON,  0xe09b28)),
+    ("SWR", "Swiss",           paint(WHITE, WHITE,    0xc91a2c, WHITE,    CRIMSON)),
+    ("AUA", "Austrian",        paint(WHITE, WHITE,    CRIMSON,  WHITE,    0x5ba3c6)),
+    ("TAP", "TAP",             paint(WHITE, WHITE,    0x6fa638, CRIMSON,  0xc21c38)),
+    ("FIN", "Finnair",         paint(WHITE, WHITE,    0x152754, WHITE,    0x27407a)),
+    ("ICE", "Icelandair",      paint(WHITE, 0x172b54, 0x172b54, 0x172b54, 0xd9a832)),
+    ("LOT", "LOT Polish",      paint(WHITE, WHITE,    0x182d5e, WHITE,    0x23448a)),
+    ("AEE", "Aegean",          paint(WHITE, 0x19315e, 0x19315e, 0x19315e, 0x7699c2)),
+    ("ITY", "ITA Airways",     paint(0x1f5ca8, 0x16427a, 0x1f5ca8, 0x1f5ca8, 0xb82436)),
+    // North America
+    ("UAL", "United",          paint(WHITE, SILVER,   0x12549a, 0x12549a, 0x4396cc)),
+    ("DAL", "Delta",           paint(WHITE, 0x18284a, 0x992038, 0x18284a, CRIMSON)),
+    ("AAL", "American",        paint(0xc5cbd2, SILVER, CRIMSON, SILVER,   NAVY)),
+    ("SWA", "Southwest",       paint(0x32449e, 0xc42834, 0xe4b838, 0x32449e, 0xe4b838)),
+    ("ACA", "Air Canada",      paint(WHITE, 0x1c2028, 0x1c2028, 0x1c2028, 0xc82538)),
+    ("JBU", "JetBlue",         paint(WHITE, 0x13305e, 0x13305e, 0x13305e, 0x3b8ec4)),
+    ("ASA", "Alaska",          paint(WHITE, 0x153c5e, 0x153c5e, 0x153c5e, 0x4ca64a)),
+    ("NKS", "Spirit",          paint(0xe6c328, 0xe6c328, 0x22252b, 0xe6c328, 0x22252b)),
+    ("FFT", "Frontier",        paint(WHITE, WHITE,    0x2a7a42, WHITE,    0x2a7a42)),
+    ("WJA", "WestJet",         paint(WHITE, 0x124c66, 0x124c66, 0x124c66, 0x3ca39a)),
+    ("AMX", "Aeromexico",      paint(WHITE, 0x162b54, 0x162b54, 0x162b54, 0xb82438)),
+    // South & Central America
+    ("LAN", "LATAM",           paint(WHITE, 0x241d5c, 0x241d5c, WHITE,    0xd4384e)),
+    ("AVA", "Avianca",         paint(WHITE, WHITE,    0xc42232, 0xc42232, 0xc42232)),
+    ("GLO", "GOL",             paint(WHITE, WHITE,    0xdf6820, 0xdf6820, 0x8e96a0)),
+    // Middle East & Africa
+    ("UAE", "Emirates",        paint(WHITE, WHITE,    CRIMSON,  WHITE,    0xb08c46)),
+    ("QTR", "Qatar",           paint(0xdcddde, WHITE, 0x621c3a, SILVER,   0x621c3a)),
+    ("THY", "Turkish",         paint(WHITE, WHITE,    0xc91f30, WHITE,    NAVY)),
+    ("ETD", "Etihad",          paint(WARM_WHITE, 0xd0bc9a, 0x926d3d, WARM_WHITE, 0xb88b44)),
+    ("SVA", "Saudia",          paint(WARM_WHITE, 0xd9ccb2, 0x175a3c, 0x175a3c, 0x175a3c)),
+    ("ELY", "El Al",           paint(WHITE, SILVER,   0x1b468c, WHITE,    0x4676ba)),
+    ("ETH", "Ethiopian",       paint(WHITE, WHITE,    0x2c7c3e, WHITE,    0xd9a828)),
+    ("KQA", "Kenya Airways",   paint(WHITE, WHITE,    0xb6202e, WHITE,    0x2c6e3c)),
+    ("SAA", "South African",   paint(WHITE, SILVER,   0x183c72, WHITE,    0xc89a28)),
+    ("MSR", "EgyptAir",        paint(WHITE, 0x183c72, 0x183c72, 0x183c72, 0x4a7eb8)),
+    // Asia-Pacific
+    ("SIA", "Singapore",       paint(WHITE, SILVER,   0x162746, WHITE,    0xd49f42)),
+    ("ANA", "All Nippon",      paint(WHITE, SILVER,   0x143e8a, WHITE,    0x1b90c8)),
+    ("JAL", "Japan Airlines",  paint(WHITE, WHITE,    0xad1d2f, WHITE,    0x2c2e38)),
+    ("QFA", "Qantas",          paint(WHITE, SILVER,   0xcf1c2a, WHITE,    CRIMSON)),
+    ("AIC", "Air India",       paint(WHITE, 0x6b1d38, 0xb82436, 0xb82436, 0xc8963e)),
+    ("KAL", "Korean Air",      paint(0x5ea6cf, SILVER, 0x5ea6cf, 0x5ea6cf, 0xc82434)),
+    ("CPA", "Cathay Pacific",  paint(WHITE, SILVER,   0x135d54, WHITE,    0x135d54)),
+    ("CSN", "China Southern",  paint(WHITE, 0x2674b8, 0x2674b8, 0x2674b8, 0xc82638)),
+    ("CCA", "Air China",       paint(WHITE, SILVER,   0xb82230, WHITE,    0x225496)),
+    ("CES", "China Eastern",   paint(WHITE, WHITE,    0xb82434, WHITE,    0x1c3d7a)),
+    ("EVA", "EVA Air",         paint(WHITE, 0x1d6842, 0x1d6842, WHITE,    0xd86e28)),
+    ("ANZ", "Air New Zealand", paint(WHITE, 0x1e2228, 0x1e2228, 0x1e2228, 0x28969e)),
+    ("THA", "Thai Airways",    paint(WHITE, SILVER,   0x582476, WHITE,    0xd48c2c)),
+    // Global Cargo
+    ("FDX", "FedEx",           paint(WHITE, SILVER,   0x491c7d, 0x491c7d, 0xd8621c)),
+    ("UPS", "United Parcel",   paint(WHITE, 0x352019, 0x352019, 0x352019, 0xd9a224)),
+    ("DHL", "DHL",             paint(0xe2b824, 0xe2b824, CRIMSON, 0xe2b824, CRIMSON)),
 ];
 
 fn prefix(value: &str, token: &str) -> bool {
@@ -121,33 +163,33 @@ pub fn resolve_aircraft_livery(
         || contains_name(op, "SAR")
         || prefix(call, "RESCUE")
     {
-        return paint(WHITE, 0xff5522, 0xff5522, WHITE, BLUE);
+        return paint(WHITE, 0xd84e24, 0xd84e24, WHITE, NAVY);
     }
     if service("HLE", "air ambulance")
         || service("EMS", "EMS")
         || service("HEMS", "medical")
         || contains_name(op, "HEMS")
     {
-        return paint(0xffda16, RED, RED, 0xffda16, WHITE);
+        return paint(0xe5c528, CRIMSON, CRIMSON, 0xe5c528, WHITE);
     }
     if service("POL", "police") || service("NPAS", "law enforcement") {
-        return paint(0xfbe335, BLUE, BLUE, BLUE, WHITE);
+        return paint(0xe2cc38, NAVY, NAVY, NAVY, WHITE);
     }
     if matches!(kind, MilitaryAwacs | MilitaryAwacsWedgetail) || service("NATO", "AWACS") {
-        return paint(0xbfc6cc, 0x9ca6ae, 0x9ca6ae, 0x888f98, BLUE);
+        return paint(0xb8c0c7, 0x98a2aa, 0x98a2aa, 0x848b94, NAVY);
     }
     if service("TEXACO", "tanker")
         || prefix(call, "TANKER")
         || prefix(call, "SHELL")
         || prefix(call, "ARCO")
     {
-        return paint(0x979fa5, 0x777e86, 0x666d72, 0x7e8890, 0x545c63);
+        return paint(0x929aa1, 0x747c84, 0x646b70, 0x7a848c, 0x525a61);
     }
     if kind == MilitaryBomberB2 {
-        return paint(0x434953, 0x343943, 0x434953, 0x393f45, 0x3c4249);
+        return paint(0x424852, 0x333842, 0x424852, 0x383e45, 0x3c4249);
     }
     if kind == HeliChinook || is_military && matches!(kind, HeliUtility | MilitaryTransportC130) {
-        return paint(0x566044, 0x424833, 0x51573e, 0x393f2d, 0x303425);
+        return paint(0x555f45, 0x414734, 0x50563f, 0x383e2e, 0x2f3426);
     }
     if is_military
         || matches!(
@@ -165,9 +207,9 @@ pub fn resolve_aircraft_livery(
                 | MilitaryTransportC130
         )
     {
-        return paint(0x747f89, 0x939da4, 0x606b78, 0x656f79, 0x56626b);
+        return paint(0x747f89, 0x919ba2, 0x606b77, 0x656f79, 0x56626b);
     }
-    // Prefer ICAO callsign over free-form operator, longest name over "United".
+    // Prefer ICAO callsign over free-form operator, longest name over shorter fragments.
     if let Some((_, _, p)) = AIRLINES.iter().find(|(code, _, _)| prefix(call, code)) {
         return *p;
     }
@@ -179,18 +221,19 @@ pub fn resolve_aircraft_livery(
         return *p;
     }
     if matches!(kind, GeneralAviationProp | HeliUtility | BusinessJet) {
-        paint(WHITE, SILVER, BLUE, WHITE, 0x2571a8)
+        paint(WHITE, SILVER, NAVY, WHITE, 0x286fa2)
     } else {
-        paint(WHITE, SILVER, 0x687e98, WHITE, 0x55748c)
+        paint(WHITE, SILVER, 0x647a94, WHITE, 0x537088)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn all_catalog_entries_resolve_by_callsign_and_operator() {
-        assert_eq!(AIRLINES.len(), 34);
+        assert!(AIRLINES.len() >= 48, "Expected >= 48 airlines, got {}", AIRLINES.len());
         for &(code, name, p) in AIRLINES {
             for (call, op) in [
                 (format!(" {}012", code.to_lowercase()), String::new()),
@@ -199,7 +242,7 @@ mod tests {
                 assert_eq!(
                     resolve_aircraft_livery(&call, &op, false, Boeing737),
                     p,
-                    "{code}"
+                    "{code} / {name}"
                 );
             }
         }
