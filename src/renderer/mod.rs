@@ -2153,10 +2153,13 @@ impl PlanetRenderer {
 
             // Wave 2 Phase 12: WSPR.live Global Great-Circle HF Radio Propagation Arcs
             if config.layers.wspr_rf {
-                for (idx, arc) in telemetry.wave2.wspr_arcs.iter().take(220).enumerate() {
-                    let segs = 10usize;
-                    let seed = (idx as f32 * 0.193) % 1.0;
-                    let kind = if arc.band_m >= 40 { 8u32 } else { 11u32 };
+                for (idx, arc) in telemetry.wave2.wspr_arcs.iter().take(65).enumerate() {
+                    let segs = 14usize;
+                    let seed = if arc.band_m >= 40 {
+                        0.55 + ((idx as f32 * 0.073) % 0.42)
+                    } else {
+                        (idx as f32 * 0.073) % 0.45
+                    };
                     let p_a = geodetic_to_world_dvec3(arc.tx_lat, arc.tx_lon, 0.0).normalize();
                     let p_b = geodetic_to_world_dvec3(arc.rx_lat, arc.rx_lon, 0.0).normalize();
                     let dot = p_a.dot(p_b).clamp(-1.0, 1.0);
@@ -2165,7 +2168,7 @@ impl PlanetRenderer {
                         continue;
                     }
                     let sin_o = omega.sin();
-                    let peak_alt_m = (arc.dist_km as f64 * 45.0).clamp(120_000.0, 520_000.0);
+                    let peak_alt_m = (arc.dist_km as f64 * 32.0).clamp(80_000.0, 340_000.0);
                     for s in 0..segs {
                         if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
                             break;
@@ -2176,9 +2179,8 @@ impl PlanetRenderer {
                             let w0 = ((1.0 - t) * omega).sin() / sin_o;
                             let w1 = (t * omega).sin() / sin_o;
                             let u = (p_a * w0 + p_b * w1).normalize();
-                            let h = 15_000.0 + peak_alt_m * (t * std::f64::consts::PI).sin();
-                            let lat = u.y.asin().to_degrees();
-                            let lon = u.x.atan2(u.z).to_degrees();
+                            let h = 12_000.0 + peak_alt_m * (t * std::f64::consts::PI).sin();
+                            let (lat, lon, _) = crate::geodesy::world_to_geodetic(u);
                             (geodetic_to_world_vec3(lat, lon, h), geodetic_to_flat_vec2(lat, lon), lon)
                         };
                         let (g0, f0, lo0) = interp(t0);
@@ -2188,14 +2190,14 @@ impl PlanetRenderer {
                                 pos_globe: g0.to_array(),
                                 pos_flat: f0.to_array(),
                                 phase: t0 as f32,
-                                kind,
+                                kind: 14,
                                 seed,
                             });
                             self.line_scratch.push(LineVertex {
                                 pos_globe: g1.to_array(),
                                 pos_flat: f1.to_array(),
                                 phase: t1 as f32,
-                                kind,
+                                kind: 14,
                                 seed,
                             });
                         }

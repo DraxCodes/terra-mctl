@@ -374,7 +374,7 @@ pub struct LayerConfig {
     #[serde(default)]
     pub biodiversity: bool,
     // Wave 2 Layers (Phases 11–16: RF/Ionosphere, Frontier Space, Deep Earth, Population & Cyber OSINT)
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub wspr_rf: bool,
     #[serde(default = "default_true")]
     pub orbital_decay: bool,
@@ -469,7 +469,7 @@ impl Default for LayerConfig {
             humanitarian_events: true,
             ground_mobility: false,
             biodiversity: false,
-            wspr_rf: true,
+            wspr_rf: false,
             orbital_decay: true,
             meteor_streaks: true,
             neutrinos_grb: true,

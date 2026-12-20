@@ -222,6 +222,15 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         let pulse = 0.82 + 0.18 * sin(time * 3.5 + in.seed * 6.28);
         col = hex_rgb(255.0, 73.0, 178.0) * 1.05 * pulse;
         alpha = 0.88;
+    } else if (in.kind == 14u) {
+        // WSPR.live Global HF Radio Propagation Arcs — restrained translucent filament + subtle RF packet pulse
+        let q = fract(in.phase * 1.2 - time * 0.28 + in.seed * 4.3);
+        let d = min(q, 1.0 - q);
+        let pkt = exp(-260.0 * d * d);
+        let arc_fade = smoothstep(0.0, 0.12, in.phase) * (1.0 - smoothstep(0.88, 1.0, in.phase));
+        col = mix(hex_rgb(64.0, 210.0, 255.0) * 0.55, hex_rgb(255.0, 212.0, 110.0) * 0.85, step(0.5, in.seed))
+            + hex_rgb(220.0, 250.0, 255.0) * pkt * 0.65;
+        alpha = (0.14 + 0.34 * pkt) * arc_fade;
     } else {
         col = hex_rgb(255.0, 190.0, 92.0) * 0.70;
         alpha = 0.45;
