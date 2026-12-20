@@ -501,6 +501,12 @@ pub fn draw_hud(
     let pal = HudPalette::for_theme(config.theme);
     let now = Utc::now();
 
+    let news_preset_now = config.active_preset == Some(LayerPreset::News);
+    if telemetry.news_preset_active != news_preset_now {
+        telemetry.news_preset_active = news_preset_now;
+        telemetry.ticker_dirty = true;
+    }
+
     // Only rebuild egui Visuals when the active visual theme changes (saves per-frame allocations)
     let visuals_theme_id = Id::new("terra_hud_visuals_theme");
     let prev_theme = ctx.data_mut(|d| d.get_temp::<Option<StyleTheme>>(visuals_theme_id).flatten());

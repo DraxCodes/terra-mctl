@@ -106,9 +106,18 @@ impl EndpointHealthRow {
 #[derive(Debug, Clone)]
 pub(crate) struct BackendStatusView {
     pub relay_enabled: bool,
+    pub relay_connected: bool,
+    pub legacy_relay: bool,
+    pub relay_version: String,
+    pub uptime_label: String,
+    pub rtt_ms: Option<u32>,
     pub relay_url_masked: String,
     pub hydrated_feeds: usize,
     pub total_feeds: usize,
+    pub hydration_complete: bool,
+    pub cache_summary: String,
+    pub pmtiles_ready: Option<bool>,
+    pub db_status: String,
     pub vector_source_summary: String,
     pub sat_cache_summary: String,
 }
@@ -474,13 +483,94 @@ impl HealthViewData {
         );
 
         let total_feeds = endpoints.len();
+        let (
+            relay_connected,
+            legacy_relay,
+            relay_version,
+            uptime_label,
+            rtt_ms,
+            backend_hyd_warm,
+            backend_hyd_total,
+            hydration_complete,
+            cache_summary,
+            pmtiles_ready,
+            db_status,
+        ) = if let Some(ref bs) = telemetry.backend_status {
+            let up = if bs.uptime_s >= 3600 {
+                format!("{}h {}m", bs.uptime_s / 3600, (bs.uptime_s % 3600) / 60)
+            } else {
+                format!("{}m {}s", bs.uptime_s / 60, bs.uptime_s % 60)
+            };
+            let total_reqs = bs.cache.hits + bs.cache.misses;
+            let hit_pct = if total_reqs > 0 {
+                (bs.cache.hits as f64 * 100.0) / total_reqs as f64
+            } else {
+                0.0
+            };
+            let ram_mb = bs.cache.ram_bytes as f64 / (1024.0 * 1024.0);
+            let disk_mb = bs.cache.disk_bytes as f64 / (1024.0 * 1024.0);
+            let cache_str = format!(
+                "{hit_pct:.0}% hit · {} keys · {ram_mb:.1} MiB RAM · {disk_mb:.0} MiB disk · {} stale",
+                bs.cache.entries, bs.cache.stale_served
+            );
+            let db_str = if bs.db_status == "not_wired" || bs.db_status.is_empty() {
+                "Not connected to relay".to_string()
+            } else {
+                bs.db_status.clone()
+            };
+            (
+                bs.connected,
+                bs.legacy_relay,
+                bs.version.clone(),
+                up,
+                if bs.rtt_ms > 0 { Some(bs.rtt_ms) } else { None },
+                if bs.hydration.total > 0 {
+                    bs.hydration.warm as usize
+                } else {
+                    hydrated_feeds
+                },
+                if bs.hydration.total > 0 {
+                    bs.hydration.total as usize
+                } else {
+                    total_feeds
+                },
+                bs.hydration.complete,
+                cache_str,
+                Some(bs.pmtiles_ready),
+                db_str,
+            )
+        } else {
+            (
+                false,
+                false,
+                "—".to_string(),
+                "—".to_string(),
+                None,
+                hydrated_feeds,
+                total_feeds,
+                hydrated_feeds >= total_feeds && total_feeds > 0,
+                "Awaiting /api/system/status".to_string(),
+                None,
+                "Not connected to relay".to_string(),
+            )
+        };
+
         Self {
             endpoints,
             backend: BackendStatusView {
                 relay_enabled,
+                relay_connected,
+                legacy_relay,
+                relay_version,
+                uptime_label,
+                rtt_ms,
                 relay_url_masked,
-                hydrated_feeds,
-                total_feeds,
+                hydrated_feeds: backend_hyd_warm,
+                total_feeds: backend_hyd_total,
+                hydration_complete,
+                cache_summary,
+                pmtiles_ready,
+                db_status,
                 vector_source_summary,
                 sat_cache_summary,
             },
@@ -988,10 +1078,24 @@ pub(crate) fn draw_health_monitor_drawer(
                                         .strong(),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if health.backend.relay_enabled {
-                                        draw_provenance_badge(ui, "RELAY CONNECTED", pal.ok);
-                                    } else {
+                                    if !health.backend.relay_enabled {
                                         draw_provenance_badge(ui, "DIRECT UPSTREAM", pal.info);
+                                    } else if health.backend.relay_connected {
+                                        let tag = if health.backend.legacy_relay {
+                                            "LEGACY RELAY".to_string()
+                                        } else if let Some(rtt) = health.backend.rtt_ms {
+                                            format!("CONNECTED · {rtt}ms")
+                                        } else {
+                                            "CONNECTED".to_string()
+                                        };
+                                        let col = if health.backend.legacy_relay {
+                                            pal.warn
+                                        } else {
+                                            pal.ok
+                                        };
+                                        draw_provenance_badge(ui, &tag, col);
+                                    } else {
+                                        draw_provenance_badge(ui, "RELAY UNREACHABLE", pal.err);
                                     }
                                 });
                             });
@@ -999,30 +1103,79 @@ pub(crate) fn draw_health_monitor_drawer(
                                 ui,
                                 "ENDPOINT",
                                 &truncate_label(&health.backend.relay_url_masked, 52),
-                                if health.backend.relay_enabled {
+                                if health.backend.relay_connected {
                                     pal.ok
+                                } else if health.backend.relay_enabled {
+                                    pal.warn
                                 } else {
                                     pal.text_dim
                                 },
                                 pal,
                             );
+                            if health.backend.relay_enabled && health.backend.relay_connected {
+                                kv_line(
+                                    ui,
+                                    "SERVER",
+                                    &format!(
+                                        "v{} · up {} · PMTiles {}",
+                                        health.backend.relay_version,
+                                        health.backend.uptime_label,
+                                        match health.backend.pmtiles_ready {
+                                            Some(true) => "READY",
+                                            Some(false) => "LOADING",
+                                            None => "—",
+                                        }
+                                    ),
+                                    pal.text,
+                                    pal,
+                                );
+                            }
                             let hyd_frac = if health.backend.total_feeds > 0 {
-                                health.backend.hydrated_feeds as f32
-                                    / health.backend.total_feeds as f32
+                                (health.backend.hydrated_feeds as f32
+                                    / health.backend.total_feeds as f32)
+                                    .clamp(0.0, 1.0)
                             } else {
                                 0.0
+                            };
+                            let hyd_text = if health.backend.hydration_complete {
+                                format!(
+                                    "All Data Downloaded ({}/{})",
+                                    health.backend.hydrated_feeds, health.backend.total_feeds
+                                )
+                            } else {
+                                format!(
+                                    "Warming {}/{} feeds",
+                                    health.backend.hydrated_feeds, health.backend.total_feeds
+                                )
                             };
                             draw_utilization_bar(
                                 ui,
                                 "HYDRATION",
                                 hyd_frac,
-                                &format!(
-                                    "{}/{} feeds hydrated",
-                                    health.backend.hydrated_feeds, health.backend.total_feeds
-                                ),
-                                pal.ok,
+                                &hyd_text,
+                                if health.backend.hydration_complete {
+                                    pal.ok
+                                } else {
+                                    pal.info
+                                },
                                 pal,
                             );
+                            if health.backend.relay_enabled {
+                                kv_line(
+                                    ui,
+                                    "BACKEND CACHE",
+                                    &health.backend.cache_summary,
+                                    pal.text,
+                                    pal,
+                                );
+                                kv_line(
+                                    ui,
+                                    "DATABASE",
+                                    &health.backend.db_status,
+                                    pal.text_dim,
+                                    pal,
+                                );
+                            }
                             kv_line(
                                 ui,
                                 "VECTOR / PMTILES",

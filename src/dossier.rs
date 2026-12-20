@@ -665,7 +665,7 @@ fn draw_detailed_system_schematic(
     let grid_col = Color32::from_rgba_unmultiplied(pal.border_dim.r(), pal.border_dim.g(), pal.border_dim.b(), 18);
     let mut gx = rect.left() + 24.0;
     while gx < rect.right() {
-        p.line_segment([Pos2::new(gx, rect.top() + 22.0), Pos2::new(gx, rect.bottom() - 20.0)], Stroke::new(0.5, grid_col));
+        p.line_segment([Pos2::new(gx, rect.top() + 22.0), Pos2::new(gx, rect.bottom() - 20.0)], Stroke::new(0.5_f32, grid_col));
         gx += 24.0;
     }
 
@@ -840,9 +840,9 @@ fn draw_flightaware_card(
             let lx0 = brect.left() + 56.0;
             let lx1 = brect.right() - 56.0;
             let ly = brect.center().y - 6.0;
-            bp.line_segment([Pos2::new(lx0, ly), Pos2::new(lx1, ly)], Stroke::new(2.0, pal.border_dim));
+            bp.line_segment([Pos2::new(lx0, ly), Pos2::new(lx1, ly)], Stroke::new(2.0_f32, pal.border_dim));
             let px = lx0 + (lx1 - lx0) * frac as f32;
-            bp.line_segment([Pos2::new(lx0, ly), Pos2::new(px, ly)], Stroke::new(2.4, pal.ok));
+            bp.line_segment([Pos2::new(lx0, ly), Pos2::new(px, ly)], Stroke::new(2.4_f32, pal.ok));
             bp.text(Pos2::new(px, ly - 1.0), Align2::CENTER_CENTER, "✈", FontId::proportional(13.0_f32), pal.accent_bright);
 
             let sub_line = match (elapsed_km, rem_km) {
@@ -865,7 +865,7 @@ fn draw_flightaware_card(
                 let (srect, _) = ui.allocate_exact_size(sp_sz, Sense::hover());
                 let sp = ui.painter_at(srect);
                 sp.rect_filled(srect, CornerRadius::same(2), pal.bg);
-                sp.rect_stroke(srect, CornerRadius::same(2), Stroke::new(0.8, pal.border_dim), StrokeKind::Inside);
+                sp.rect_stroke(srect, CornerRadius::same(2), Stroke::new(0.8_f32, pal.border_dim), StrokeKind::Inside);
 
                 let mut mn_ft = f32::INFINITY;
                 let mut mx_ft = f32::NEG_INFINITY;
@@ -895,7 +895,7 @@ fn draw_flightaware_card(
                     })
                     .collect();
                 for w in pts.windows(2) {
-                    sp.line_segment([w[0], w[1]], Stroke::new(1.5, pal.info));
+                    sp.line_segment([w[0], w[1]], Stroke::new(1.5_f32, pal.info));
                 }
                 sp.text(
                     Pos2::new(srect.left() + 6.0, srect.top() + 3.0),
@@ -1369,7 +1369,7 @@ fn draw_engineering_dossier_body(
                     .strong(),
             )
             .fill(if active { pal.bg_active } else { pal.bg_deep })
-            .stroke(Stroke::new(if active { 1.3 } else { 0.8 }, if active { pal.accent } else { pal.border_dim }))
+            .stroke(Stroke::new(if active { 1.3_f32 } else { 0.8_f32 }, if active { pal.accent } else { pal.border_dim }))
             .corner_radius(CornerRadius::same(2));
             if ui.add(btn).clicked() {
                 tab = t;

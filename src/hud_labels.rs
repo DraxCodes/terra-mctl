@@ -2525,6 +2525,16 @@ mod tests {
             article_body: None,
             article_fetching: false,
             geocode_attempted: false,
+            country_iso2: "SE".into(),
+            macro_region: "EUROPE".into(),
+            cluster_id: 1,
+            corroboration_count: 1,
+            corroborating_sources: Vec::new(),
+            anchor_lat: 58.0,
+            anchor_lon: 20.0,
+            importance: 1.0,
+            lod_rank: 0,
+            date_known: true,
         };
         let txt = format_news_pill_text(&item);
         assert!(txt.chars().count() <= 42, "pill text too long: {txt}");
