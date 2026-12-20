@@ -51,6 +51,12 @@ mod relay_db;
 #[path = "../feeds/trains.rs"]
 #[allow(dead_code)]
 mod trains;
+mod feeds {
+    pub(crate) use super::trains;
+}
+#[path = "../feeds/wave2_osint_transit.rs"]
+#[allow(dead_code)]
+mod wave2_osint_transit;
 #[path = "../worldcam.rs"]
 mod worldcam;
 
@@ -2843,6 +2849,14 @@ async fn handle_single_request(
         return handle_history_api(stream, state, path, query, accept_gzip).await;
     }
 
+    if path == "/api/osint/gdelt" {
+        return handle_gdelt_latest(stream, state, accept_gzip).await;
+    }
+
+    if path == "/api/earth/geonames-cities" {
+        return handle_geonames_cities(stream, state, accept_gzip).await;
+    }
+
     if path == "/api/news/bundle" {
         return handle_news_bundle(stream, state, accept_gzip).await;
     }
@@ -4737,6 +4751,342 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             cache_key: "bio:obis".into(),
             url: "https://api.obis.org/v3/occurrence?size=40".into(),
             ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        // --- Wave 2 Phase 11: Aviation, Maritime, Subsea & Satellite Enrichment ---
+        "/api/aviation/mil" => Ok(UpstreamSpec {
+            cache_key: "w2:aviation_mil".into(),
+            url: "https://api.adsb.lol/v2/mil".into(),
+            ttl: Duration::from_secs(30),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/aviation/pia" => Ok(UpstreamSpec {
+            cache_key: "w2:aviation_pia".into(),
+            url: "https://api.adsb.lol/v2/pia".into(),
+            ttl: Duration::from_secs(45),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/aviation/ladd" => Ok(UpstreamSpec {
+            cache_key: "w2:aviation_ladd".into(),
+            url: "https://api.adsb.lol/v2/ladd".into(),
+            ttl: Duration::from_secs(60),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/aviation/squawk7700" => Ok(UpstreamSpec {
+            cache_key: "w2:aviation_sqk7700".into(),
+            url: "https://api.adsb.lol/v2/sqk/7700".into(),
+            ttl: Duration::from_secs(20),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/aviation/plane-alert-db" => Ok(UpstreamSpec {
+            cache_key: "w2:plane_alert_db".into(),
+            url: "https://raw.githubusercontent.com/sdr-enthusiasts/plane-alert-db/main/plane-alert-db.csv".into(),
+            ttl: Duration::from_secs(24 * 3600),
+            content_type: "text/csv; charset=utf-8",
+            extra_headers: vec![],
+            persist_disk: true,
+        }),
+        "/api/aviation/tfr" => Ok(UpstreamSpec {
+            cache_key: "w2:faa_tfr".into(),
+            url: "https://tfr.faa.gov/tfrapi/exportTfrList".into(),
+            ttl: Duration::from_secs(600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/aviation/isigmet" => Ok(UpstreamSpec {
+            cache_key: "w2:isigmet".into(),
+            url: "https://aviationweather.gov/api/data/isigmet?format=json".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/aviation/datis" => {
+            let params = parse_query_params(query);
+            let icao = params
+                .get("icao")
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| s.len() == 4 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or_else(|| "KJFK".to_string());
+            Ok(UpstreamSpec {
+                cache_key: format!("w2:datis:{icao}"),
+                url: format!("https://datis.clowd.io/api/{icao}"),
+                ttl: Duration::from_secs(300),
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: false,
+            })
+        }
+        "/api/space/satnogs-stations" => Ok(UpstreamSpec {
+            cache_key: "w2:satnogs_stations".into(),
+            url: "https://network.satnogs.org/api/stations/?status=online&format=json&page_size=100".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/astronauts" => Ok(UpstreamSpec {
+            cache_key: "w2:ll2_astronauts".into(),
+            url: "https://ll.thespacedevs.com/2.2.0/astronaut/?in_space=true&limit=25".into(),
+            ttl: Duration::from_secs(7200),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/dockings" => Ok(UpstreamSpec {
+            cache_key: "w2:ll2_dockings".into(),
+            url: "https://ll.thespacedevs.com/2.2.0/docking_event/?limit=15&ordering=-docking".into(),
+            ttl: Duration::from_secs(7200),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/hazards/usgs-focal" => Ok(UpstreamSpec {
+            cache_key: "w2:usgs_focal".into(),
+            url: "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&limit=30&producttype=focal-mechanism".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/earth/submarine-cables-v3" => Ok(UpstreamSpec {
+            cache_key: "w2:subsea_cables_v3".into(),
+            url: "https://www.submarinecablemap.com/api/v3/cable/cable-geo.json".into(),
+            ttl: Duration::from_secs(24 * 3600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        // --- Wave 2 Phase 12: Ionosphere, Global HF RF & SWPC+ ---
+        "/api/space/wspr" => Ok(UpstreamSpec {
+            cache_key: "w2:wspr_live".into(),
+            url: "https://db1.wspr.live/?query=SELECT+tx_sign,rx_sign,tx_lat,tx_lon,rx_lat,rx_lon,band,snr,distance,frequency+FROM+wspr.rx+WHERE+time+%3E+now()-INTERVAL+15+MINUTE+AND+distance+%3E+1500+ORDER+BY+distance+DESC+LIMIT+800+FORMAT+JSON".into(),
+            ttl: Duration::from_secs(120),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/ionosonde" => Ok(UpstreamSpec {
+            cache_key: "w2:kc2g_ionosonde".into(),
+            url: "https://prop.kc2g.com/api/stations.json".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/drap" => Ok(UpstreamSpec {
+            cache_key: "w2:swpc_drap".into(),
+            url: "https://services.swpc.noaa.gov/text/drap_global_frequencies.txt".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: vec![],
+            persist_disk: true,
+        }),
+        "/api/space/goes-protons" => Ok(UpstreamSpec {
+            cache_key: "w2:goes_protons".into(),
+            url: "https://services.swpc.noaa.gov/json/goes/primary/integral-protons-1-day.json".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/goes-electrons" => Ok(UpstreamSpec {
+            cache_key: "w2:goes_electrons".into(),
+            url: "https://services.swpc.noaa.gov/json/goes/primary/integral-electrons-1-day.json".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/f107" => Ok(UpstreamSpec {
+            cache_key: "w2:swpc_f107".into(),
+            url: "https://services.swpc.noaa.gov/json/f107_cm_flux.json".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/solar-suvi" => Ok(UpstreamSpec {
+            cache_key: "w2:solar_suvi_171".into(),
+            url: "https://services.swpc.noaa.gov/images/animations/suvi/primary/171/latest.png".into(),
+            ttl: Duration::from_secs(600),
+            content_type: "image/png",
+            extra_headers: vec![],
+            persist_disk: true,
+        }),
+        // --- Wave 2 Phase 13: Shooting Stars (GMN), Neutrinos (IceCube), GRBs & CERN ---
+        "/api/space/gmn-meteors" => Ok(UpstreamSpec {
+            cache_key: "w2:gmn_meteors".into(),
+            url: "https://globalmeteornetwork.org/data/traj_summary_data/daily/traj_summary_yesterday.txt".into(),
+            ttl: Duration::from_secs(6 * 3600),
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: vec![],
+            persist_disk: true,
+        }),
+        "/api/space/icecube-neutrinos" => Ok(UpstreamSpec {
+            cache_key: "w2:icecube_neutrinos".into(),
+            url: "https://gcn.gsfc.nasa.gov/amon_icecube_gold_bronze_events.html".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "text/html; charset=utf-8",
+            extra_headers: vec![],
+            persist_disk: true,
+        }),
+        "/api/space/grbweb" => Ok(UpstreamSpec {
+            cache_key: "w2:grbweb_summary".into(),
+            url: "https://user-web.icecube.wisc.edu/~grbweb_public/Summary_table.txt".into(),
+            ttl: Duration::from_secs(3600),
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: vec![],
+            persist_disk: true,
+        }),
+        "/api/space/cern-lhc" => Ok(UpstreamSpec {
+            cache_key: "w2:cern_lhc1".into(),
+            url: "https://vistar-capture.s3.cern.ch/lhc1.png".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "image/png",
+            extra_headers: vec![],
+            persist_disk: true,
+        }),
+        // --- Wave 2 Phase 14: Deep Earth, Geomag, Cryosphere, Floods & France Grid ---
+        "/api/earth/gfz-hp30" => {
+            let now = Utc::now();
+            let start = (now - chrono::Duration::hours(24)).format("%Y-%m-%dT%H:%M:%SZ");
+            let end = now.format("%Y-%m-%dT%H:%M:%SZ");
+            Ok(UpstreamSpec {
+                cache_key: "w2:gfz_hp30".into(),
+                url: format!("https://kp.gfz.de/app/json/?start={start}&end={end}&index=Hp30"),
+                ttl: Duration::from_secs(900),
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: true,
+            })
+        }
+        "/api/earth/geomag-obs" => Ok(UpstreamSpec {
+            cache_key: "w2:usgs_geomag_obs".into(),
+            url: "https://geomag.usgs.gov/ws/observatories/".into(),
+            ttl: Duration::from_secs(24 * 3600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/earth/vedur-quakes" => {
+            let now = Utc::now();
+            let start = (now - chrono::Duration::hours(48)).format("%Y-%m-%dT%H:%M:%SZ");
+            let end = now.format("%Y-%m-%dT%H:%M:%SZ");
+            Ok(UpstreamSpec {
+                cache_key: "w2:vedur_quakes".into(),
+                url: format!("https://api.vedur.is/quakes/events?start_time={start}&end_time={end}&size_min=1.5"),
+                ttl: Duration::from_secs(300),
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: true,
+            })
+        }
+        "/api/earth/icebergs" => Ok(UpstreamSpec {
+            cache_key: "w2:usnic_icebergs".into(),
+            url: "https://usicecenter.gov/pub/Iceberg_Tabular.csv".into(),
+            ttl: Duration::from_secs(12 * 3600),
+            content_type: "text/csv; charset=utf-8",
+            extra_headers: vec![],
+            persist_disk: true,
+        }),
+        "/api/earth/uk-floods" => Ok(UpstreamSpec {
+            cache_key: "w2:uk_ea_floods".into(),
+            url: "https://environment.data.gov.uk/flood-monitoring/id/floods".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/earth/usgs-water" => Ok(UpstreamSpec {
+            cache_key: "w2:usgs_water".into(),
+            url: "https://api.waterdata.usgs.gov/ogcapi/v0/collections/latest-continuous/items?parameter_code=00060&limit=120&f=json".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/energy/france-eco2mix" => Ok(UpstreamSpec {
+            cache_key: "w2:france_eco2mix".into(),
+            url: "https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/eco2mix-national-tr/records?limit=5&order_by=date_heure%20desc".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        // --- Wave 2 Phase 15: Global OSINT, Tor, RIPE Atlas, IXPs, Cyber & Decentralized Infra ---
+        "/api/osint/tor-exits" => Ok(UpstreamSpec {
+            cache_key: "w2:tor_exits".into(),
+            url: "https://onionoo.torproject.org/details?running=true&flag=Exit&fields=nickname,country,as,latitude,longitude,observed_bandwidth&limit=300".into(),
+            ttl: Duration::from_secs(3600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/osint/ripe-atlas" => Ok(UpstreamSpec {
+            cache_key: "w2:ripe_atlas".into(),
+            url: "https://atlas.ripe.net/api/v2/probes/?status=1&page_size=200".into(),
+            ttl: Duration::from_secs(6 * 3600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/osint/peeringdb-ix" => Ok(UpstreamSpec {
+            cache_key: "w2:peeringdb_ix".into(),
+            url: "https://www.peeringdb.com/api/ix?limit=250".into(),
+            ttl: Duration::from_secs(12 * 3600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/osint/ransomware" => Ok(UpstreamSpec {
+            cache_key: "w2:ransomware_live".into(),
+            url: "https://api.ransomware.live/v2/recentvictims".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/osint/feodo" => Ok(UpstreamSpec {
+            cache_key: "w2:feodo_botnet".into(),
+            url: "https://feodotracker.abuse.ch/downloads/ipblocklist.json".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/osint/bitnodes" => Ok(UpstreamSpec {
+            cache_key: "w2:bitnodes_latest".into(),
+            url: "https://bitnodes.io/api/v1/snapshots/latest/".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/osint/lightning-hubs" => Ok(UpstreamSpec {
+            cache_key: "w2:mempool_lightning".into(),
+            url: "https://mempool.space/api/v1/lightning/nodes/rankings/connectivity".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        // --- Wave 2 Phase 16: Global Ferries ---
+        "/api/transit/bc-ferries" => Ok(UpstreamSpec {
+            cache_key: "w2:bc_ferries".into(),
+            url: "https://www.bcferriesapi.ca/v2/capacity/".into(),
+            ttl: Duration::from_secs(300),
             content_type: "application/json; charset=utf-8",
             extra_headers: vec![("Accept", "application/json")],
             persist_disk: true,
@@ -6642,6 +6992,243 @@ async fn handle_history_api(
     }
 }
 
+/// Extract the first file entry from a standard ZIP archive using `flate2` (stored=0 or deflate=8).
+fn extract_first_zip_entry(zip_bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    // Local file header signature: PK\x03\x04
+    if zip_bytes.len() < 30 || &zip_bytes[0..4] != b"PK\x03\x04" {
+        return None;
+    }
+    let method = u16::from_le_bytes([zip_bytes[8], zip_bytes[9]]);
+    let comp_size = u32::from_le_bytes([zip_bytes[18], zip_bytes[19], zip_bytes[20], zip_bytes[21]]) as usize;
+    let name_len = u16::from_le_bytes([zip_bytes[26], zip_bytes[27]]) as usize;
+    let extra_len = u16::from_le_bytes([zip_bytes[28], zip_bytes[29]]) as usize;
+    let data_start = 30usize.checked_add(name_len)?.checked_add(extra_len)?;
+    if data_start >= zip_bytes.len() {
+        return None;
+    }
+    let data_end = if comp_size > 0 && data_start + comp_size <= zip_bytes.len() {
+        data_start + comp_size
+    } else {
+        zip_bytes.len()
+    };
+    let slice = &zip_bytes[data_start..data_end];
+    match method {
+        0 => Some(slice.to_vec()),
+        8 => {
+            let mut dec = flate2::read::DeflateDecoder::new(slice);
+            let mut out = Vec::new();
+            // Cap to 24 MiB to protect relay memory
+            let _ = dec.by_ref().take(24 * 1024 * 1024).read_to_end(&mut out);
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+async fn handle_gdelt_latest(
+    stream: &TcpStream,
+    state: &AppState,
+    accept_gzip: bool,
+) -> Result<(), String> {
+    let cache_key = "w2:gdelt_latest_tsv";
+    let ttl = Duration::from_secs(900);
+    if let Some(entry) = state.cache.read().await.get(cache_key).cloned() {
+        if entry.fetched_at.elapsed() < ttl {
+            state.cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            record_route_stat(state, "/api/osint/gdelt", ttl.as_secs(), true, false, false).await;
+            return send_response(
+                stream,
+                200,
+                "OK",
+                "text/tab-separated-values; charset=utf-8",
+                Some("HIT"),
+                &[],
+                accept_gzip,
+                &entry.body,
+            )
+            .await;
+        }
+    }
+    state.cache_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    let mut body_opt: Option<Vec<u8>> = None;
+    if let Ok(resp) = state
+        .client
+        .get("http://data.gdeltproject.org/gdeltv2/lastupdate.txt")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(txt) = resp.text().await {
+                if let Some(zip_url) = txt
+                    .split_whitespace()
+                    .find(|w| w.starts_with("http") && w.ends_with(".export.CSV.zip"))
+                {
+                    if let Ok(zresp) = state
+                        .client
+                        .get(zip_url)
+                        .timeout(Duration::from_secs(15))
+                        .send()
+                        .await
+                    {
+                        if zresp.status().is_success() {
+                            if let Ok(zbytes) = zresp.bytes().await {
+                                body_opt = extract_first_zip_entry(&zbytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let disk_path = state.cache_dir.join("w2_gdelt_latest.tsv");
+    if let Some(raw) = body_opt {
+        let p = disk_path.clone();
+        let raw_c = raw.clone();
+        let _ = tokio::task::spawn_blocking(move || write_atomic_file(&p, &raw_c)).await;
+        insert_cache_bounded(
+            state,
+            cache_key.to_string(),
+            CacheEntry {
+                body: Arc::new(raw.clone()),
+                content_type: Arc::new("text/tab-separated-values; charset=utf-8".into()),
+                fetched_at: Instant::now(),
+                ttl,
+            },
+        )
+        .await;
+        record_route_stat(state, "/api/osint/gdelt", ttl.as_secs(), false, false, true).await;
+        return send_response(
+            stream,
+            200,
+            "OK",
+            "text/tab-separated-values; charset=utf-8",
+            Some("MISS"),
+            &[],
+            accept_gzip,
+            &raw,
+        )
+        .await;
+    }
+
+    if let Ok(stale) = fs::read(&disk_path) {
+        return send_response(
+            stream,
+            200,
+            "OK",
+            "text/tab-separated-values; charset=utf-8",
+            Some("STALE"),
+            &[],
+            accept_gzip,
+            &stale,
+        )
+        .await;
+    }
+    send_json_error(stream, 502, "Bad Gateway", "GDELT v2 export unavailable").await
+}
+
+async fn handle_geonames_cities(
+    stream: &TcpStream,
+    state: &AppState,
+    accept_gzip: bool,
+) -> Result<(), String> {
+    let cache_key = "w2:geonames_cities15000";
+    let ttl = Duration::from_secs(7 * 24 * 3600);
+    if let Some(entry) = state.cache.read().await.get(cache_key).cloned() {
+        if entry.fetched_at.elapsed() < ttl {
+            state.cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return send_response(
+                stream,
+                200,
+                "OK",
+                "text/tab-separated-values; charset=utf-8",
+                Some("HIT"),
+                &[],
+                accept_gzip,
+                &entry.body,
+            )
+            .await;
+        }
+    }
+    let disk_path = state.cache_dir.join("w2_geonames_cities15000.tsv");
+    if let Ok(meta) = fs::metadata(&disk_path) {
+        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|a| a < ttl) {
+            if let Ok(raw) = fs::read(&disk_path) {
+                insert_cache_bounded(
+                    state,
+                    cache_key.to_string(),
+                    CacheEntry {
+                        body: Arc::new(raw.clone()),
+                        content_type: Arc::new("text/tab-separated-values; charset=utf-8".into()),
+                        fetched_at: Instant::now(),
+                        ttl,
+                    },
+                )
+                .await;
+                return send_response(
+                    stream,
+                    200,
+                    "OK",
+                    "text/tab-separated-values; charset=utf-8",
+                    Some("HIT-DISK"),
+                    &[],
+                    accept_gzip,
+                    &raw,
+                )
+                .await;
+            }
+        }
+    }
+
+    let mut body_opt: Option<Vec<u8>> = None;
+    if let Ok(resp) = state
+        .client
+        .get("https://download.geonames.org/export/dump/cities15000.zip")
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(zbytes) = resp.bytes().await {
+                body_opt = extract_first_zip_entry(&zbytes);
+            }
+        }
+    }
+
+    if let Some(raw) = body_opt {
+        let p = disk_path.clone();
+        let raw_c = raw.clone();
+        let _ = tokio::task::spawn_blocking(move || write_atomic_file(&p, &raw_c)).await;
+        insert_cache_bounded(
+            state,
+            cache_key.to_string(),
+            CacheEntry {
+                body: Arc::new(raw.clone()),
+                content_type: Arc::new("text/tab-separated-values; charset=utf-8".into()),
+                fetched_at: Instant::now(),
+                ttl,
+            },
+        )
+        .await;
+        record_route_stat(state, "/api/earth/geonames-cities", ttl.as_secs(), false, false, true).await;
+        return send_response(
+            stream,
+            200,
+            "OK",
+            "text/tab-separated-values; charset=utf-8",
+            Some("MISS"),
+            &[],
+            accept_gzip,
+            &raw,
+        )
+        .await;
+    }
+    send_json_error(stream, 502, "Bad Gateway", "GeoNames cities15000 unavailable").await
+}
+
 /// Continuously archives live scalar metrics, discrete events, hot moving tracks, and hourly
 /// H3 density rollups into TimescaleDB so multi-year history & graphs accumulate from Day 1.
 async fn run_history_archiver(state: AppState) {
@@ -6769,6 +7356,34 @@ async fn run_history_archiver(state: AppState) {
                                 metrics.push(("climate.co2_ppm".into(), ppm, "ppm".into()));
                             }
                         }
+                    }
+                }
+            }
+            if let Some(hp_e) = cache.get("w2:gfz_hp30") {
+                if let Ok(val) = serde_json::from_slice::<Value>(&hp_e.body) {
+                    if let Some(v) = val.get("Hp30").and_then(Value::as_array).and_then(|a| a.last()).and_then(Value::as_f64) {
+                        metrics.push(("space.hp30".into(), v, "Hp30".into()));
+                    }
+                }
+            }
+            if let Some(f107_e) = cache.get("w2:swpc_f107") {
+                if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(&f107_e.body) {
+                    if let Some(v) = rows.last().and_then(|r| r.get("flux")).and_then(Value::as_f64) {
+                        metrics.push(("space.f107_sfu".into(), v, "sfu".into()));
+                    }
+                }
+            }
+            if let Some(fr_e) = cache.get("w2:france_eco2mix") {
+                if let Ok(val) = serde_json::from_slice::<Value>(&fr_e.body) {
+                    if let Some(v) = val.pointer("/results/0/taux_co2").and_then(Value::as_f64) {
+                        metrics.push(("energy.fr_co2_gkwh".into(), v, "gCO2/kWh".into()));
+                    }
+                }
+            }
+            if let Some(bn_e) = cache.get("w2:bitnodes_latest") {
+                if let Ok(val) = serde_json::from_slice::<Value>(&bn_e.body) {
+                    if let Some(v) = val.get("total_nodes").and_then(Value::as_f64) {
+                        metrics.push(("osint.bitnodes_total".into(), v, "nodes".into()));
                     }
                 }
             }
@@ -7006,6 +7621,37 @@ const WARMER_ROUTES: &[&str] = &[
     "/api/bio/inaturalist",
     "/api/bio/gbif",
     "/api/bio/obis",
+    // Wave 2 pre-warmed core endpoints
+    "/api/aviation/tfr",
+    "/api/aviation/isigmet",
+    "/api/space/satnogs-stations",
+    "/api/space/astronauts",
+    "/api/space/dockings",
+    "/api/hazards/usgs-focal",
+    "/api/space/wspr",
+    "/api/space/ionosonde",
+    "/api/space/drap",
+    "/api/space/goes-protons",
+    "/api/space/goes-electrons",
+    "/api/space/f107",
+    "/api/space/gmn-meteors",
+    "/api/space/icecube-neutrinos",
+    "/api/space/grbweb",
+    "/api/earth/gfz-hp30",
+    "/api/earth/geomag-obs",
+    "/api/earth/vedur-quakes",
+    "/api/earth/icebergs",
+    "/api/earth/uk-floods",
+    "/api/earth/usgs-water",
+    "/api/energy/france-eco2mix",
+    "/api/osint/tor-exits",
+    "/api/osint/ripe-atlas",
+    "/api/osint/peeringdb-ix",
+    "/api/osint/ransomware",
+    "/api/osint/feodo",
+    "/api/osint/bitnodes",
+    "/api/osint/lightning-hubs",
+    "/api/transit/bc-ferries",
 ];
 
 /// Bounded startup warmer (concurrency 4, staggered jitter, skips fresh disk-cached entries).
@@ -7235,6 +7881,7 @@ async fn run_global_trains_collector(state: AppState) {
     let mut cached_tfl_live: Vec<trains::Train> = Vec::new();
     let mut cached_vbb: Vec<trains::Train> = Vec::new();
     let mut cached_septa: Vec<trains::Train> = Vec::new();
+    let mut cached_global_gtfs: Vec<trains::Train> = Vec::new();
     let mut cached_tfl: Vec<trains::RailLineStatus> = Vec::new();
     let mut tfl_stops: HashMap<String, (f64, f64)> =
         load_or_refresh_tfl_stops(&state.client, &state.cache_dir).await;
@@ -7436,6 +8083,78 @@ async fn run_global_trains_collector(state: AppState) {
             (!parsed.is_empty()).then_some(parsed)
         };
 
+        // 10. Phase 16 Multi-Modal Global GTFS-RT & JSON Transit (NL OVapi, NYC MTA, AU Translink, Toronto TTC, Seattle KCM, Denver RTD, Twin Cities, Calgary — every 30s)
+        let poll_gtfs = cycle % 2 == 0;
+        let global_gtfs_fut = async {
+            if !poll_gtfs {
+                return None;
+            }
+            let mut merged: Vec<trains::Train> = Vec::new();
+            let pb_feeds: &[(&str, &str, &str, &str, &str, &str, usize)] = &[
+                (
+                    "https://gtfs.ovapi.nl/nl/vehiclePositions.pb",
+                    "NL", "OVapi Netherlands", "nl-ovapi", "OVapi NL (CC0)", "nl-ovapi", 420,
+                ),
+                (
+                    "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-ace",
+                    "US", "NYC MTA Subway", "us-mta", "MTA NYC Open Data", "us-mta-ace", 110,
+                ),
+                (
+                    "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-bdfm",
+                    "US", "NYC MTA Subway", "us-mta", "MTA NYC Open Data", "us-mta-bdfm", 110,
+                ),
+                (
+                    "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-nqrw",
+                    "US", "NYC MTA Subway", "us-mta", "MTA NYC Open Data", "us-mta-nqrw", 110,
+                ),
+                (
+                    "https://gtfsrt.api.translink.com.au/api/realtime/SEQ/VehiclePositions",
+                    "AU", "Translink QLD", "au-translink", "Translink Queensland (CC BY 4.0)", "au-seq", 320,
+                ),
+                (
+                    "https://s3.amazonaws.com/kcm-alerts-realtime-prod/vehiclepositions.pb",
+                    "US", "King County Metro", "us-kcm", "King County Metro", "us-kcm", 160,
+                ),
+                (
+                    "https://www.rtd-denver.com/files/gtfs-rt/VehiclePosition.pb",
+                    "US", "RTD Denver", "us-rtd", "RTD Denver Open Data", "us-rtd", 140,
+                ),
+                (
+                    "https://svc.metrotransit.org/mtgtfs/vehiclepositions.pb",
+                    "US", "Metro Transit MN", "us-mn", "Metro Transit Twin Cities", "us-mn", 140,
+                ),
+                (
+                    "https://data.calgary.ca/download/am7c-qe3u/application/octet-stream",
+                    "CA", "Calgary Transit", "ca-calgary", "City of Calgary Open Data", "ca-yyc", 110,
+                ),
+            ];
+            for &(url, country, op, src, attr, pfx, cap) in pb_feeds {
+                if let Ok(resp) = client.get(url).timeout(Duration::from_secs(10)).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            merged.extend(wave2_osint_transit::decode_gtfs_rt_vehicle_positions(
+                                &bytes, country, op, src, attr, pfx, now, cap,
+                            ));
+                        }
+                    }
+                }
+            }
+            // Toronto TTC keyless JSON
+            if let Ok(resp) = client
+                .get("https://webservices.umoiq.com/service/publicJSONFeed?command=vehicleLocations&a=ttc&t=0")
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(txt) = resp.text().await {
+                        merged.extend(wave2_osint_transit::parse_ttc_umoiq_json(&txt, now, 220));
+                    }
+                }
+            }
+            (!merged.is_empty()).then_some(merged)
+        };
+
         let (
             digi_res,
             entur_res,
@@ -7446,6 +8165,7 @@ async fn run_global_trains_collector(state: AppState) {
             tfl_live_res,
             vbb_res,
             septa_res,
+            global_gtfs_res,
         ) = tokio::join!(
             digi_fut,
             entur_fut,
@@ -7456,6 +8176,7 @@ async fn run_global_trains_collector(state: AppState) {
             tfl_live_fut,
             vbb_fut,
             septa_fut,
+            global_gtfs_fut,
         );
 
         if let Some(v) = digi_res {
@@ -7490,6 +8211,10 @@ async fn run_global_trains_collector(state: AppState) {
             cached_septa = v;
             ok_sources.push("SEPTA");
         }
+        if let Some(v) = global_gtfs_res {
+            cached_global_gtfs = v;
+            ok_sources.push("GTFS");
+        }
         if let Some(v) = tfl_res {
             cached_tfl = v;
             ok_sources.push("TFL");
@@ -7505,7 +8230,8 @@ async fn run_global_trains_collector(state: AppState) {
                 + cached_amtraker.len()
                 + cached_tfl_live.len()
                 + cached_vbb.len()
-                + cached_septa.len(),
+                + cached_septa.len()
+                + cached_global_gtfs.len(),
         );
         for t in cached_tfl_live
             .iter()
@@ -7516,6 +8242,7 @@ async fn run_global_trains_collector(state: AppState) {
             .chain(cached_septa.iter())
             .chain(cached_irish.iter())
             .chain(cached_amtraker.iter())
+            .chain(cached_global_gtfs.iter())
         {
             if seen.insert(t.id.as_str()) {
                 combined.push(t.clone());

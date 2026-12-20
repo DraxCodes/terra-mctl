@@ -15,7 +15,7 @@ RUN mkdir -p src/bin \
 COPY src/bin/terra_relay.rs ./src/bin/terra_relay.rs
 COPY src/worldcam.rs src/cam_agencies.rs src/cam_extra.rs src/cam_pacific.rs src/relay_cams.rs src/relay_db.rs src/geodesy.rs ./src/
 RUN mkdir -p src/feeds
-COPY src/feeds/trains.rs ./src/feeds/trains.rs
+COPY src/feeds/trains.rs src/feeds/wave2_osint_transit.rs ./src/feeds/
 RUN touch src/bin/terra_relay.rs \
     && cargo build --release --bin terra-relay
 
