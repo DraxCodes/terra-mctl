@@ -75,6 +75,28 @@ pub struct Aircraft {
     pub source_tier: u8,
     /// DO-260B horizontal navigation accuracy category (0..11)
     pub nac_p: u8,
+    /// Indicated airspeed in knots (Mode-S EHS `ias`)
+    pub ias_kt: Option<f32>,
+    /// True airspeed in knots (Mode-S EHS `tas`)
+    pub tas_kt: Option<f32>,
+    /// Mach number (Mode-S EHS `mach`)
+    pub mach: Option<f32>,
+    /// Wind direction FROM in degrees true (Mode-S EHS `wd`)
+    pub wind_dir_deg: Option<f32>,
+    /// Wind speed in knots (Mode-S EHS `ws`)
+    pub wind_spd_kt: Option<f32>,
+    /// Outside air temperature in °C (Mode-S EHS `oat`)
+    pub oat_c: Option<f32>,
+    /// Total air temperature in °C (Mode-S EHS `tat`)
+    pub tat_c: Option<f32>,
+    /// Barometric altimeter setting QNH in hPa (Mode-S EHS `nav_qnh`)
+    pub nav_qnh_hpa: Option<f32>,
+    /// Active autopilot/FMS modes (`autopilot`, `vnav`, `lnav`, `althold`, `approach`, `tcas`)
+    pub nav_modes: Vec<String>,
+    /// Receiver signal strength indicator in dBFS (`rssi`)
+    pub rssi_db: Option<f32>,
+    /// Geometric (GNSS/WGS-84) altitude in meters (`alt_geom`)
+    pub geom_alt_m: Option<f64>,
     /// Exponentially-damped visual residual offset from previous displayed position (eliminates poll snap-jumps!)
     pub blend_offset_lat: f64,
     pub blend_offset_lon: f64,
@@ -106,6 +128,14 @@ pub struct AircraftEnrichment {
     pub route_callsign: String,
     /// Unix timestamp (UTC) when the flight plan/route for `route_callsign` was last resolved
     pub route_fetched_unix: i64,
+    /// Aircraft thumbnail photo URL (e.g. Planespotters.net `thumbnail_large.src`)
+    pub photo_url: String,
+    /// Photo credit / photographer name
+    pub photo_credit: String,
+    /// Source page link for the aircraft photograph
+    pub photo_link: String,
+    /// Resolved airline / operator display name
+    pub airline_name: String,
     #[serde(skip)]
     pub loading: bool,
 }
@@ -317,6 +347,18 @@ impl Aircraft {
         (k.lat_deg, k.lon_deg, k.alt_m)
     }
 
+    /// Live headwind (+) / tailwind (-) component in knots computed from
+    /// Mode-S EHS wind vector (`wind_dir_deg` FROM direction, `wind_spd_kt`) and `heading_deg`.
+    pub fn headwind_kt(&self) -> Option<f32> {
+        let wd = self.wind_dir_deg? as f64;
+        let ws = self.wind_spd_kt? as f64;
+        if !wd.is_finite() || !ws.is_finite() || ws < 0.0 || !self.heading_deg.is_finite() {
+            return None;
+        }
+        let diff_rad = (wd - self.heading_deg).to_radians();
+        Some((ws * diff_rad.cos()) as f32)
+    }
+
     /// Backfill missing static/nav metadata from another observation without touching kinematics.
     pub fn backfill_metadata_from(&mut self, other: &Aircraft) {
         if self.callsign.is_empty() && !other.callsign.is_empty() {
@@ -345,6 +387,39 @@ impl Aircraft {
         }
         if self.true_heading_deg.is_none() {
             self.true_heading_deg = other.true_heading_deg;
+        }
+        if self.ias_kt.is_none() {
+            self.ias_kt = other.ias_kt;
+        }
+        if self.tas_kt.is_none() {
+            self.tas_kt = other.tas_kt;
+        }
+        if self.mach.is_none() {
+            self.mach = other.mach;
+        }
+        if self.wind_dir_deg.is_none() {
+            self.wind_dir_deg = other.wind_dir_deg;
+        }
+        if self.wind_spd_kt.is_none() {
+            self.wind_spd_kt = other.wind_spd_kt;
+        }
+        if self.oat_c.is_none() {
+            self.oat_c = other.oat_c;
+        }
+        if self.tat_c.is_none() {
+            self.tat_c = other.tat_c;
+        }
+        if self.nav_qnh_hpa.is_none() {
+            self.nav_qnh_hpa = other.nav_qnh_hpa;
+        }
+        if self.nav_modes.is_empty() && !other.nav_modes.is_empty() {
+            self.nav_modes = other.nav_modes.clone();
+        }
+        if self.rssi_db.is_none() {
+            self.rssi_db = other.rssi_db;
+        }
+        if self.geom_alt_m.is_none() {
+            self.geom_alt_m = other.geom_alt_m;
         }
         if other.is_military {
             self.is_military = true;
@@ -420,6 +495,17 @@ impl Aircraft {
             na: self.nav_altitude_m,
             qt: self.source_tier,
             np: self.nac_p,
+            ias: self.ias_kt,
+            tas: self.tas_kt,
+            ma: self.mach,
+            wd: self.wind_dir_deg,
+            ws: self.wind_spd_kt,
+            oat: self.oat_c,
+            tat: self.tat_c,
+            qnh: self.nav_qnh_hpa,
+            nm: self.nav_modes.clone(),
+            rs: self.rssi_db,
+            ag: self.geom_alt_m,
         }
     }
 }
@@ -692,6 +778,17 @@ pub fn parse_opensky_states(json: &str) -> Vec<Aircraft> {
                 3
             },
             nac_p: 8,
+            ias_kt: None,
+            tas_kt: None,
+            mach: None,
+            wind_dir_deg: None,
+            wind_spd_kt: None,
+            oat_c: None,
+            tat_c: None,
+            nav_qnh_hpa: None,
+            nav_modes: Vec::new(),
+            rssi_db: None,
+            geom_alt_m: geo_alt.filter(|v| v.is_finite()).map(|v| v.max(0.0)),
             blend_offset_lat: 0.0,
             blend_offset_lon: 0.0,
             blend_offset_alt_m: 0.0,
@@ -864,6 +961,37 @@ pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
             .unwrap_or(0.0);
         let vertical_rate_mps = geom_rate_fpm * 0.005_08;
 
+        let opt_f32 = |key: &str| -> Option<f32> {
+            ac.get(key)
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .map(|v| v as f32)
+        };
+        let ias_kt = opt_f32("ias");
+        let tas_kt = opt_f32("tas");
+        let mach = opt_f32("mach");
+        let wind_dir_deg = opt_f32("wd");
+        let wind_spd_kt = opt_f32("ws");
+        let oat_c = opt_f32("oat");
+        let tat_c = opt_f32("tat");
+        let nav_qnh_hpa = opt_f32("nav_qnh");
+        let nav_modes = ac
+            .get("nav_modes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let rssi_db = opt_f32("rssi");
+        let geom_alt_m = alt_geom
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .map(|ft| (ft * 0.3048).max(0.0));
+
         let is_military = infer_military(&icao24, &callsign, &aircraft_type, source_tag, db_flags);
         let origin_country = ac
             .get("ownOp")
@@ -899,6 +1027,17 @@ pub fn parse_adsblol_v2(json: &str, source_tag: &'static str) -> Vec<Aircraft> {
             nav_altitude_m,
             source_tier,
             nac_p,
+            ias_kt,
+            tas_kt,
+            mach,
+            wind_dir_deg,
+            wind_spd_kt,
+            oat_c,
+            tat_c,
+            nav_qnh_hpa,
+            nav_modes,
+            rssi_db,
+            geom_alt_m,
             blend_offset_lat: 0.0,
             blend_offset_lon: 0.0,
             blend_offset_alt_m: 0.0,
@@ -1162,6 +1301,137 @@ pub fn hexdb_airport_url(icao: &str) -> String {
     format!("https://hexdb.io/api/v1/airport/icao/{}", icao.trim().to_ascii_uppercase())
 }
 
+pub fn adsblol_routeset_url() -> &'static str {
+    "https://api.adsb.lol/api/0/routeset"
+}
+
+pub fn planespotters_photo_url(icao24: &str) -> String {
+    format!(
+        "https://api.planespotters.net/pub/photos/hex/{}",
+        icao24.trim().to_ascii_lowercase()
+    )
+}
+
+/// Parse `api.adsb.lol/api/0/routeset` response for a given `callsign`.
+/// Returns `(origin_code, dest_code, route_str)` using ICAO `airport_codes` when available,
+/// falling back to `_airport_codes_iata` or `_airports`.
+pub fn parse_adsblol_routeset_response(json: &str, callsign: &str) -> Option<(String, String, String)> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let target_cs = callsign.trim().to_ascii_uppercase();
+    let entries: &[Value] = if let Some(arr) = root.as_array() {
+        arr.as_slice()
+    } else if root.is_object() {
+        std::slice::from_ref(&root)
+    } else {
+        return None;
+    };
+
+    let extract_route = |entry: &Value| -> Option<(String, String, String)> {
+        if entry.get("plausible").and_then(|v| v.as_bool()) == Some(false) {
+            return None;
+        }
+        let raw_route = entry
+            .get("airport_codes")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+            .or_else(|| {
+                entry
+                    .get("_airport_codes_iata")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+            })
+            .map(str::to_string)
+            .or_else(|| {
+                let airports = entry.get("_airports")?.as_array()?;
+                let codes: Vec<String> = airports
+                    .iter()
+                    .filter_map(|ap| {
+                        ap.get("icao")
+                            .or_else(|| ap.get("iata"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_uppercase())
+                            .filter(|s| s.len() >= 3)
+                    })
+                    .collect();
+                if codes.len() >= 2 {
+                    Some(codes.join("-"))
+                } else {
+                    None
+                }
+            })?;
+
+        let route_upper = raw_route.to_ascii_uppercase();
+        let mut parts = route_upper.split('-').map(str::trim).filter(|s| !s.is_empty());
+        let orig = parts.next()?.to_string();
+        let dest = parts.next_back()?.to_string();
+        if orig.len() >= 3 && dest.len() >= 3 && orig != dest {
+            Some((orig, dest, route_upper))
+        } else {
+            None
+        }
+    };
+
+    if !target_cs.is_empty() {
+        for entry in entries {
+            let entry_cs = entry
+                .get("callsign")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .unwrap_or_default();
+            if entry_cs == target_cs {
+                if let Some(res) = extract_route(entry) {
+                    return Some(res);
+                }
+            }
+        }
+        return None;
+    }
+
+    entries.iter().find_map(extract_route)
+}
+
+/// Parse Planespotters.net `/pub/photos/hex/{icao24}` response.
+/// Returns `(thumbnail_large_src, photographer, link)` for the first available photograph.
+pub fn parse_planespotters_photo_response(json: &str) -> Option<(String, String, String)> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let photos = root.get("photos")?.as_array()?;
+    for photo in photos {
+        let src = photo
+            .get("thumbnail_large")
+            .and_then(|t| t.get("src"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                photo
+                    .get("thumbnail")
+                    .and_then(|t| t.get("src"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(url) = src else {
+            continue;
+        };
+        let photographer = photo
+            .get("photographer")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let link = photo
+            .get("link")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        return Some((url.to_string(), photographer, link));
+    }
+    None
+}
+
 /// Compact wire format used by `terra-relay` `/api/aircraft/global` so clients download
 /// the entire pre-merged global airspace in one tiny gzipped JSON request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1207,6 +1477,28 @@ pub struct RelayAircraftWire {
     pub qt: u8,            // source_tier (4=adsb_icao, 3=tisb/adsr, 2=mlat, 1=other)
     #[serde(default)]
     pub np: u8,            // nac_p (0..11)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ias: Option<f32>,  // ias_kt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tas: Option<f32>,  // tas_kt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ma: Option<f32>,   // mach
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wd: Option<f32>,   // wind_dir_deg
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws: Option<f32>,   // wind_spd_kt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oat: Option<f32>,  // oat_c
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tat: Option<f32>,  // tat_c
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qnh: Option<f32>,  // nav_qnh_hpa
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nm: Vec<String>,   // nav_modes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rs: Option<f32>,   // rssi_db
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ag: Option<f64>,   // geom_alt_m
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1256,6 +1548,17 @@ pub fn parse_relay_global_aircraft(json: &str) -> Option<(String, Vec<Aircraft>)
             nav_altitude_m: w.na,
             source_tier: if w.qt > 0 { w.qt } else { 3 },
             nac_p: if w.np > 0 { w.np } else { 8 },
+            ias_kt: w.ias,
+            tas_kt: w.tas,
+            mach: w.ma,
+            wind_dir_deg: w.wd,
+            wind_spd_kt: w.ws,
+            oat_c: w.oat,
+            tat_c: w.tat,
+            nav_qnh_hpa: w.qnh,
+            nav_modes: w.nm,
+            rssi_db: w.rs,
+            geom_alt_m: w.ag,
             blend_offset_lat: 0.0,
             blend_offset_lon: 0.0,
             blend_offset_alt_m: 0.0,
@@ -1389,6 +1692,17 @@ mod tests {
             nav_altitude_m: None,
             source_tier: 4,
             nac_p: 10,
+            ias_kt: None,
+            tas_kt: None,
+            mach: None,
+            wind_dir_deg: None,
+            wind_spd_kt: None,
+            oat_c: None,
+            tat_c: None,
+            nav_qnh_hpa: None,
+            nav_modes: Vec::new(),
+            rssi_db: None,
+            geom_alt_m: None,
             blend_offset_lat: 0.0,
             blend_offset_lon: 0.0,
             blend_offset_alt_m: 0.0,
@@ -1451,5 +1765,141 @@ mod tests {
         newer.updated_utc = now + chrono::Duration::seconds(2);
         merge_aircraft_into(&mut map, newer);
         assert!((map.get("406A91").unwrap().lon_deg - (-0.085)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_mode_s_ehs_telemetry_and_computes_headwind() {
+        let json = r#"{
+            "ac": [
+                {
+                    "hex": "406a91",
+                    "type": "adsb_icao",
+                    "flight": "BAW117  ",
+                    "r": "G-ZBKA",
+                    "t": "B789",
+                    "alt_baro": 36000,
+                    "alt_geom": 36400,
+                    "gs": 452.3,
+                    "ias": 274,
+                    "tas": 495,
+                    "mach": 0.852,
+                    "wd": 270,
+                    "ws": 64,
+                    "oat": -54,
+                    "tat": -23,
+                    "track": 270.0,
+                    "true_heading": 268.5,
+                    "nav_qnh": 1013.6,
+                    "nav_altitude_mcp": 36000,
+                    "nav_modes": ["autopilot", "vnav", "lnav", "tcas"],
+                    "rssi": -14.2,
+                    "lat": 52.10,
+                    "lon": -15.40,
+                    "seen_pos": 0.4
+                }
+            ]
+        }"#;
+        let acs = parse_adsblol_v2(json, "ADSB.LOL");
+        assert_eq!(acs.len(), 1);
+        let ac = &acs[0];
+        assert_eq!(ac.ias_kt, Some(274.0));
+        assert_eq!(ac.tas_kt, Some(495.0));
+        assert!((ac.mach.unwrap() - 0.852).abs() < 1e-4);
+        assert_eq!(ac.wind_dir_deg, Some(270.0));
+        assert_eq!(ac.wind_spd_kt, Some(64.0));
+        assert_eq!(ac.oat_c, Some(-54.0));
+        assert_eq!(ac.tat_c, Some(-23.0));
+        assert!((ac.nav_qnh_hpa.unwrap() - 1013.6).abs() < 1e-2);
+        assert_eq!(ac.nav_modes, vec!["autopilot", "vnav", "lnav", "tcas"]);
+        assert!((ac.rssi_db.unwrap() - (-14.2)).abs() < 1e-2);
+        assert!((ac.geom_alt_m.unwrap() - 36_400.0 * 0.3048).abs() < 0.5);
+
+        // Flying track 270 into wind FROM 270 -> pure +64 kt headwind
+        assert!((ac.headwind_kt().unwrap() - 64.0).abs() < 0.05);
+
+        // Flying eastbound (090) with wind FROM 270 -> pure -64 kt tailwind
+        let mut east = ac.clone();
+        east.heading_deg = 90.0;
+        assert!((east.headwind_kt().unwrap() - (-64.0)).abs() < 0.05);
+
+        // Crosswind from 270 flying north (000) -> 0 kt headwind component
+        let mut north = ac.clone();
+        north.heading_deg = 0.0;
+        assert!(north.headwind_kt().unwrap().abs() < 0.05);
+
+        // Missing wind yields None
+        let mut calm = ac.clone();
+        calm.wind_spd_kt = None;
+        assert!(calm.headwind_kt().is_none());
+
+        // Round-trip through RelayAircraftWire preserves all Mode-S EHS fields
+        let wire_json = serde_json::to_string(&RelayGlobalAircraftResponse {
+            updated_unix: ac.updated_utc.timestamp(),
+            source: "TEST".into(),
+            aircraft: vec![ac.to_wire()],
+        })
+        .unwrap();
+        let (_, parsed) = parse_relay_global_aircraft(&wire_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].ias_kt, ac.ias_kt);
+        assert_eq!(parsed[0].nav_modes, ac.nav_modes);
+        assert_eq!(parsed[0].rssi_db, ac.rssi_db);
+    }
+
+    #[test]
+    fn parses_adsblol_routeset_and_planespotters_photo() {
+        let routeset_json = r#"[
+            {
+                "callsign": "OTHER1",
+                "airport_codes": "KLAX-KJFK",
+                "plausible": true
+            },
+            {
+                "callsign": "BAW117",
+                "airport_codes": "EGLL-KJFK",
+                "_airport_codes_iata": "LHR-JFK",
+                "plausible": false
+            },
+            {
+                "callsign": "BAW117",
+                "airport_codes": "EGLL-KORD-KJFK",
+                "_airport_codes_iata": "LHR-ORD-JFK",
+                "plausible": true
+            }
+        ]"#;
+        let (orig, dest, route) = parse_adsblol_routeset_response(routeset_json, " baw117 ").unwrap();
+        assert_eq!(orig, "EGLL");
+        assert_eq!(dest, "KJFK");
+        assert_eq!(route, "EGLL-KORD-KJFK");
+        assert!(parse_adsblol_routeset_response(routeset_json, "NOPE99").is_none());
+
+        // Fallback to _airports array when airport_codes is "unknown"
+        let airports_fallback = r#"[{"callsign":"UAL901","airport_codes":"unknown","_airports":[{"icao":"KSFO","iata":"SFO"},{"icao":"EGLL","iata":"LHR"}],"plausible":true}]"#;
+        let (fo, fd, fr) = parse_adsblol_routeset_response(airports_fallback, "UAL901").unwrap();
+        assert_eq!((fo.as_str(), fd.as_str(), fr.as_str()), ("KSFO", "EGLL", "KSFO-EGLL"));
+
+        let ps_json = r#"{
+            "photos": [
+                {
+                    "id": "1523456",
+                    "thumbnail": { "src": "https://t.plnspttrs.net/thumb.jpg" },
+                    "thumbnail_large": { "src": "https://t.plnspttrs.net/large.jpg" },
+                    "link": "https://www.planespotters.net/photo/1523456/g-zbka",
+                    "photographer": "Jane Spotter"
+                }
+            ]
+        }"#;
+        let (src, credit, link) = parse_planespotters_photo_response(ps_json).unwrap();
+        assert_eq!(src, "https://t.plnspttrs.net/large.jpg");
+        assert_eq!(credit, "Jane Spotter");
+        assert_eq!(link, "https://www.planespotters.net/photo/1523456/g-zbka");
+        assert!(parse_planespotters_photo_response(r#"{"photos":[]}"#).is_none());
+
+        // New AircraftEnrichment fields default cleanly when deserializing older cache entries
+        let old_enr: AircraftEnrichment = serde_json::from_str(r#"{"icao24":"406A91","model":"Boeing 787-9"}"#).unwrap();
+        assert_eq!(old_enr.photo_url, "");
+        assert_eq!(old_enr.photo_credit, "");
+        assert_eq!(old_enr.photo_link, "");
+        assert_eq!(old_enr.airline_name, "");
     }
 }
