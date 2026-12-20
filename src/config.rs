@@ -734,6 +734,15 @@ pub struct AppConfig {
     /// When true, open the full Dossier / Article Reader modal in headless screenshots
     #[serde(skip)]
     pub screenshot_open_dossier: bool,
+    /// When true, open the `[F8]` System & Endpoint Health Monitor drawer in headless screenshots
+    #[serde(skip)]
+    pub screenshot_open_health: bool,
+    /// Optional chase camera angle preset for headless screenshots (`rear` | `close` | `wing` | `top`)
+    #[serde(skip)]
+    pub screenshot_chase_angle: Option<String>,
+    /// Initial tilted orbital inspection pitch angle (`0.0..=55.0` degrees)
+    #[serde(skip)]
+    pub initial_tilt_deg: f64,
     /// Active preset name tracked for HUD highlight synchronization
     #[serde(skip)]
     pub active_preset: Option<LayerPreset>,
@@ -785,6 +794,9 @@ impl Default for AppConfig {
             screenshot_select_target: None,
             screenshot_camera_view: None,
             screenshot_open_dossier: false,
+            screenshot_open_health: false,
+            screenshot_chase_angle: None,
+            initial_tilt_deg: 0.0,
             active_preset: Some(LayerPreset::AllLive),
             initial_lat_deg: 24.0,
             initial_lon_deg: -18.0,

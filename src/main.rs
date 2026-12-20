@@ -106,6 +106,14 @@ struct Cli {
     #[arg(long, default_value_t = 14500.0)]
     altitude_km: f64,
 
+    /// Initial tilted orbital camera pitch angle in degrees (0..55, ideal for 3D buildings)
+    #[arg(long, default_value_t = 0.0)]
+    tilt: f64,
+
+    /// Chase camera angle preset for headless screenshots (rear | close | wing | top)
+    #[arg(long)]
+    chase_angle: Option<String>,
+
     /// Render a single high-res headless PNG screenshot and exit
     #[arg(long)]
     screenshot: Option<String>,
@@ -114,13 +122,17 @@ struct Cli {
     #[arg(long)]
     render_hud: bool,
 
-    /// Pre-select a target type in headless --screenshot (nuclear | aircraft | datacenter | weather | news | ship)
+    /// Pre-select a target type in headless --screenshot (nuclear | plant:<slug> | aircraft | datacenter | weather | news | ship)
     #[arg(long)]
     select_target: Option<String>,
 
     /// Open the full Dossier or Article Reader modal in headless --screenshot
     #[arg(long)]
     open_dossier: bool,
+
+    /// Open the [F8] System & Endpoint Health Monitor drawer in headless --screenshot
+    #[arg(long)]
+    open_health: bool,
 
     /// Seconds to wait for live API feeds before capturing --screenshot
     #[arg(long, default_value_t = 7)]
@@ -211,11 +223,14 @@ fn main() {
     config.initial_lat_deg = cli.lat;
     config.initial_lon_deg = cli.lon;
     config.initial_altitude_km = cli.altitude_km;
+    config.initial_tilt_deg = cli.tilt.clamp(0.0, 55.0);
     config.screenshot_width = cli.width;
     config.screenshot_height = cli.height;
     config.screenshot_select_target = cli.select_target;
     config.screenshot_camera_view = cli.camera_view;
+    config.screenshot_chase_angle = cli.chase_angle;
     config.screenshot_open_dossier = cli.open_dossier;
+    config.screenshot_open_health = cli.open_health;
 
     if let Some(path) = cli.screenshot {
         if let Err(e) = terra_mctl::render_headless_screenshot(config, &path, cli.wait_live_secs) {

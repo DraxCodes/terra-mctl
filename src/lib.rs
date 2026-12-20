@@ -943,6 +943,18 @@ impl TerraApp {
             KeyCode::KeyR => {
                 if self.camera.view_mode.is_flight_view() {
                     self.camera.reset_flight_look();
+                } else {
+                    self.camera.target_tilt_deg = 0.0;
+                }
+            }
+            KeyCode::PageUp | KeyCode::KeyE => {
+                if !self.camera.view_mode.is_flight_view() {
+                    self.camera.set_tilt_delta(6.0);
+                }
+            }
+            KeyCode::PageDown | KeyCode::KeyQ => {
+                if !self.camera.view_mode.is_flight_view() {
+                    self.camera.set_tilt_delta(-6.0);
                 }
             }
             KeyCode::KeyC => {
@@ -1465,6 +1477,9 @@ impl TerraApp {
         }
         if hud_action.reset_flight_look {
             self.camera.reset_flight_look();
+        }
+        if let Some(angle) = hud_action.set_chase_angle {
+            self.camera.chase_angle = angle;
         }
         if let Some(proj) = hud_action.projection_changed {
             if proj == ProjectionMode::FlatMctl {
@@ -2260,6 +2275,14 @@ pub fn render_headless_screenshot(
                 } else {
                     CameraViewMode::Chase(icao)
                 };
+                if let Some(ref ca) = config.screenshot_chase_angle {
+                    camera.chase_angle = match ca.trim().to_ascii_lowercase().as_str() {
+                        "close" | "tail" | "close-tail" => crate::camera::ChaseCameraAngle::CloseTail,
+                        "wing" | "wing-view" => crate::camera::ChaseCameraAngle::WingView,
+                        "top" | "overhead" => crate::camera::ChaseCameraAngle::Overhead,
+                        _ => crate::camera::ChaseCameraAngle::RearQuarter,
+                    };
+                }
                 camera.set_view_mode(vm);
                 camera.update_flight_pose(
                     1.0,
@@ -2344,6 +2367,10 @@ pub fn render_headless_screenshot(
             quality.resolved_tier.label()
         );
 
+        if config.initial_tilt_deg > 0.01 && !camera.view_mode.is_flight_view() {
+            camera.tilt_deg = config.initial_tilt_deg.clamp(0.0, 55.0);
+            camera.target_tilt_deg = camera.tilt_deg;
+        }
         let target_format = wgpu::TextureFormat::Rgba8Unorm;
         let mut renderer = PlanetRenderer::new(&device, target_format, width, height, &geo);
         renderer.apply_quality(&device, &quality);
@@ -2388,6 +2415,11 @@ pub fn render_headless_screenshot(
             let egui_ctx = egui::Context::default();
             // Disable fade-in animations in static headless screenshots so Area panels render at full opacity
             egui_ctx.style_mut(|s| s.animation_time = 0.0);
+            if config.screenshot_open_health {
+                egui_ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("terra_health_drawer_open"), true);
+                });
+            }
             let mut egui_renderer =
                 egui_wgpu::Renderer::new(&device, target_format, None, 1, false);
             let screen_rect = egui::Rect::from_min_size(

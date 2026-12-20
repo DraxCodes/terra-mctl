@@ -10,6 +10,8 @@
 //!        Conflicts, IODA Internet Outages, GPSJam EW Zones, NASA DSN Complexes)
 //! - Pass 2: Starfield backdrop, thresholded selective bloom, optional CRT FX, ACES tonemap -> sRGB
 
+pub mod cockpit;
+
 use bytemuck::{Pod, Zeroable};
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
@@ -361,6 +363,8 @@ pub struct PlanetRenderer {
     aircraft_3d_bind_group: wgpu::BindGroup,
     aircraft_gpu_meshes: HashMap<WireframeKind, AircraftGpuMesh>,
     active_3d_aircraft: Option<WireframeKind>,
+    cockpit_renderer: cockpit::CockpitRenderer,
+    active_cockpit_family: Option<cockpit::CockpitFamily>,
     bloom_extract_pipeline: wgpu::RenderPipeline,
     bloom_down_pipeline: wgpu::RenderPipeline,
     bloom_up_pipeline: wgpu::RenderPipeline,
@@ -1203,6 +1207,8 @@ impl PlanetRenderer {
             aircraft_3d_bind_group,
             aircraft_gpu_meshes: HashMap::with_capacity(8),
             active_3d_aircraft: None,
+            cockpit_renderer: cockpit::CockpitRenderer::new(device, HDR_FORMAT, sample_count),
+            active_cockpit_family: None,
             bloom_extract_pipeline,
             bloom_down_pipeline,
             bloom_up_pipeline,
@@ -1265,6 +1271,8 @@ impl PlanetRenderer {
         self.sample_count = normalized;
         self.scene_pipelines =
             build_scene_pipelines(device, &self.pipeline_resources, self.sample_count);
+        self.cockpit_renderer =
+            cockpit::CockpitRenderer::new(device, HDR_FORMAT, self.sample_count);
         self.targets = create_offscreen_targets(
             device,
             &self.bloom_bgl,
@@ -2231,6 +2239,39 @@ impl PlanetRenderer {
                     self.active_3d_aircraft = Some(wf_kind);
                 }
             }
+        }
+
+        // 1d. Dedicated 0.04m Near-Plane 3D Cockpit Interior Pass (Cockpit View)
+        self.active_cockpit_family = None;
+        if let CameraViewMode::Cockpit(ref cockpit_icao) = &camera.view_mode {
+            let fam = telemetry
+                .aircraft
+                .iter()
+                .find(|a| &a.icao24 == cockpit_icao)
+                .map(|ac| {
+                    let enrich = telemetry.aircraft_enrichment.get(cockpit_icao);
+                    let icao_type = enrich
+                        .filter(|e| !e.icao_type.is_empty())
+                        .map(|e| e.icao_type.as_str())
+                        .unwrap_or(ac.aircraft_type.as_str());
+                    let wf = classify_aircraft_wireframe(
+                        icao_type,
+                        &ac.emitter_category,
+                        ac.is_military,
+                    );
+                    cockpit::CockpitFamily::from_wireframe_kind(wf)
+                })
+                .unwrap_or(cockpit::CockpitFamily::Airliner);
+            self.cockpit_renderer.prepare(
+                queue,
+                self.width,
+                self.height,
+                fam,
+                camera,
+                config.theme,
+                sun_dir.as_vec3(),
+            );
+            self.active_cockpit_family = Some(fam);
         }
 
         // 2. Instanced SDF Entities & Live Event Effects (logarithmic altitude sizing + density clustering)
@@ -3257,8 +3298,10 @@ impl PlanetRenderer {
         config: &AppConfig,
     ) {
         // PASS 1: HDR Offscreen Planetary Scene (1x or 4x MSAA resolved into single-sample HDR)
+        let has_cockpit = self.active_cockpit_family.is_some();
         {
             let (color_view, resolve_target, store_op) = match &self.targets.msaa_hdr_view {
+                Some(msaa_v) if has_cockpit => (msaa_v, None, wgpu::StoreOp::Store),
                 Some(msaa_v) => (msaa_v, Some(&self.targets.hdr_view), wgpu::StoreOp::Discard),
                 None => (&self.targets.hdr_view, None, wgpu::StoreOp::Store),
             };
@@ -3413,6 +3456,21 @@ impl PlanetRenderer {
             rpass.set_vertex_buffer(0, self.ocean_vb.slice(..));
             rpass.set_index_buffer(self.ocean_ib.slice(..), wgpu::IndexFormat::Uint32);
             rpass.draw_indexed(0..self.ocean_index_count, 0, 0..1);
+        }
+
+        // PASS 1b: Dedicated 0.04m Near-Plane 3D Cockpit Interior Pass (with full MSAA resolve)
+        if let Some(cockpit_family) = self.active_cockpit_family {
+            let (color_view, resolve_target, store_op) = match &self.targets.msaa_hdr_view {
+                Some(msaa_v) => (msaa_v, Some(&self.targets.hdr_view), wgpu::StoreOp::Discard),
+                None => (&self.targets.hdr_view, None, wgpu::StoreOp::Store),
+            };
+            self.cockpit_renderer.record_pass(
+                encoder,
+                color_view,
+                resolve_target,
+                store_op,
+                cockpit_family,
+            );
         }
 
         // PASS 1.5: 3-Level Half/Quarter/Eighth-Resolution Dual-Filter Kawase Bloom Pyramid

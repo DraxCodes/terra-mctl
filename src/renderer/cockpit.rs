@@ -394,12 +394,10 @@ impl CockpitRenderer {
         }
     }
 
-    /// Invokes the isolated 0.04m near-plane 3D Cockpit Interior Pass on top of the active HDR color view.
+    /// Prepares depth target and writes frame uniforms ahead of `record_pass`.
     #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    pub fn prepare(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        color_view: &wgpu::TextureView,
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
@@ -409,23 +407,33 @@ impl CockpitRenderer {
         sun_dir: Vec3,
     ) {
         self.ensure_depth(width, height);
+        let uniforms = Self::build_uniforms(width, height, family, camera, theme, sun_dir);
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// Records the isolated 0.04m near-plane 3D Cockpit Interior Pass on an active HDR color view
+    /// (supporting both single-sample HDR and 4x MSAA -> single-sample HDR resolve).
+    pub fn record_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        resolve_target: Option<&wgpu::TextureView>,
+        store_op: wgpu::StoreOp,
+        family: CockpitFamily,
+    ) {
         let Some(depth_view) = self.depth_view.as_ref() else {
             return;
         };
-
-        let uniforms = Self::build_uniforms(width, height, family, camera, theme, sun_dir);
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
         let mesh = &self.meshes[family as usize];
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Cockpit3DInteriorPass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: color_view,
-                resolve_target: None,
+                resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
+                    store: store_op,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -455,6 +463,24 @@ impl CockpitRenderer {
             rpass.set_index_buffer(mesh.glass_ib.slice(..), wgpu::IndexFormat::Uint16);
             rpass.draw_indexed(0..mesh.glass_index_count, 0, 0..1);
         }
+    }
+
+    /// Invokes the isolated 0.04m near-plane 3D Cockpit Interior Pass on top of the active HDR color view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        family: CockpitFamily,
+        camera: &PlanetCamera,
+        theme: StyleTheme,
+        sun_dir: Vec3,
+    ) {
+        self.prepare(queue, width, height, family, camera, theme, sun_dir);
+        self.record_pass(encoder, color_view, None, wgpu::StoreOp::Store, family);
     }
 }
 
