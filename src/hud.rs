@@ -10,16 +10,18 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use egui::{
-    Align, Align2, Area, Button, CollapsingHeader, Color32, Context, CornerRadius, FontId, Frame,
-    Grid, Hyperlink, Id, LayerId, Layout, Margin, Order, Painter, Pos2, Rect, RichText, ScrollArea,
-    Sense, Slider, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Vec2, Visuals,
+    collapsing_header::CollapsingState, Align, Align2, Area, Button, CollapsingHeader, Color32,
+    Context, CornerRadius, FontId, Frame, Grid, Hyperlink, Id, LayerId, Layout, Margin, Order,
+    Painter, Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Slider, Stroke, StrokeKind, TextEdit,
+    TopBottomPanel, Ui, Vec2, Visuals,
 };
 
 use crate::camera::{CameraViewMode, PlanetCamera};
 use crate::config::{
-    ApiKeyField, AppConfig, LayerPreset, MapStyle, ProjectionMode, StyleTheme, WeatherBadgeMetric,
-    WeatherHeatmapMode, API_KEY_SPECS,
+    ApiKeyField, AppConfig, HudMode, LayerPreset, MapStyle, ProjectionMode, StyleTheme,
+    WeatherBadgeMetric, WeatherHeatmapMode, API_KEY_SPECS,
 };
+use crate::quality::QualityPreset;
 use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::{HUBBLE_NORAD_ID, ISS_NORAD_ID, TIANGONG_NORAD_ID};
@@ -269,6 +271,221 @@ struct TickerState {
     paused: bool,
 }
 
+/// Unified per-frame HUD panel geometry used by the label engine, weather legend,
+/// and top-center banner slot so chrome and cartographic callouts never collide.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HudLayout {
+    pub left_panel_rect: Option<Rect>,
+    pub right_panel_rect: Option<Rect>,
+    pub top_bar_h: f32,
+    pub bottom_reserve: f32,
+    pub safe_map_bounds: Rect,
+}
+
+impl HudLayout {
+    pub(crate) fn compute(
+        hud_w: f32,
+        hud_h: f32,
+        passive_mode: bool,
+        in_flight_view: bool,
+        left_collapsed: bool,
+        right_open: bool,
+    ) -> Self {
+        let top_bar_h = if passive_mode { 8.0_f32 } else { 30.0_f32 };
+        let bottom_reserve = if passive_mode {
+            34.0_f32
+        } else if in_flight_view {
+            76.0_f32
+        } else {
+            62.0_f32
+        };
+
+        let left_panel_rect = if !passive_mode && !in_flight_view {
+            if left_collapsed {
+                let rail_h = (hud_h - 108.0_f32).clamp(240.0_f32, 340.0_f32);
+                Some(Rect::from_min_size(
+                    Pos2::new(8.0_f32, 36.0_f32),
+                    Vec2::new(44.0_f32, rail_h),
+                ))
+            } else {
+                let panel_h = (hud_h - 108.0_f32).max(160.0_f32);
+                Some(Rect::from_min_size(
+                    Pos2::new(8.0_f32, 36.0_f32),
+                    Vec2::new(280.0_f32, panel_h),
+                ))
+            }
+        } else {
+            None
+        };
+
+        let right_panel_rect = if !passive_mode && !in_flight_view && right_open {
+            let panel_h = (hud_h - 104.0_f32).max(180.0_f32);
+            Some(Rect::from_min_size(
+                Pos2::new((hud_w - 352.0_f32).max(8.0_f32), 35.0_f32),
+                Vec2::new(344.0_f32, panel_h),
+            ))
+        } else {
+            None
+        };
+
+        let safe_map_bounds = Rect::from_min_max(
+            Pos2::new(14.0_f32, top_bar_h + 6.0_f32),
+            Pos2::new(
+                (hud_w - 14.0_f32).max(24.0_f32),
+                (hud_h - bottom_reserve).max(44.0_f32),
+            ),
+        );
+
+        Self {
+            left_panel_rect,
+            right_panel_rect,
+            top_bar_h,
+            bottom_reserve,
+            safe_map_bounds,
+        }
+    }
+
+    /// Horizontal offset from viewport center to keep top-center banners centered inside
+    /// the unobstructed corridor between sidebars when space allows.
+    pub(crate) fn top_center_x_offset(&self, hud_w: f32) -> f32 {
+        let left_edge = self
+            .left_panel_rect
+            .map_or(14.0_f32, |r| r.right() + 10.0_f32);
+        let right_edge = self
+            .right_panel_rect
+            .map_or(hud_w - 14.0_f32, |r| r.left() - 10.0_f32);
+        if right_edge - left_edge >= 320.0_f32 {
+            let corridor_cx = (left_edge + right_edge) * 0.5_f32;
+            (corridor_cx - hud_w * 0.5_f32).clamp(-160.0_f32, 160.0_f32)
+        } else {
+            0.0_f32
+        }
+    }
+}
+
+/// Strictly prioritized top-center banner slot so two banners never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopCenterBannerSlot {
+    None,
+    FlightCompass,
+    PinpointWeather,
+    NewsDesk,
+    MacroFinance,
+}
+
+/// Theme-differentiated panel `Frame` builder:
+/// - `MctlGreen` / `MctlAmber` / `Matrix`: crisp 1px square corners + phosphor border.
+/// - `CrispModern` / `UltraOrbital`: 6pt rounded corners, dark translucent glass fill + soft shadow.
+/// - `NostromoBlueprint`: sharp 0px technical drafting frame (paired with `paint_panel_chrome`).
+pub(crate) fn panel_frame(theme: StyleTheme, pal: &HudPalette) -> Frame {
+    panel_frame_margin(theme, pal, Margin::symmetric(8, 6))
+}
+
+pub(crate) fn panel_frame_margin(theme: StyleTheme, pal: &HudPalette, margin: Margin) -> Frame {
+    match theme {
+        StyleTheme::MctlGreen | StyleTheme::MctlAmber | StyleTheme::Matrix => Frame::new()
+            .fill(pal.bg)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(1))
+            .inner_margin(margin),
+        StyleTheme::CrispModern => Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(12, 17, 26, 214))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(148, 186, 224, 92),
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .shadow(Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 0,
+                color: Color32::from_black_alpha(115),
+            })
+            .inner_margin(margin),
+        StyleTheme::UltraOrbital => Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(9, 14, 24, 206))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(146, 204, 255, 96),
+            ))
+            .corner_radius(CornerRadius::same(6))
+            .shadow(Shadow {
+                offset: [0, 8],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_black_alpha(125),
+            })
+            .inner_margin(margin),
+        StyleTheme::NostromoBlueprint => Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(5, 16, 26, 232))
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::ZERO)
+            .inner_margin(margin),
+    }
+}
+
+/// Paints subtle theme-specific foreground chrome decorations onto a panel rect.
+pub(crate) fn paint_panel_chrome(
+    painter: &Painter,
+    rect: Rect,
+    theme: StyleTheme,
+    pal: &HudPalette,
+) {
+    match theme {
+        StyleTheme::MctlGreen | StyleTheme::MctlAmber | StyleTheme::Matrix => {
+            // Subtle phosphor inner border glow + classic tactical corner brackets
+            let inner = rect.shrink(1.5_f32);
+            if inner.width() > 6.0_f32 && inner.height() > 6.0_f32 {
+                let glow = Color32::from_rgba_unmultiplied(
+                    pal.accent.r(),
+                    pal.accent.g(),
+                    pal.accent.b(),
+                    44,
+                );
+                painter.rect_stroke(
+                    inner,
+                    CornerRadius::same(1),
+                    Stroke::new(1.0_f32, glow),
+                    StrokeKind::Inside,
+                );
+            }
+            draw_corner_brackets(painter, rect, 6.0_f32, Stroke::new(1.5_f32, pal.accent));
+        }
+        StyleTheme::CrispModern | StyleTheme::UltraOrbital => {
+            // Refined top glass specular highlight line (no militaristic corner brackets)
+            if rect.width() > 20.0_f32 {
+                let spec = Color32::from_rgba_unmultiplied(210, 235, 255, 42);
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.left() + 8.0_f32, rect.top() + 1.0_f32),
+                        Pos2::new(rect.right() - 8.0_f32, rect.top() + 1.0_f32),
+                    ],
+                    Stroke::new(1.0_f32, spec),
+                );
+            }
+        }
+        StyleTheme::NostromoBlueprint => {
+            // Technical double-rule drafting frame + crisp corner registration ticks
+            let inner = rect.shrink(3.0_f32);
+            if inner.width() > 8.0_f32 && inner.height() > 8.0_f32 {
+                let rule = Color32::from_rgba_unmultiplied(
+                    pal.accent.r(),
+                    pal.accent.g(),
+                    pal.accent.b(),
+                    92,
+                );
+                painter.rect_stroke(
+                    inner,
+                    CornerRadius::ZERO,
+                    Stroke::new(0.8_f32, rule),
+                    StrokeKind::Inside,
+                );
+            }
+            draw_corner_brackets(painter, rect, 5.0_f32, Stroke::new(1.2_f32, pal.accent_bright));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_hud(
     ctx: &egui::Context,
@@ -288,7 +505,7 @@ pub fn draw_hud(
     let visuals_theme_id = Id::new("terra_hud_visuals_theme");
     let prev_theme = ctx.data_mut(|d| d.get_temp::<Option<StyleTheme>>(visuals_theme_id).flatten());
     if prev_theme != Some(config.theme) {
-        apply_hud_visuals(ctx, &pal);
+        apply_hud_visuals(ctx, config.theme, &pal);
         ctx.data_mut(|d| d.insert_temp(visuals_theme_id, Some(config.theme)));
     }
 
@@ -303,13 +520,50 @@ pub fn draw_hud(
         )
     };
 
-    // 1. Hidden HUD: hide ALL panels AND ALL projected callouts immediately.
-    if !config.show_hud {
-        if !config.wallpaper_mode {
-            draw_hidden_hud_badge(ctx, &pal, hud_h);
+    let passive_mode = config.hud_mode == HudMode::Passive || config.wallpaper_mode;
+    let in_flight_view = camera.view_mode.is_flight_view();
+
+    // 1. Passive Wallpaper Mode: clean map callouts + subtle UTC clock badge + mandatory attribution,
+    // hiding all interactive chrome & buttons instead of suppressing labels/attribution!
+    if passive_mode {
+        let layout = HudLayout::compute(hud_w, hud_h, true, in_flight_view, true, false);
+        draw_screen_callouts(
+            ctx,
+            config,
+            camera,
+            telemetry,
+            geo,
+            &pal,
+            &layout,
+            now,
+            viewport_w,
+            viewport_h,
+            ppp,
+            hud_w,
+            hud_h,
+        );
+        draw_passive_clock_badge(ctx, config.theme, &pal, now);
+        if config.map_style.uses_satellite() || telemetry.vector_scene.valid {
+            draw_satellite_attribution(ctx, config, telemetry, &pal, true);
         }
         return action;
     }
+
+    // 1b. Interactive Hidden HUD ([H]): hide all panels & callouts, keep tiny restore pill.
+    if !config.show_hud {
+        draw_hidden_hud_badge(ctx, &pal, hud_h);
+        return action;
+    }
+
+    // Compute unified per-frame HudLayout once so label engine, legend, and banners stay conflict-free.
+    let layout = HudLayout::compute(
+        hud_w,
+        hud_h,
+        false,
+        in_flight_view,
+        config.left_browser_collapsed,
+        telemetry.selected.is_some(),
+    );
 
     // 2. Projected Screen-Space Callouts (background layer, HiDPI converted pts = px / ppp)
     draw_screen_callouts(
@@ -319,6 +573,7 @@ pub fn draw_hud(
         telemetry,
         geo,
         &pal,
+        &layout,
         now,
         viewport_w,
         viewport_h,
@@ -333,14 +588,12 @@ pub fn draw_hud(
     // 4. Bottom Function-Key Bar (outermost bottom edge)
     draw_bottom_fkey_bar(ctx, config, telemetry, &pal, &mut action);
 
-    let in_flight_view = camera.view_mode.is_flight_view();
-
-    // 5. Bottom Live Alert Ticker (26pt strip right above the F-key bar, suppressed in wallpaper_mode & flight view)
-    if !config.wallpaper_mode && !in_flight_view {
+    // 5. Bottom Live Alert Ticker (26pt strip right above the F-key bar, suppressed in flight view)
+    if !in_flight_view {
         draw_bottom_alert_ticker(ctx, telemetry, &pal, now, &mut action);
     }
 
-    // 6. Left 280pt Collapsible Categorized Layer Browser & Settings/API Keys (auto-hidden in Flight View for clean immersion!)
+    // 6. Left 280pt Layer Browser OR Collapsible 44pt Icon Rail (auto-hidden in Flight View)
     if !in_flight_view {
         draw_left_layer_browser(ctx, config, camera, telemetry, geo, &pal, now, hud_h, &mut action);
     }
@@ -361,67 +614,73 @@ pub fn draw_hud(
     }
 
     // 7b. Active Flight Camera HUD (Compass Tape, Cockpit Horizon/Speed/Alt, Bottom Control Dock)
-    if in_flight_view && !config.wallpaper_mode {
+    if in_flight_view {
         draw_flight_camera_hud(ctx, config, camera, telemetry, &pal, now, hud_w, hud_h, &mut action);
     }
 
     // 7c. Satellite Imagery Attribution Badge (bottom-right when Satellite / Hybrid mode active)
-    if config.map_style.uses_satellite() && !config.wallpaper_mode {
-        draw_satellite_attribution(ctx, config, telemetry, &pal);
+    if config.map_style.uses_satellite() {
+        draw_satellite_attribution(ctx, config, telemetry, &pal, false);
     }
 
-    // 8. Pinpoint Aggregated Local Weather Banner when zoomed into neighborhood/street scale (< 320 km)
-    if config.layers.weather_badges
+    // 8. Unified Top-Center Banner Slot (strict priority: Flight Compass > Pinpoint WX > News Desk / Macro Finance)
+    let top_slot = if in_flight_view {
+        TopCenterBannerSlot::FlightCompass
+    } else if config.layers.weather_badges
         && camera.altitude_km() < 320.0
-        && !camera.view_mode.is_flight_view()
-        && !config.wallpaper_mode
+        && telemetry.pinpoint_weather.is_some()
     {
-        if let Some(pin) = telemetry.pinpoint_weather.clone() {
-            if draw_pinpoint_weather_banner(ctx, &pin, &pal) {
-                telemetry.selected_weather = Some(pin);
-                telemetry.selected = Some(SelectedTarget::WeatherPoint);
-                action.query_weather = None;
+        TopCenterBannerSlot::PinpointWeather
+    } else if config.active_preset == Some(LayerPreset::News) && config.layers.news_events {
+        TopCenterBannerSlot::NewsDesk
+    } else if config.layers.financial_hubs
+        && (config.active_preset == Some(LayerPreset::Finance)
+            || matches!(telemetry.selected, Some(SelectedTarget::FinancialHub(_))))
+    {
+        TopCenterBannerSlot::MacroFinance
+    } else {
+        TopCenterBannerSlot::None
+    };
+
+    // Anchor pinpoint/news/macro banners right below `layout.top_bar_h`
+    let banner_y = layout.top_bar_h + 6.0_f32;
+    let banner_x_off = layout.top_center_x_offset(hud_w);
+    match top_slot {
+        TopCenterBannerSlot::None | TopCenterBannerSlot::FlightCompass => {}
+        TopCenterBannerSlot::PinpointWeather => {
+            if let Some(pin) = telemetry.pinpoint_weather.clone() {
+                if draw_pinpoint_weather_banner(ctx, config.theme, &pin, &pal, banner_x_off, banner_y) {
+                    telemetry.selected_weather = Some(pin);
+                    telemetry.selected = Some(SelectedTarget::WeatherPoint);
+                    action.query_weather = None;
+                }
             }
         }
-    }
-
-    // 8b. Compact Live Global Macro Finance Ribbon (top-center pill when Finance preset/layer active & not showing Pinpoint WX)
-    let pinpoint_visible =
-        config.layers.weather_badges && camera.altitude_km() < 320.0 && telemetry.pinpoint_weather.is_some();
-    if config.layers.financial_hubs
-        && !pinpoint_visible
-        && !config.wallpaper_mode
-        && (config.active_preset == Some(LayerPreset::Finance)
-            || telemetry.macro_snapshot.updated_utc.is_some())
-    {
-        if config.active_preset == Some(LayerPreset::Finance)
-            || matches!(telemetry.selected, Some(SelectedTarget::FinancialHub(_)))
-        {
-            draw_macro_finance_banner(ctx, telemetry, now, &pal);
+        TopCenterBannerSlot::NewsDesk => {
+            draw_news_desk_banner(ctx, config.theme, telemetry, &pal, banner_x_off, banner_y);
+        }
+        TopCenterBannerSlot::MacroFinance => {
+            draw_macro_finance_banner(ctx, config.theme, telemetry, now, &pal, banner_x_off, banner_y);
         }
     }
 
     // 9. Compact Doppler Radar Playback Bar (bottom-center floating pill when radar is enabled & not in flight view)
-    if config.layers.weather_radar && !camera.view_mode.is_flight_view() && !config.wallpaper_mode {
-        draw_radar_playback_bar(ctx, camera, telemetry, &pal, now);
+    if config.layers.weather_radar && !in_flight_view {
+        draw_radar_playback_bar(ctx, config.theme, camera, telemetry, &pal, now, layout.bottom_reserve);
     }
 
     // 10. Compact Dynamic Meteorological Legend (Doppler dBZ + active Temp/AQI/Wind heatmap scale)
     if (config.layers.weather_radar || config.weather_heatmap != WeatherHeatmapMode::Off)
         && !in_flight_view
-        && !config.wallpaper_mode
     {
-        draw_weather_legend(
-            ctx,
-            config,
-            telemetry.selected.is_some(),
-            &pal,
-            hud_w,
-        );
+        draw_weather_legend(ctx, config, &layout, &pal, hud_w);
     }
 
+    // 10b. Compact Graphics & Quality Settings Popover (toggled via [GFX] in Top Bar or 44pt Rail)
+    draw_graphics_settings_popover(ctx, config, &pal);
+
     // 11. Native Styled Full-Article Reader & Engineering Technical Dossier Modal (when opened via CTA)
-    if telemetry.dossier_open && !config.wallpaper_mode {
+    if telemetry.dossier_open {
         crate::dossier::draw_dossier_modal(
             ctx,
             telemetry,
@@ -438,14 +697,19 @@ pub fn draw_hud(
     action
 }
 
-fn apply_hud_visuals(ctx: &Context, pal: &HudPalette) {
+fn apply_hud_visuals(ctx: &Context, theme: StyleTheme, pal: &HudPalette) {
+    let radius = match theme {
+        StyleTheme::CrispModern | StyleTheme::UltraOrbital => CornerRadius::same(4),
+        StyleTheme::NostromoBlueprint => CornerRadius::ZERO,
+        StyleTheme::MctlGreen | StyleTheme::MctlAmber | StyleTheme::Matrix => CornerRadius::same(1),
+    };
     let mut visuals = Visuals::dark();
     visuals.override_text_color = Some(pal.text);
     visuals.panel_fill = pal.bg;
     visuals.window_fill = pal.bg;
     visuals.window_stroke = Stroke::new(1.0_f32, pal.border);
-    visuals.window_corner_radius = CornerRadius::same(1);
-    visuals.menu_corner_radius = CornerRadius::same(1);
+    visuals.window_corner_radius = radius;
+    visuals.menu_corner_radius = radius;
     visuals.faint_bg_color = pal.bg_deep;
     visuals.extreme_bg_color = pal.bg_deep;
 
@@ -456,27 +720,65 @@ fn apply_hud_visuals(ctx: &Context, pal: &HudPalette) {
     visuals.widgets.noninteractive.weak_bg_fill = pal.bg_deep;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border_dim);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(1);
+    visuals.widgets.noninteractive.corner_radius = radius;
 
     visuals.widgets.inactive.bg_fill = pal.bg_deep;
     visuals.widgets.inactive.weak_bg_fill = pal.bg_deep;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border_dim);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(1);
+    visuals.widgets.inactive.corner_radius = radius;
 
     visuals.widgets.hovered.bg_fill = pal.bg_hover;
     visuals.widgets.hovered.weak_bg_fill = pal.bg_hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.accent_bright);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(1);
+    visuals.widgets.hovered.corner_radius = radius;
 
     visuals.widgets.active.bg_fill = pal.bg_active;
     visuals.widgets.active.weak_bg_fill = pal.bg_active;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent_bright);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.accent_bright);
-    visuals.widgets.active.corner_radius = CornerRadius::same(1);
+    visuals.widgets.active.corner_radius = radius;
 
     ctx.set_visuals(visuals);
+}
+
+/// Subtle non-interactive UTC clock corner badge displayed in Passive / Wallpaper mode.
+fn draw_passive_clock_badge(
+    ctx: &Context,
+    theme: StyleTheme,
+    pal: &HudPalette,
+    now: DateTime<Utc>,
+) {
+    Area::new(Id::new("terra_passive_clock_badge"))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0_f32, 12.0_f32))
+        .order(Order::Middle)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let mut frame = panel_frame_margin(theme, pal, Margin::symmetric(9, 4));
+            frame.fill = Color32::from_rgba_unmultiplied(
+                pal.bg_deep.r(),
+                pal.bg_deep.g(),
+                pal.bg_deep.b(),
+                172,
+            );
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(
+                        RichText::new("TERRA-MCTL")
+                            .font(FontId::monospace(8.8_f32))
+                            .color(pal.text_dim),
+                    );
+                    ui.label(
+                        RichText::new(format!("{} UTC", now.format("%H:%M:%S")))
+                            .font(FontId::monospace(10.0_f32))
+                            .color(pal.accent_bright)
+                            .strong(),
+                    );
+                });
+            });
+        });
 }
 
 fn draw_hidden_hud_badge(ctx: &Context, pal: &HudPalette, hud_h: f32) {
@@ -515,24 +817,23 @@ fn draw_screen_callouts(
     telemetry: &TelemetryState,
     geo: &GeoDataset,
     pal: &HudPalette,
+    layout: &HudLayout,
     now: DateTime<Utc>,
     viewport_w: f32,
     viewport_h: f32,
     ppp: f32,
-    hud_w: f32,
+    _hud_w: f32,
     hud_h: f32,
 ) {
     let painter = ctx.layer_painter(LayerId::background());
-    let bottom_pad = if config.wallpaper_mode {
-        32.0_f32
-    } else {
-        58.0_f32
-    };
-    let bounds = Rect::from_min_max(
-        Pos2::new(14.0_f32, 34.0_f32),
-        Pos2::new((hud_w - 14.0_f32).max(24.0_f32), (hud_h - bottom_pad).max(44.0_f32)),
-    );
+    let bounds = layout.safe_map_bounds;
     let mut placed_labels: Vec<Rect> = Vec::with_capacity(48);
+    if let Some(r) = layout.left_panel_rect {
+        placed_labels.push(r.expand(4.0_f32));
+    }
+    if let Some(r) = layout.right_panel_rect {
+        placed_labels.push(r.expand(4.0_f32));
+    }
     let cam = camera.frame(viewport_w, viewport_h);
 
     let anchor_mem_id = Id::new("terra_callout_anchor_mem");
@@ -2337,6 +2638,34 @@ fn draw_top_bar(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0_f32;
 
+                    // Graphics & Quality Settings Popover toggle ([GFX])
+                    let gfx_open_id = Id::new("terra_gfx_popover_open");
+                    let gfx_open = ctx.data_mut(|d| d.get_temp::<bool>(gfx_open_id).unwrap_or(false));
+                    let gfx_pill = Button::new(
+                        RichText::new("[GFX]")
+                            .font(FontId::monospace(9.8_f32))
+                            .color(if gfx_open {
+                                pal.accent_bright
+                            } else {
+                                pal.text
+                            })
+                            .strong(),
+                    )
+                    .fill(if gfx_open { pal.bg_active } else { pal.bg_deep })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if gfx_open { pal.accent } else { pal.border },
+                    ))
+                    .corner_radius(CornerRadius::same(1))
+                    .min_size(Vec2::new(0.0_f32, 18.0_f32));
+                    if ui
+                        .add(gfx_pill)
+                        .on_hover_text("Graphics & Quality Settings (Preset, 4x MSAA, GPU CAD, 3D Buildings, Bloom)")
+                        .clicked()
+                    {
+                        ctx.data_mut(|d| d.insert_temp(gfx_open_id, !gfx_open));
+                    }
+
                     // Clickable Active Theme Pill
                     let theme_pill = Button::new(
                         RichText::new(config.theme.label())
@@ -2585,7 +2914,7 @@ fn draw_top_bar(
 }
 
 // ============================================================================
-// 4. LEFT 252pt COLLAPSIBLE CATEGORIZED LAYER BROWSER
+// 4. LEFT 280pt COLLAPSIBLE CATEGORIZED LAYER BROWSER & 44pt ICON RAIL
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -2600,34 +2929,147 @@ fn draw_left_layer_browser(
     hud_h: f32,
     action: &mut HudAction,
 ) {
-    let collapse_id = Id::new("terra_left_browser_collapsed");
-    let mut collapsed = ctx.data_mut(|d| d.get_temp::<bool>(collapse_id).unwrap_or(false));
     let active_preset = config.active_preset;
+    let expand_group_id = Id::new("terra_rail_open_group");
 
-    let bottom_reserve = if config.wallpaper_mode {
-        78.0_f32
-    } else {
-        108.0_f32
-    };
+    // Collapsed 44pt sleek vertical icon rail
+    if config.left_browser_collapsed {
+        let space_on = config.layers.satellites
+            || config.layers.orbits
+            || config.layers.aurora
+            || config.layers.dsn_beams
+            || config.layers.launches;
+        let air_sea_on = config.layers.aircraft
+            || config.layers.military_aircraft
+            || config.layers.ships
+            || config.layers.military_ships;
+        let wx_on = config.layers.weather_radar
+            || config.layers.weather_clouds
+            || config.layers.weather_badges
+            || config.layers.severe_weather;
+        let news_on = config.layers.news_events
+            || config.layers.disasters
+            || config.layers.earthquakes
+            || config.layers.conflicts;
+        let infra_on = config.layers.submarine_cables
+            || config.layers.nuclear_reactors
+            || config.layers.power_plants
+            || config.layers.internet_outages;
+        let gfx_open_id = Id::new("terra_gfx_popover_open");
+        let gfx_open = ctx.data_mut(|d| d.get_temp::<bool>(gfx_open_id).unwrap_or(false));
+
+        let rail_resp = Area::new(Id::new("terra_left_icon_rail"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(8.0_f32, 36.0_f32))
+            .order(Order::Middle)
+            .interactable(true)
+            .show(ctx, |ui| {
+                panel_frame_margin(config.theme, pal, Margin::symmetric(4, 6)).show(ui, |ui| {
+                    // 36pt inner + 8pt horizontal margin = exact 44pt outer icon rail
+                    ui.set_width(36.0_f32);
+                    ui.spacing_mut().item_spacing.y = 5.0_f32;
+
+                    let rail_btn = |ui: &mut Ui, glyph: &str, active: bool, accent: Color32, tip: &str| {
+                        let btn = Button::new(
+                            RichText::new(glyph)
+                                .font(FontId::monospace(9.5_f32))
+                                .color(if active { accent } else { pal.text_dim })
+                                .strong(),
+                        )
+                        .fill(if active { pal.bg_active } else { pal.bg_deep })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { accent } else { pal.border_dim },
+                        ))
+                        .min_size(Vec2::new(34.0_f32, 26.0_f32));
+                        ui.add(btn).on_hover_text(tip).clicked()
+                    };
+
+                    if rail_btn(ui, "»", true, pal.accent_bright, "Expand Layer Browser") {
+                        config.left_browser_collapsed = false;
+                        config.save_persisted();
+                    }
+
+                    draw_hsep(ui, pal);
+
+                    let preset_tip = format!(
+                        "Active Preset: {}\nClick to expand presets",
+                        active_preset.map_or("CUSTOM", |p| p.label())
+                    );
+                    if rail_btn(ui, "PRE", active_preset.is_some(), pal.accent, &preset_tip) {
+                        config.left_browser_collapsed = false;
+                        config.save_persisted();
+                    }
+
+                    if rail_btn(ui, "SPC", space_on, pal.iss_col, "Space & Satellites") {
+                        config.left_browser_collapsed = false;
+                        config.save_persisted();
+                        ctx.data_mut(|d| d.insert_temp(expand_group_id, Some("grp_space")));
+                    }
+
+                    if rail_btn(ui, "AIR", air_sea_on, pal.air_col, "Aviation & Maritime") {
+                        config.left_browser_collapsed = false;
+                        config.save_persisted();
+                        ctx.data_mut(|d| d.insert_temp(expand_group_id, Some("grp_aviation_sea")));
+                    }
+
+                    if rail_btn(ui, "WX", wx_on, pal.info, "Weather & Seismic") {
+                        config.left_browser_collapsed = false;
+                        config.save_persisted();
+                        ctx.data_mut(|d| d.insert_temp(expand_group_id, Some("grp_weather_seismic")));
+                    }
+
+                    if rail_btn(ui, "NWS", news_on, pal.warn, "Disasters, Hazards & World News") {
+                        config.left_browser_collapsed = false;
+                        config.save_persisted();
+                        ctx.data_mut(|d| d.insert_temp(expand_group_id, Some("grp_disasters")));
+                    }
+
+                    if rail_btn(ui, "INF", infra_on, pal.net_col, "Energy, Power & Infrastructure") {
+                        config.left_browser_collapsed = false;
+                        config.save_persisted();
+                        ctx.data_mut(|d| d.insert_temp(expand_group_id, Some("grp_internet_ew")));
+                    }
+
+                    draw_hsep(ui, pal);
+
+                    if rail_btn(ui, "GFX", gfx_open, pal.accent_bright, "Graphics & Quality Settings") {
+                        ctx.data_mut(|d| d.insert_temp(gfx_open_id, !gfx_open));
+                    }
+                });
+            });
+
+        let painter = ctx.layer_painter(rail_resp.response.layer_id);
+        paint_panel_chrome(&painter, rail_resp.response.rect, config.theme, pal);
+        return;
+    }
+
+    let bottom_reserve = 108.0_f32;
     let max_body_h = (hud_h - bottom_reserve).max(120.0_f32);
+
+    // Track preset transitions so clicking WORLD NEWS / DEFENSE auto-opens DISASTERS & OSINT immediately
+    let last_preset_id = Id::new("terra_last_browser_preset");
+    let prev_preset = ctx.data_mut(|d| d.get_temp::<Option<LayerPreset>>(last_preset_id).flatten());
+    let preset_changed = prev_preset != active_preset;
+    if preset_changed {
+        ctx.data_mut(|d| d.insert_temp(last_preset_id, active_preset));
+    }
+    let rail_target_group: Option<&'static str> =
+        ctx.data_mut(|d| d.get_temp::<Option<&'static str>>(expand_group_id).flatten());
+    if rail_target_group.is_some() {
+        ctx.data_mut(|d| d.insert_temp(expand_group_id, Option::<&'static str>::None));
+    }
 
     let area_resp = Area::new(Id::new("terra_left_layer_browser"))
         .anchor(Align2::LEFT_TOP, Vec2::new(8.0_f32, 36.0_f32))
         .order(Order::Middle)
         .interactable(true)
         .show(ctx, |ui| {
-            let panel_frame = Frame::new()
-                .fill(pal.bg)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(CornerRadius::same(1))
-                .inner_margin(Margin::symmetric(8, 6));
-
-            panel_frame.show(ui, |ui| {
+            panel_frame(config.theme, pal).show(ui, |ui| {
                 // 264pt inner + 16pt horizontal margin = clean 280pt outer panel width
                 ui.set_width(264.0_f32);
                 ui.spacing_mut().item_spacing.y = 5.0_f32;
 
-                // Header + [−] Collapse Toggle
+                // Header + [−] Collapse to 44pt Rail Toggle
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("SYS // LAYER BROWSER")
@@ -2636,33 +3078,58 @@ fn draw_left_layer_browser(
                             .strong(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let toggle_txt = if collapsed { "[+]" } else { "[−]" };
                         let btn = Button::new(
-                            RichText::new(toggle_txt)
+                            RichText::new("[−]")
                                 .font(FontId::monospace(10.0_f32))
                                 .color(pal.text_dim),
                         )
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE);
-                        if ui.add(btn).clicked() {
-                            collapsed = !collapsed;
+                        if ui
+                            .add(btn)
+                            .on_hover_text("Collapse to 44pt icon rail")
+                            .clicked()
+                        {
+                            config.left_browser_collapsed = true;
+                            config.save_persisted();
                         }
                     });
                 });
 
-                if collapsed {
-                    return;
-                }
-
                 draw_hsep(ui, pal);
 
-                // Quick Preset Bar (2 columns x 6 rows using LayerPreset::ALL)
+                // Symmetrical Preset Grid: full-width ALL LIVE top button + clean 2x6 grid for 12 specialized presets
+                {
+                    let all_active = active_preset == Some(LayerPreset::AllLive);
+                    let all_btn = Button::new(
+                        RichText::new(LayerPreset::AllLive.label())
+                            .font(FontId::monospace(9.5_f32))
+                            .color(if all_active {
+                                pal.accent_bright
+                            } else {
+                                pal.text
+                            })
+                            .strong(),
+                    )
+                    .fill(if all_active { pal.bg_active } else { pal.bg_deep })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if all_active { pal.accent } else { pal.border_dim },
+                    ))
+                    .min_size(Vec2::new(264.0_f32, 18.5_f32));
+                    if ui.add(all_btn).clicked() {
+                        config.layers.apply_preset(LayerPreset::AllLive);
+                        config.active_preset = Some(LayerPreset::AllLive);
+                        action.preset_applied = Some(LayerPreset::AllLive);
+                    }
+                }
+
                 Grid::new("terra_preset_grid")
                     .num_columns(2)
                     .spacing(Vec2::new(4.0_f32, 3.0_f32))
                     .show(ui, |ui| {
                         let btn_w = 130.0_f32;
-                        for (i, &preset) in LayerPreset::ALL.iter().enumerate() {
+                        for (i, &preset) in LayerPreset::ALL[1..].iter().enumerate() {
                             let is_active = active_preset == Some(preset);
                             let btn = Button::new(
                                 RichText::new(preset.label())
@@ -2679,7 +3146,6 @@ fn draw_left_layer_browser(
                                 1.0_f32,
                                 if is_active { pal.accent } else { pal.border_dim },
                             ))
-                            .corner_radius(CornerRadius::same(1))
                             .min_size(Vec2::new(btn_w, 17.5_f32));
 
                             if ui.add(btn).clicked() {
@@ -2702,7 +3168,7 @@ fn draw_left_layer_browser(
                 draw_hsep(ui, pal);
 
                 // 10 Collapsible Layer & Settings Groups
-                let scroll_h = (max_body_h - 175.0_f32).max(260.0_f32);
+                let scroll_h = (max_body_h - 196.0_f32).max(240.0_f32);
                 ScrollArea::vertical()
                     .id_salt("terra_left_layers_scroll")
                     .min_scrolled_height(scroll_h.min(540.0_f32))
@@ -2710,6 +3176,22 @@ fn draw_left_layer_browser(
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+                        // If rail icon requested a specific group, ensure its CollapsingState is open
+                        if let Some(target_salt) = rail_target_group {
+                            let gid = ui.make_persistent_id(target_salt);
+                            let mut st = CollapsingState::load_with_default_open(ctx, gid, true);
+                            st.set_open(true);
+                            st.store(ctx);
+                        }
+                        if preset_changed
+                            && matches!(active_preset, Some(LayerPreset::News | LayerPreset::Defense))
+                        {
+                            let gid = ui.make_persistent_id("grp_disasters");
+                            let mut st = CollapsingState::load_with_default_open(ctx, gid, true);
+                            st.set_open(true);
+                            st.store(ctx);
+                        }
 
                         // ---- 1. SPACE ----
                         let space_hdr = format!(
@@ -3266,7 +3748,10 @@ fn draw_left_layer_browser(
                                 .strong(),
                         )
                         .id_salt("grp_disasters")
-                        .default_open(false)
+                        .default_open(matches!(
+                            active_preset,
+                            Some(LayerPreset::News | LayerPreset::Defense)
+                        ))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 3.0_f32;
                             layer_feed_row_meta(
@@ -3857,17 +4342,8 @@ fn draw_left_layer_browser(
             });
         });
 
-    ctx.data_mut(|d| {
-        d.insert_temp(collapse_id, collapsed);
-    });
-
     let painter = ctx.layer_painter(area_resp.response.layer_id);
-    draw_corner_brackets(
-        &painter,
-        area_resp.response.rect,
-        6.0_f32,
-        Stroke::new(1.5_f32, pal.accent),
-    );
+    paint_panel_chrome(&painter, area_resp.response.rect, config.theme, pal);
 }
 
 fn layer_feed_row_meta(
@@ -4232,13 +4708,7 @@ fn draw_right_target_inspector(
         .order(Order::Middle)
         .interactable(true)
         .show(ctx, |ui| {
-            let panel_frame = Frame::new()
-                .fill(pal.bg)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(CornerRadius::same(1))
-                .inner_margin(Margin::symmetric(8, 6));
-
-            panel_frame.show(ui, |ui| {
+            panel_frame(theme, pal).show(ui, |ui| {
                 // 328pt inner + 16pt horizontal margin = Astra 6.3 spec 344pt outer panel width
                 ui.set_width(328.0_f32);
                 ui.spacing_mut().item_spacing.y = 5.0_f32;
@@ -4349,12 +4819,7 @@ fn draw_right_target_inspector(
     }
 
     let painter = ctx.layer_painter(area_resp.response.layer_id);
-    draw_corner_brackets(
-        &painter,
-        area_resp.response.rect,
-        6.0_f32,
-        Stroke::new(1.5_f32, pal.accent),
-    );
+    paint_panel_chrome(&painter, area_resp.response.rect, theme, pal);
 }
 
 fn target_kind_header(sel: &SelectedTarget) -> &'static str {
@@ -6771,70 +7236,80 @@ fn draw_flight_camera_hud(
         });
 }
 
-/// Compact bottom-right satellite imagery attribution & cache badge (required by open & Esri licenses).
+/// Compact bottom-right satellite/vector imagery attribution & cache badge
+/// (required by EOX / NASA GIBS / Esri / OpenStreetMap open imagery licenses, kept visible in Passive mode!).
 fn draw_satellite_attribution(
     ctx: &Context,
     config: &AppConfig,
     telemetry: &TelemetryState,
     pal: &HudPalette,
+    passive_mode: bool,
 ) {
-    let attr = if !telemetry.sat_tiles.active_attribution.is_empty() {
-        telemetry.sat_tiles.active_attribution.as_str()
-    } else if config.satellite_highres_esri {
-        "NASA GIBS · EOxCloudless · Esri"
+    let text = if config.map_style.uses_satellite() {
+        let attr = if !telemetry.sat_tiles.active_attribution.is_empty() {
+            telemetry.sat_tiles.active_attribution.as_str()
+        } else if config.satellite_highres_esri {
+            "NASA GIBS · EOxCloudless · Esri"
+        } else {
+            "NASA GIBS · EOxCloudless 2025"
+        };
+        if passive_mode {
+            format!("IMAGERY · {attr}")
+        } else {
+            let loaded = telemetry.sat_tiles.resident.len();
+            let inflight = telemetry.sat_tiles.inflight.len();
+            let status = if inflight > 0 {
+                format!("{} · {loaded} TILES ({inflight}↓)", config.map_style.label())
+            } else {
+                format!("{} · {loaded} TILES", config.map_style.label())
+            };
+            format!("{status} · {attr}")
+        }
     } else {
-        "NASA GIBS · EOxCloudless 2025"
+        "MAP DATA · © OpenStreetMap · OpenFreeMap".to_string()
     };
-    let loaded = telemetry.sat_tiles.resident.len();
-    let inflight = telemetry.sat_tiles.inflight.len();
-    let status = if inflight > 0 {
-        format!("{} · {loaded} TILES ({inflight}↓)", config.map_style.label())
-    } else {
-        format!("{} · {loaded} TILES", config.map_style.label())
-    };
+    let bottom_y = if passive_mode { -10.0_f32 } else { -58.0_f32 };
     Area::new(Id::new("terra_sat_attribution"))
-        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0_f32, -58.0_f32))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0_f32, bottom_y))
         .order(Order::Middle)
         .interactable(false)
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(
-                    pal.bg_deep.r(),
-                    pal.bg_deep.g(),
-                    pal.bg_deep.b(),
-                    192,
-                ))
-                .stroke(Stroke::new(1.0_f32, pal.border_dim))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("{status} · {attr}"))
-                            .font(FontId::monospace(8.0_f32))
-                            .color(pal.text_dim),
-                    );
-                });
+            let mut frame = panel_frame_margin(config.theme, pal, Margin::symmetric(6, 2));
+            frame.fill = Color32::from_rgba_unmultiplied(
+                pal.bg_deep.r(),
+                pal.bg_deep.g(),
+                pal.bg_deep.b(),
+                188,
+            );
+            frame.stroke = Stroke::new(1.0_f32, pal.border_dim);
+            frame.show(ui, |ui| {
+                ui.label(
+                    RichText::new(text)
+                        .font(FontId::monospace(8.0_f32))
+                        .color(pal.text_dim),
+                );
+            });
         });
 }
 
 /// Returns `true` if the user clicked `[DETAILS]` to promote the pinpoint banner to `SelectedTarget::WeatherPoint`.
 fn draw_pinpoint_weather_banner(
     ctx: &Context,
+    theme: StyleTheme,
     w: &crate::feeds::weather::AggregatedWeather,
     pal: &HudPalette,
+    x_offset: f32,
+    y_offset: f32,
 ) -> bool {
     let mut clicked_details = false;
     Area::new(Id::new("terra_pinpoint_wx_banner"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0_f32, 36.0_f32))
+        .anchor(Align2::CENTER_TOP, Vec2::new(x_offset, y_offset))
         .order(Order::Middle)
         .interactable(true)
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(pal.bg)
-                .stroke(Stroke::new(1.0_f32, pal.info))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(10, 4))
-                .show(ui, |ui| {
+            let mut frame = panel_frame_margin(theme, pal, Margin::symmetric(10, 4));
+            frame.stroke = Stroke::new(1.0_f32, pal.info);
+            frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
                         draw_provenance_badge(ui, "PINPOINT WX", pal.info);
@@ -6889,12 +7364,86 @@ fn draw_pinpoint_weather_banner(
     clicked_details
 }
 
+/// Top-center News Desk interactive ribbon (owned by the unified top-center banner slot when WORLD NEWS preset is active).
+fn draw_news_desk_banner(
+    ctx: &Context,
+    theme: StyleTheme,
+    telemetry: &TelemetryState,
+    pal: &HudPalette,
+    x_offset: f32,
+    y_offset: f32,
+) {
+    let filter_id = Id::new("terra_news_filter");
+    let mut active_filter = ctx
+        .data_mut(|d| d.get_temp::<String>(filter_id))
+        .unwrap_or_else(|| "ALL".to_string());
+    let total = telemetry.news_items.len();
+
+    Area::new(Id::new("terra_news_desk_banner"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(x_offset, y_offset))
+        .order(Order::Middle)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let mut frame = panel_frame_margin(theme, pal, Margin::symmetric(10, 4));
+            frame.stroke = Stroke::new(1.0_f32, pal.warn);
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    draw_provenance_badge(ui, "NEWS DESK", pal.warn);
+                    ui.label(
+                        RichText::new(format!("{total} LIVE"))
+                            .font(FontId::monospace(9.0_f32))
+                            .color(pal.accent_bright)
+                            .strong(),
+                    );
+                    draw_vsep(ui, pal);
+                    for chip in [
+                        "ALL", "MIL", "AMERICAS", "EUROPE", "MENA", "AFRICA", "ASIA-PAC", "OCEANIA",
+                    ] {
+                        let is_active = active_filter == chip;
+                        let col = if chip == "MIL" {
+                            pal.err
+                        } else if is_active {
+                            pal.accent_bright
+                        } else {
+                            pal.text_dim
+                        };
+                        let btn = Button::new(
+                            RichText::new(chip)
+                                .font(FontId::monospace(8.4_f32))
+                                .color(col)
+                                .strong(),
+                        )
+                        .fill(if is_active { pal.bg_active } else { pal.bg_deep })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_active {
+                                if chip == "MIL" { pal.err } else { pal.warn }
+                            } else {
+                                pal.border_dim
+                            },
+                        ))
+                        .min_size(Vec2::new(0.0_f32, 16.0_f32));
+                        if ui.add(btn).clicked() {
+                            active_filter = chip.to_string();
+                        }
+                    }
+                });
+            });
+        });
+
+    ctx.data_mut(|d| d.insert_temp(filter_id, active_filter));
+}
+
 /// Compact top-center Global Macro Finance Ribbon (Gold, BTC, EUR, GBP, JPY, US National Debt, Brent/10Y).
 fn draw_macro_finance_banner(
     ctx: &Context,
+    theme: StyleTheme,
     telemetry: &TelemetryState,
     now: DateTime<Utc>,
     pal: &HudPalette,
+    x_offset: f32,
+    y_offset: f32,
 ) {
     let m = &telemetry.macro_snapshot;
     let open_ex = telemetry
@@ -6903,16 +7452,13 @@ fn draw_macro_finance_banner(
         .filter(|h| h.is_market_open(now))
         .count();
     Area::new(Id::new("terra_macro_finance_banner"))
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0_f32, 36.0_f32))
+        .anchor(Align2::CENTER_TOP, Vec2::new(x_offset, y_offset))
         .order(Order::Middle)
         .interactable(false)
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(pal.bg)
-                .stroke(Stroke::new(1.0_f32, pal.warn))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(10, 4))
-                .show(ui, |ui| {
+            let mut frame = panel_frame_margin(theme, pal, Margin::symmetric(10, 4));
+            frame.stroke = Stroke::new(1.0_f32, pal.warn);
+            frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 9.0_f32;
                         draw_provenance_badge(ui, "GLOBAL MACRO", pal.warn);
@@ -6968,10 +7514,12 @@ fn draw_macro_finance_banner(
 /// clickable frame timeline scrubber, UTC timestamp readout, and active zoom tier badge.
 fn draw_radar_playback_bar(
     ctx: &Context,
+    theme: StyleTheme,
     camera: &PlanetCamera,
     telemetry: &mut TelemetryState,
     pal: &HudPalette,
     now: DateTime<Utc>,
+    bottom_reserve: f32,
 ) {
     let frame_count = telemetry.radar_frames.len();
     let cur_idx = if frame_count > 0 {
@@ -6985,16 +7533,11 @@ fn draw_radar_playback_bar(
         .unwrap_or((telemetry.global_radar.radar_time, false));
 
     Area::new(Id::new("terra_radar_playback_bar"))
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0_f32, -62.0_f32))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0_f32, -bottom_reserve))
         .order(Order::Middle)
         .interactable(true)
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(pal.bg)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(8, 4))
-                .show(ui, |ui| {
+            panel_frame_margin(theme, pal, Margin::symmetric(8, 4)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0_f32;
 
@@ -7146,24 +7689,28 @@ fn draw_radar_playback_bar(
 }
 
 /// Compact floating meteorological color-scale legend for Doppler Radar and active Heatmaps.
+/// Uses `HudLayout` to stay cleanly clear of the 344pt Right Target Inspector (fixing the 300pt vs 344pt collision).
 fn draw_weather_legend(
     ctx: &Context,
     config: &AppConfig,
-    right_inspector_open: bool,
+    layout: &HudLayout,
     pal: &HudPalette,
     hud_w: f32,
 ) {
-    // Keep clear of the 300pt right target inspector when open on standard/wide screens
-    let right_offset = if right_inspector_open && hud_w >= 1100.0_f32 {
-        -316.0_f32
+    let right_offset = if let Some(r) = layout.right_panel_rect {
+        if hud_w >= 1100.0_f32 {
+            -((hud_w - r.left()).max(352.0_f32) + 12.0_f32)
+        } else {
+            -10.0_f32
+        }
     } else {
         -10.0_f32
     };
 
     let bottom_offset = if config.map_style.uses_satellite() {
-        -84.0_f32
+        -(layout.bottom_reserve + 22.0_f32)
     } else {
-        -62.0_f32
+        -layout.bottom_reserve
     };
 
     Area::new(Id::new("terra_weather_legend"))
@@ -7171,12 +7718,9 @@ fn draw_weather_legend(
         .order(Order::Middle)
         .interactable(false)
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(pal.bg)
-                .stroke(Stroke::new(1.0_f32, pal.border_dim))
-                .corner_radius(CornerRadius::same(2))
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
+            let mut frame = panel_frame_margin(config.theme, pal, Margin::symmetric(8, 5));
+            frame.stroke = Stroke::new(1.0_f32, pal.border_dim);
+            frame.show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0_f32;
 
                     if config.layers.weather_radar {
@@ -7319,6 +7863,182 @@ fn draw_legend_ramp(
     });
 }
 
+/// Compact Graphics & Quality Settings popover toggled via `[GFX]` in Top Bar or 44pt Rail.
+fn draw_graphics_settings_popover(ctx: &Context, config: &mut AppConfig, pal: &HudPalette) {
+    let open_id = Id::new("terra_gfx_popover_open");
+    let mut is_open = ctx.data_mut(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    if !is_open {
+        return;
+    }
+
+    let saved_flash_id = Id::new("terra_gfx_saved_msg");
+    let mut saved_flag = ctx.data_mut(|d| d.get_temp::<bool>(saved_flash_id).unwrap_or(false));
+
+    let area_resp = Area::new(Id::new("terra_gfx_settings_popover"))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-10.0_f32, 36.0_f32))
+        .order(Order::Foreground)
+        .interactable(true)
+        .show(ctx, |ui| {
+            panel_frame(config.theme, pal).show(ui, |ui| {
+                ui.set_width(304.0_f32);
+                ui.spacing_mut().item_spacing.y = 6.0_f32;
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("GFX // QUALITY & RENDER SETTINGS")
+                            .font(FontId::monospace(10.0_f32))
+                            .color(pal.accent_bright)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close_btn = Button::new(
+                            RichText::new("[×]")
+                                .font(FontId::monospace(9.5_f32))
+                                .color(pal.text_dim),
+                        )
+                        .fill(pal.bg_deep)
+                        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                        .min_size(Vec2::new(22.0_f32, 18.0_f32));
+                        if ui.add(close_btn).clicked() {
+                            is_open = false;
+                        }
+                    });
+                });
+
+                draw_hsep(ui, pal);
+
+                // Quality Preset selector (2x3 grid for all 6 QualityPreset tiers)
+                ui.label(
+                    RichText::new("QUALITY PRESET")
+                        .font(FontId::monospace(8.5_f32))
+                        .color(pal.text_dim),
+                );
+                Grid::new("terra_gfx_preset_grid")
+                    .num_columns(2)
+                    .spacing(Vec2::new(4.0_f32, 4.0_f32))
+                    .show(ui, |ui| {
+                        let btn_w = 148.0_f32;
+                        for (i, &qp) in QualityPreset::ALL.iter().enumerate() {
+                            let active = config.quality_preset == qp;
+                            let btn = Button::new(
+                                RichText::new(qp.label())
+                                    .font(FontId::monospace(8.8_f32))
+                                    .color(if active { pal.accent_bright } else { pal.text })
+                                    .strong(),
+                            )
+                            .fill(if active { pal.bg_active } else { pal.bg_deep })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { pal.accent } else { pal.border_dim },
+                            ))
+                            .min_size(Vec2::new(btn_w, 19.0_f32));
+                            if ui.add(btn).clicked() {
+                                config.quality_preset = qp;
+                                saved_flag = false;
+                            }
+                            if i % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+
+                draw_hsep(ui, pal);
+
+                // Individual QualityOverrides rows (AUTO / ON / OFF)
+                ui.label(
+                    RichText::new("FEATURE OVERRIDES")
+                        .font(FontId::monospace(8.5_f32))
+                        .color(pal.text_dim),
+                );
+
+                let mut changed_any = false;
+                let mut draw_override_row = |ui: &mut Ui, label: &str, slot: &mut Option<bool>| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(label)
+                                .font(FontId::monospace(9.0_f32))
+                                .color(pal.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0_f32;
+                            for (opt_val, tag, col) in [
+                                (Some(false), "OFF", pal.err),
+                                (Some(true), "ON", pal.ok),
+                                (None, "AUTO", pal.info),
+                            ] {
+                                let active = *slot == opt_val;
+                                let btn = Button::new(
+                                    RichText::new(tag)
+                                        .font(FontId::monospace(8.0_f32))
+                                        .color(if active { col } else { pal.text_dim })
+                                        .strong(),
+                                )
+                                .fill(if active { pal.bg_active } else { pal.bg_deep })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active { col } else { pal.border_dim },
+                                ))
+                                .min_size(Vec2::new(34.0_f32, 16.0_f32));
+                                if ui.add(btn).clicked() && !active {
+                                    *slot = opt_val;
+                                    changed_any = true;
+                                }
+                            }
+                        });
+                    });
+                };
+
+                draw_kv_box(ui, pal, |ui| {
+                    draw_override_row(ui, "4× Scene MSAA", &mut config.quality_overrides.scene_msaa_4x);
+                    draw_override_row(ui, "GPU CAD Preview", &mut config.quality_overrides.gpu_cad_preview);
+                    draw_override_row(ui, "3D Extruded Bldgs", &mut config.quality_overrides.buildings_3d);
+                    draw_override_row(ui, "Multires Bloom", &mut config.quality_overrides.multires_bloom);
+                    draw_override_row(
+                        ui,
+                        "Hi-Detail PBR Air",
+                        &mut config.quality_overrides.aircraft_high_detail,
+                    );
+                });
+                if changed_any {
+                    saved_flag = false;
+                }
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if compact_toggle_btn(ui, "RESET AUTO", false, 114.0_f32, pal) {
+                        config.quality_preset = QualityPreset::Auto;
+                        config.quality_overrides = Default::default();
+                        config.save_persisted();
+                        saved_flag = true;
+                    }
+                    let save_lbl = if saved_flag {
+                        "✓ SAVED TO CONFIG"
+                    } else {
+                        "SAVE & PERSIST"
+                    };
+                    if compact_toggle_btn(ui, save_lbl, true, 182.0_f32, pal) {
+                        config.save_persisted();
+                        saved_flag = true;
+                    }
+                });
+
+                ui.label(
+                    RichText::new("Persisted to config.json. MSAA & pipeline overrides apply on restart.")
+                        .font(FontId::monospace(7.6_f32))
+                        .color(pal.text_dim),
+                );
+            });
+        });
+
+    let painter = ctx.layer_painter(area_resp.response.layer_id);
+    paint_panel_chrome(&painter, area_resp.response.rect, config.theme, pal);
+
+    ctx.data_mut(|d| {
+        d.insert_temp(open_id, is_open);
+        d.insert_temp(saved_flash_id, saved_flag);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7409,5 +8129,23 @@ mod tests {
         .unwrap();
         assert!((pg1 - pg2).length() < 1e-6);
         assert!((pf1 - pf2).length() < 1e-6);
+    }
+
+    #[test]
+    fn hud_layout_clears_344pt_inspector_and_44pt_collapsed_rail() {
+        let expanded = HudLayout::compute(1920.0, 1080.0, false, false, false, true);
+        let left = expanded.left_panel_rect.unwrap();
+        let right = expanded.right_panel_rect.unwrap();
+        assert!((left.width() - 280.0).abs() < 1e-3);
+        assert!((right.width() - 344.0).abs() < 1e-3);
+        assert!(right.left() >= 1920.0 - 352.5);
+
+        let collapsed = HudLayout::compute(1920.0, 1080.0, false, false, true, false);
+        assert!((collapsed.left_panel_rect.unwrap().width() - 44.0).abs() < 1e-3);
+        assert!(collapsed.right_panel_rect.is_none());
+
+        let passive = HudLayout::compute(1920.0, 1080.0, true, false, false, true);
+        assert!(passive.left_panel_rect.is_none());
+        assert!(passive.right_panel_rect.is_none());
     }
 }
