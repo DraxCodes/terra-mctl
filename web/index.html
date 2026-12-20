@@ -15,6 +15,7 @@
     <div id="status-hint" hidden></div>
   </div>
 
+  <script src="./cam_video.js"></script>
   <script type="module">
     const banner = document.getElementById("status-banner");
     const statusMsg = document.getElementById("status-message");
@@ -153,6 +154,7 @@
     window.wallpaperPropertyListener = {
       applyUserProperties(properties) {
         isWallpaperHost = true;
+        window.terraCamVideo?.block();
         if (wasmApi && typeof wasmApi.set_wallpaper_mode === "function") {
           wasmApi.set_wallpaper_mode(true);
         }
@@ -160,6 +162,7 @@
       },
       applyGeneralProperties(properties) {
         isWallpaperHost = true;
+        window.terraCamVideo?.block();
         if (properties && properties.fps !== undefined) {
           generalFpsLimit = Number(properties.fps);
           if (wasmApi && typeof wasmApi.set_fps_limit === "function") {
@@ -169,6 +172,7 @@
       },
       setPaused(isPaused) {
         wallpaperPaused = Boolean(isPaused);
+        if (wallpaperPaused) window.terraCamVideo?.stop();
         if (wasmApi && typeof wasmApi.set_paused === "function") {
           wasmApi.set_paused(wallpaperPaused);
         }
