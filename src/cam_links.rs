@@ -30,9 +30,9 @@ const COAST: Range = (
 );
 const OCEAN: Range = (2.0, 18.0, COAST.2);
 const WEATHER: Range = (18.0, 40.0, &["weather", "sky", "panorama"]);
-const HAZARD: Range = (22.0, 40.0, &["weather", "panorama"]);
-const VOLCANO: Range = (12.0, 50.0, &["volcano", "volcanic"]);
-const LAUNCH: Range = (8.0, 28.0, &["spaceport", "launch", "rocket"]);
+const HAZARD: Range = (22.0, 40.0, &["hazard", "weather", "panorama"]);
+const VOLCANO: Range = (12.0, 50.0, &["volcano", "volcanic", "hazard"]);
+const LAUNCH: Range = (8.0, 28.0, &["space", "spaceport", "launch", "rocket"]);
 const LOCAL: Range = (10.0, 10.0, &[]);
 const CITY: Range = (20.0, 20.0, &[]);
 
@@ -178,13 +178,13 @@ fn ranked_cameras((lat, lon): Position, range: Range, cameras: &[Camera]) -> Vec
     }
 
     let mut matches = Vec::new();
-    for (index, camera) in cameras
-        .iter()
-        .enumerate()
-        .filter(|(_, camera)| camera.valid())
-    {
+    for (index, camera) in cameras.iter().enumerate() {
+        // Cheap latitude bound before URL validation or spherical distance on a dense catalogue.
+        if (lat - camera.lat).abs() * 110.0 > range.1 {
+            continue;
+        }
         let distance = haversine_km(lat, lon, camera.lat, camera.lon);
-        if distance > range.1 {
+        if distance > range.1 || !camera.valid() {
             continue;
         }
         let preferred = camera
