@@ -41,6 +41,9 @@ const DEFAULT_PMTILES_PATH: &str = "/data/tiles/planet.pmtiles";
 const DEFAULT_CACHE_DIR: &str = "/data/cache";
 const DEFAULT_STATIC_DIR: &str = "/data/static";
 const MAX_DISK_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2.0 GiB hard cap on /data/cache
+const MAX_RAM_CACHE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB RAM cache hard cap
+const MAX_RAM_CACHE_ENTRIES: usize = 2_000;
+const MAX_POST_BODY_BYTES: usize = 64 * 1024;
 const ROUTE_CACHE_TTL_SECS: i64 = 12 * 3600;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,6 +65,13 @@ const TTL_INTEL_FAST: Duration = Duration::from_secs(300);
 const TTL_INTEL_MEDIUM: Duration = Duration::from_secs(900);
 const TTL_INTEL_SLOW: Duration = Duration::from_secs(3 * 3600);
 const TTL_INTEL_DAILY: Duration = Duration::from_secs(24 * 3600);
+const TTL_NEWS_BUNDLE: Duration = Duration::from_secs(360);
+const TTL_ROUTESET: Duration = Duration::from_secs(6 * 3600);
+const TTL_PHOTO: Duration = Duration::from_secs(7 * 24 * 3600);
+const TTL_NRC_US: Duration = Duration::from_secs(6 * 3600);
+const TTL_IESO_CA: Duration = Duration::from_secs(30 * 60);
+const TTL_ENERGY_15M: Duration = Duration::from_secs(15 * 60);
+const TTL_WIKI: Duration = Duration::from_secs(7 * 24 * 3600);
 
 const LIGHTNING_RETENTION: Duration = Duration::from_secs(90);
 const LIGHTNING_MAX_STRIKES: usize = 250;
@@ -238,6 +248,7 @@ struct GlobalShipsState {
     meta: HashMap<u64, ShipMetaRecord>,
     source: String,
     json_bytes: Arc<Vec<u8>>,
+    updated_unix: i64,
 }
 
 struct GlobalWeatherSnapshot {
@@ -984,6 +995,14 @@ fn enforce_disk_cache_budget(dir: &Path, max_bytes: u64, skip_dir_name: Option<&
 // App State & CLI Config
 // ============================================================================
 
+#[derive(Debug, Clone, Default)]
+struct RouteStat {
+    hits: u64,
+    stale_served: u64,
+    last_ok_unix: i64,
+    ttl_s: u64,
+}
+
 #[derive(Clone)]
 struct AppState {
     started_at: Instant,
@@ -997,11 +1016,21 @@ struct AppState {
     aviation_db: Arc<RwLock<Arc<StaticAviationDb>>>,
     routes_cache: Arc<RwLock<HashMap<String, CachedRoute>>>,
     disk_cache_bytes: Arc<std::sync::atomic::AtomicU64>,
+    cache_ram_bytes: Arc<std::sync::atomic::AtomicU64>,
+    cache_hits: Arc<std::sync::atomic::AtomicU64>,
+    cache_misses: Arc<std::sync::atomic::AtomicU64>,
+    cache_stale_served: Arc<std::sync::atomic::AtomicU64>,
+    warm_done: Arc<std::sync::atomic::AtomicU32>,
+    warm_total: Arc<std::sync::atomic::AtomicU32>,
+    warm_complete: Arc<std::sync::atomic::AtomicBool>,
+    route_stats: Arc<RwLock<HashMap<String, RouteStat>>>,
+    news_bundle: Arc<RwLock<Option<(Instant, i64, Arc<Vec<u8>>)>>>,
     global_aircraft: Arc<RwLock<GlobalAircraftSnapshot>>,
     global_satellites: Arc<RwLock<GlobalSatellitesSnapshot>>,
     global_ships: Arc<RwLock<GlobalShipsState>>,
     global_weather: Arc<RwLock<GlobalWeatherSnapshot>>,
     lightning: Arc<Mutex<VecDeque<LightningStrike>>>,
+    lightning_last_ok_unix: Arc<std::sync::atomic::AtomicI64>,
 }
 
 struct UpstreamSpec {
@@ -1221,6 +1250,15 @@ async fn main() {
         aviation_db: Arc::new(RwLock::new(Arc::new(StaticAviationDb::default()))),
         routes_cache: Arc::new(RwLock::new(init_routes)),
         disk_cache_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        cache_ram_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        cache_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        cache_misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        cache_stale_served: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        warm_done: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        warm_total: Arc::new(std::sync::atomic::AtomicU32::new(WARMER_ROUTES.len() as u32)),
+        warm_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        route_stats: Arc::new(RwLock::new(HashMap::new())),
+        news_bundle: Arc::new(RwLock::new(None)),
         global_aircraft: Arc::new(RwLock::new(init_air)),
         global_satellites: Arc::new(RwLock::new(init_sats)),
         global_ships: Arc::new(RwLock::new(GlobalShipsState {
@@ -1230,9 +1268,11 @@ async fn main() {
             json_bytes: Arc::new(
                 br#"{"updated_unix":0,"source":"BOOTING","ships":[]}"#.to_vec(),
             ),
+            updated_unix: 0,
         })),
         global_weather: Arc::new(RwLock::new(init_wx)),
         lightning: Arc::clone(&lightning),
+        lightning_last_ok_unix: Arc::new(std::sync::atomic::AtomicI64::new(0)),
     };
 
     // Load local OpenSky + tar1090-db + OurAirports databases on a blocking thread so HTTP binds immediately!
@@ -1268,13 +1308,17 @@ async fn main() {
     }
 
     // Spawn active background collectors
-    tokio::spawn(run_blitzortung_ws(lightning));
+    tokio::spawn(run_blitzortung_ws(
+        lightning,
+        Arc::clone(&state.lightning_last_ok_unix),
+    ));
     tokio::spawn(run_pmtiles_hot_watcher(state.clone()));
     tokio::spawn(run_global_aircraft_collector(state.clone()));
     tokio::spawn(run_global_satellites_collector(state.clone()));
     tokio::spawn(run_global_ships_digitraffic_collector(state.clone()));
     tokio::spawn(run_global_ships_openwaters_collector(state.clone()));
     tokio::spawn(run_global_weather_collector(state.clone()));
+    tokio::spawn(run_startup_warmer(state.clone()));
 
     println!("[terra-relay] Listening on http://{addr}");
     println!("[terra-relay] CORS enabled (*), gzip compression active, NVMe cache at {}", state.cache_dir.display());
@@ -1638,17 +1682,27 @@ async fn run_global_aircraft_collector(state: AppState) {
             active_sources.join("+")
         };
         let list: Vec<&RelayAircraftWire> = store.values().collect();
+        let any_live = !active_sources.is_empty();
+        let resp_ts = if any_live {
+            now_unix
+        } else {
+            state.global_aircraft.read().await.updated_unix
+        };
         let resp_obj = RelayGlobalAircraftResponse {
-            updated_unix: now_unix,
+            updated_unix: resp_ts,
             source: &source_str,
             aircraft: list,
         };
         if let Ok(json_bytes) = serde_json::to_vec(&resp_obj) {
-            let _ = fs::write(state.cache_dir.join("aircraft_global.json"), &json_bytes);
+            if any_live {
+                let _ = fs::write(state.cache_dir.join("aircraft_global.json"), &json_bytes);
+            }
             let mut snap = state.global_aircraft.write().await;
             snap.count = store.len();
             snap.source = source_str;
-            snap.updated_unix = now_unix;
+            if any_live {
+                snap.updated_unix = now_unix;
+            }
             snap.json_bytes = Arc::new(json_bytes);
         }
 
@@ -2295,8 +2349,9 @@ async fn send_response(
         hdrs.push_str("Content-Encoding: gzip\r\n");
     }
     hdrs.push_str("Access-Control-Allow-Origin: *\r\n");
-    hdrs.push_str("Access-Control-Allow-Methods: GET, OPTIONS\r\n");
+    hdrs.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
     hdrs.push_str("Access-Control-Allow-Headers: Content-Type, Accept\r\n");
+    hdrs.push_str("Access-Control-Expose-Headers: X-Terra-Cache, X-Terra-Source\r\n");
     if let Some(tag) = cache_status {
         hdrs.push_str(&format!("X-Terra-Cache: {tag}\r\n"));
     }
@@ -2357,17 +2412,15 @@ fn parse_tile_path(path: &str) -> Option<(u8, u32, u32)> {
     Some((z, x, y))
 }
 
-async fn resolve_ofm_template(state: &AppState) -> String {
+async fn resolve_ofm_template(state: &AppState) -> Option<String> {
     {
         let guard = state.ofm_template.read().await;
         if let Some((ts, ref tmpl)) = *guard {
             if ts.elapsed() < Duration::from_secs(6 * 3600) {
-                return tmpl.clone();
+                return Some(tmpl.clone());
             }
         }
     }
-    let mut resolved =
-        "https://tiles.openfreemap.org/planet/20261214_190122_pt/{z}/{x}/{y}.pbf".to_string();
     if let Ok(resp) = state
         .client
         .get("https://tiles.openfreemap.org/planet")
@@ -2383,13 +2436,15 @@ async fn resolve_ofm_template(state: &AppState) -> String {
                     .and_then(|a| a.first())
                     .and_then(|v| v.as_str())
                 {
-                    resolved = u.to_string();
+                    let resolved = u.to_string();
+                    *state.ofm_template.write().await = Some((Instant::now(), resolved.clone()));
+                    return Some(resolved);
                 }
             }
         }
     }
-    *state.ofm_template.write().await = Some((Instant::now(), resolved.clone()));
-    resolved
+    // Fall back to last previously resolved template if discovery temporarily fails
+    state.ofm_template.read().await.as_ref().map(|(_, t)| t.clone())
 }
 
 async fn handle_tile_request(
@@ -2503,7 +2558,15 @@ async fn handle_tile_request(
         }
     }
 
-    let tmpl = resolve_ofm_template(state).await;
+    let Some(tmpl) = resolve_ofm_template(state).await else {
+        return send_json_error(
+            stream,
+            502,
+            "Bad Gateway",
+            "OpenFreeMap tile template discovery failed",
+        )
+        .await;
+    };
     let url = tmpl
         .replace("{z}", &z.to_string())
         .replace("{x}", &x.to_string())
@@ -2579,7 +2642,17 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
             return Ok(());
         }
         let keep_alive = client_wants_keep_alive(&raw);
-        handle_single_request(&stream, &state, &raw).await?;
+        let content_len = parse_content_length(&raw);
+        if content_len > MAX_POST_BODY_BYTES {
+            send_json_error(&stream, 413, "Payload Too Large", "Request body exceeds 64 KiB").await?;
+            return Ok(());
+        }
+        let body = if content_len > 0 {
+            read_http_body_buffered(&stream, &mut read_buf, content_len, Duration::from_secs(5)).await?
+        } else {
+            Vec::new()
+        };
+        handle_single_request(&stream, &state, &raw, &body).await?;
         if !keep_alive {
             return Ok(());
         }
@@ -2587,10 +2660,50 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
     Ok(())
 }
 
+fn parse_content_length(raw_head: &str) -> usize {
+    for line in raw_head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                return v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
+async fn read_http_body_buffered(
+    stream: &TcpStream,
+    read_buf: &mut Vec<u8>,
+    content_len: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + timeout;
+    let mut tmp = [0u8; 2048];
+    while read_buf.len() < content_len {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Timed out reading request body".into());
+        }
+        tokio::time::timeout(remaining, stream.readable())
+            .await
+            .map_err(|_| "Timed out waiting for request body".to_string())?
+            .map_err(|e| format!("Socket readable error: {e}"))?;
+        match stream.try_read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(format!("Socket read error: {e}")),
+        }
+    }
+    let take = content_len.min(read_buf.len());
+    Ok(read_buf.drain(..take).collect())
+}
+
 async fn handle_single_request(
     stream: &TcpStream,
     state: &AppState,
     raw: &str,
+    req_body: &[u8],
 ) -> Result<(), String> {
     let accept_gzip = client_accepts_gzip(raw);
 
@@ -2613,20 +2726,41 @@ async fn handle_single_request(
         .await;
     }
 
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+
+    if method == "POST" {
+        if path == "/api/aviation/routeset" {
+            return handle_aviation_routeset(stream, state, req_body, accept_gzip).await;
+        }
+        return send_json_error(
+            stream,
+            405,
+            "Method Not Allowed",
+            "POST is only supported on /api/aviation/routeset",
+        )
+        .await;
+    }
+
     if method != "GET" {
         return send_json_error(
             stream,
             405,
             "Method Not Allowed",
-            "Only GET and OPTIONS are supported",
+            "Only GET, POST, and OPTIONS are supported",
         )
         .await;
     }
 
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (target, ""),
-    };
+    if path == "/api/system/status" {
+        return handle_system_status(stream, state, accept_gzip).await;
+    }
+
+    if path == "/api/news/bundle" {
+        return handle_news_bundle(stream, state, accept_gzip).await;
+    }
 
     if path == "/health" {
         let pm = state.pmtiles.read().await;
@@ -2862,23 +2996,35 @@ async fn handle_single_request(
 
     // Fast path: fresh RAM cache hit
     {
-        let cache = state.cache.read().await;
-        if let Some(entry) = cache.get(&spec.cache_key) {
-            if entry.is_fresh() {
-                return send_response(
-                    &stream,
-                    200,
-                    "OK",
-                    entry.content_type.as_str(),
-                    Some("HIT"),
-                    &[],
-                    accept_gzip,
-                    entry.body.as_slice(),
-                )
-                .await;
-            }
+        let hit = {
+            let cache = state.cache.read().await;
+            cache
+                .get(&spec.cache_key)
+                .filter(|e| e.is_fresh())
+                .map(|e| (Arc::clone(&e.body), Arc::clone(&e.content_type)))
+        };
+        if let Some((body, content_type)) = hit {
+            state
+                .cache_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            record_route_stat(state, path, spec.ttl.as_secs(), true, false, false).await;
+            return send_response(
+                &stream,
+                200,
+                "OK",
+                content_type.as_str(),
+                Some("HIT"),
+                &[],
+                accept_gzip,
+                body.as_slice(),
+            )
+            .await;
         }
     }
+
+    state
+        .cache_misses
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     // Cache miss or expired: fetch upstream (with adsb.fi fallback for `/api/aircraft/point`)
     let mut req = state.client.get(&spec.url);
@@ -2886,10 +3032,28 @@ async fn handle_single_request(
         req = req.header(*name, *value);
     }
 
+    let mut redirect_blocked = false;
     let fetched = match req.send().await {
-        Ok(resp) if resp.status().is_success() => resp.bytes().await.ok().map(|b| b.to_vec()),
+        Ok(resp) if resp.status().is_success() => {
+            if path == "/api/news/article" && !is_allowed_news_url(resp.url().as_str()) {
+                redirect_blocked = true;
+                None
+            } else {
+                resp.bytes().await.ok().map(|b| b.to_vec())
+            }
+        }
         _ => None,
     };
+
+    if redirect_blocked {
+        return send_json_error(
+            &stream,
+            403,
+            "Forbidden",
+            "Article redirect target host not in trusted news allowlist",
+        )
+        .await;
+    }
 
     // Fallback to `opendata.adsb.fi` if `adsb.lol` missed/429'd a point query
     let fetched = match fetched {
@@ -2923,18 +3087,18 @@ async fn handle_single_request(
             let fname = sanitize_cache_filename(&spec.cache_key);
             let _ = fs::write(state.cache_dir.join(fname), body_arc.as_slice());
         }
-        {
-            let mut cache = state.cache.write().await;
-            cache.insert(
-                spec.cache_key,
-                CacheEntry {
-                    body: Arc::clone(&body_arc),
-                    content_type: Arc::clone(&ct_arc),
-                    fetched_at: Instant::now(),
-                    ttl: spec.ttl,
-                },
-            );
-        }
+        insert_cache_bounded(
+            state,
+            spec.cache_key,
+            CacheEntry {
+                body: Arc::clone(&body_arc),
+                content_type: Arc::clone(&ct_arc),
+                fetched_at: Instant::now(),
+                ttl: spec.ttl,
+            },
+        )
+        .await;
+        record_route_stat(state, path, spec.ttl.as_secs(), false, false, true).await;
         send_response(
             &stream,
             200,
@@ -2950,6 +3114,8 @@ async fn handle_single_request(
         serve_stale_or_error(
             &stream,
             &state,
+            path,
+            spec.ttl.as_secs(),
             &spec.cache_key,
             spec.content_type,
             spec.persist_disk,
@@ -2971,6 +3137,8 @@ fn sanitize_cache_filename(key: &str) -> String {
 async fn serve_stale_or_error(
     stream: &TcpStream,
     state: &AppState,
+    route: &str,
+    ttl_s: u64,
     cache_key: &str,
     default_ct: &str,
     persist_disk: bool,
@@ -2985,6 +3153,10 @@ async fn serve_stale_or_error(
     };
 
     if let Some((body, content_type)) = stale {
+        state
+            .cache_stale_served
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        record_route_stat(state, route, ttl_s, false, true, false).await;
         eprintln!("[terra-relay] Serving STALE RAM cache for {cache_key}: {err_msg}");
         return send_response(
             stream,
@@ -3003,6 +3175,10 @@ async fn serve_stale_or_error(
         let p = state.cache_dir.join(sanitize_cache_filename(cache_key));
         if let Ok(bytes) = fs::read(&p) {
             if !bytes.is_empty() {
+                state
+                    .cache_stale_served
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                record_route_stat(state, route, ttl_s, false, true, false).await;
                 eprintln!("[terra-relay] Serving STALE DISK cache for {cache_key}: {err_msg}");
                 return send_response(
                     stream,
@@ -3211,7 +3387,10 @@ fn parse_blitzortung_strike(raw_frame: &str, next_id: &mut u64) -> Option<Lightn
     })
 }
 
-async fn run_blitzortung_ws(store: Arc<Mutex<VecDeque<LightningStrike>>>) {
+async fn run_blitzortung_ws(
+    store: Arc<Mutex<VecDeque<LightningStrike>>>,
+    last_ok_unix: Arc<std::sync::atomic::AtomicI64>,
+) {
     let mut url_idx: usize = 0;
     let mut backoff_secs: u64 = 5;
     let mut next_id: u64 = 0;
@@ -3235,6 +3414,10 @@ async fn run_blitzortung_ws(store: Arc<Mutex<VecDeque<LightningStrike>>>) {
                                     parse_blitzortung_strike(text.as_str(), &mut next_id)
                                 {
                                     received_any = true;
+                                    last_ok_unix.store(
+                                        Utc::now().timestamp(),
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
                                     let mut guard = match store.lock() {
                                         Ok(g) => g,
                                         Err(poisoned) => poisoned.into_inner(),
@@ -3711,33 +3894,7 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
                 .map(|s| s.trim())
                 .filter(|s| s.starts_with("https://") && s.len() <= 512)
                 .ok_or_else(|| (400, "Bad Request", "Missing or invalid HTTPS 'url'".into()))?;
-            let host = raw_url["https://".len()..]
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            const ALLOWED_NEWS_HOSTS: &[&str] = &[
-                "www.bbc.co.uk",
-                "www.bbc.com",
-                "bbc.co.uk",
-                "bbc.com",
-                "www.aljazeera.com",
-                "aljazeera.com",
-                "www.dw.com",
-                "dw.com",
-                "www.france24.com",
-                "france24.com",
-                "www.theguardian.com",
-                "theguardian.com",
-                "www.npr.org",
-                "npr.org",
-                "www.abc.net.au",
-                "abc.net.au",
-                "news.un.org",
-                "subtelforum.com",
-                "www.subtelforum.com",
-            ];
-            if !ALLOWED_NEWS_HOSTS.contains(&host.as_str()) {
+            if !is_allowed_news_url(raw_url) {
                 return Err((403, "Forbidden", "Article host not in trusted news allowlist".into()));
             }
             let h = simple_fnv1a64(raw_url.as_bytes());
@@ -3747,6 +3904,110 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
                 ttl: Duration::from_secs(1800),
                 content_type: "text/html; charset=utf-8",
                 extra_headers: vec![("Accept", "text/html,application/xhtml+xml")],
+                persist_disk: true,
+            })
+        }
+        // --- Global Zero-Key Aviation, Energy & Wikipedia Enrichment Proxies ---
+        _ if path.starts_with("/api/aviation/photo/") => {
+            let hex = path["/api/aviation/photo/".len()..].trim().to_ascii_lowercase();
+            if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err((400, "Bad Request", "Expected 6-char ICAO24 hex".into()));
+            }
+            Ok(UpstreamSpec {
+                cache_key: format!("aviation:photo:{hex}"),
+                url: format!("https://api.planespotters.net/pub/photos/hex/{hex}"),
+                ttl: TTL_PHOTO,
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: true,
+            })
+        }
+        "/api/energy/nrc-us" => Ok(UpstreamSpec {
+            cache_key: "energy:nrc_us".into(),
+            url: "https://www.nrc.gov/documents-reports/document-collections/events-reports-associated-with/power-reactor-status-reports/PowerReactorStatusForLast365Days.txt".into(),
+            ttl: TTL_NRC_US,
+            content_type: "text/plain; charset=utf-8",
+            extra_headers: vec![("Accept", "text/plain")],
+            persist_disk: true,
+        }),
+        "/api/energy/ieso-ca" => Ok(UpstreamSpec {
+            cache_key: "energy:ieso_ca".into(),
+            url: "http://reports.ieso.ca/public/GenOutputbyFuelHourly/PUB_GenOutputbyFuelHourly.xml".into(),
+            ttl: TTL_IESO_CA,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: true,
+        }),
+        "/api/energy/elexon-uk" => Ok(UpstreamSpec {
+            cache_key: "energy:elexon_uk".into(),
+            url: "https://data.elexon.co.uk/bmrs/api/v1/generation/outturn/summary".into(),
+            ttl: TTL_ENERGY_15M,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/energy/carbon-uk" => Ok(UpstreamSpec {
+            cache_key: "energy:carbon_uk".into(),
+            url: "https://api.carbonintensity.org.uk/generation".into(),
+            ttl: TTL_ENERGY_15M,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        _ if path.starts_with("/api/energy/public-power/") => {
+            let cc = path["/api/energy/public-power/".len()..].trim().to_ascii_lowercase();
+            if cc.len() != 2 || !cc.bytes().all(|b| b.is_ascii_lowercase()) {
+                return Err((400, "Bad Request", "Expected 2-letter country code".into()));
+            }
+            Ok(UpstreamSpec {
+                cache_key: format!("energy:public_power:{cc}"),
+                url: format!("https://api.energy-charts.info/public_power?country={cc}"),
+                ttl: TTL_ENERGY_15M,
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: true,
+            })
+        }
+        _ if path.starts_with("/api/wiki/summary/") => {
+            let raw_title = path["/api/wiki/summary/".len()..].trim();
+            if raw_title.is_empty()
+                || raw_title.len() > 160
+                || raw_title.contains('/')
+                || raw_title.contains("..")
+                || raw_title.contains('\\')
+            {
+                return Err((400, "Bad Request", "Invalid Wikipedia title".into()));
+            }
+            Ok(UpstreamSpec {
+                cache_key: format!("wiki:summary:{}", simple_fnv1a64(raw_title.as_bytes())),
+                url: format!("https://en.wikipedia.org/api/rest_v1/page/summary/{raw_title}"),
+                ttl: TTL_WIKI,
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: true,
+            })
+        }
+        // --- Tier 1 & Tier 2 Regional News RSS/JSON routes ---
+        _ if RELAY_NEWS_SOURCES.iter().any(|s| s.route == path) => {
+            let src = RELAY_NEWS_SOURCES.iter().find(|s| s.route == path).unwrap();
+            let is_json = src.is_spaceflight_json;
+            Ok(UpstreamSpec {
+                cache_key: format!("news:{}", src.id.to_ascii_lowercase()),
+                url: src.url.into(),
+                ttl: TTL_NEWS_BUNDLE,
+                content_type: if is_json {
+                    "application/json; charset=utf-8"
+                } else {
+                    "application/xml; charset=utf-8"
+                },
+                extra_headers: vec![(
+                    "Accept",
+                    if is_json {
+                        "application/json"
+                    } else {
+                        "application/xml, text/xml"
+                    },
+                )],
                 persist_disk: true,
             })
         }
@@ -4451,9 +4712,12 @@ fn rebuild_ships_snapshot(guard: &mut GlobalShipsState) {
     let now_unix = Utc::now().timestamp();
     let cutoff = now_unix - 25 * 60;
     guard.ships.retain(|_, s| s.ts >= cutoff);
+    if !guard.ships.is_empty() && guard.source != "BOOTING" {
+        guard.updated_unix = now_unix;
+    }
     let list: Vec<&RelayShipWire> = guard.ships.values().collect();
     let resp = RelayGlobalShipsResponse {
-        updated_unix: now_unix,
+        updated_unix: guard.updated_unix,
         source: &guard.source,
         ships: list,
     };
@@ -5098,6 +5362,770 @@ async fn handle_gibs_tile(
     }
 }
 
+struct RelayNewsSource {
+    id: &'static str,
+    route: &'static str,
+    url: &'static str,
+    is_spaceflight_json: bool,
+}
+
+const RELAY_NEWS_SOURCES: &[RelayNewsSource] = &[
+    RelayNewsSource { id: "AL-JAZEERA", route: "/api/news/aljazeera", url: "https://www.aljazeera.com/xml/rss/all.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "DW-WORLD", route: "/api/news/dw", url: "https://rss.dw.com/xml/rss-en-world", is_spaceflight_json: false },
+    RelayNewsSource { id: "NPR-WORLD", route: "/api/news/npr", url: "https://feeds.npr.org/1004/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "ABC-AU", route: "/api/news/abc-au", url: "https://www.abc.net.au/news/feed/51120/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "SUBTEL-CABLE", route: "/api/news/subtelforum", url: "https://subtelforum.com/category/cable-faults-maintenance/feed/", is_spaceflight_json: false },
+    // Tier 1 Regional: BBC (6)
+    RelayNewsSource { id: "BBC-AFRICA", route: "/api/news/bbc-africa", url: "https://feeds.bbci.co.uk/news/world/africa/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "BBC-ASIA", route: "/api/news/bbc-asia", url: "https://feeds.bbci.co.uk/news/world/asia/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "BBC-LATAM", route: "/api/news/bbc-latam", url: "https://feeds.bbci.co.uk/news/world/latin_america/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "BBC-MENA", route: "/api/news/bbc-mena", url: "https://feeds.bbci.co.uk/news/world/middle_east/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "BBC-EUROPE", route: "/api/news/bbc-europe", url: "https://feeds.bbci.co.uk/news/world/europe/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "BBC-US-CA", route: "/api/news/bbc-us-canada", url: "https://feeds.bbci.co.uk/news/world/us_and_canada/rss.xml", is_spaceflight_json: false },
+    // Tier 1 Regional: France 24 (5)
+    RelayNewsSource { id: "F24-AFRICA", route: "/api/news/france24-africa", url: "https://www.france24.com/en/africa/rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "F24-AMERICAS", route: "/api/news/france24-americas", url: "https://www.france24.com/en/americas/rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "F24-ASIAPAC", route: "/api/news/france24-asiapac", url: "https://www.france24.com/en/asia-pacific/rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "F24-MENA", route: "/api/news/france24-mena", url: "https://www.france24.com/en/middle-east/rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "F24-EUROPE", route: "/api/news/france24-europe", url: "https://www.france24.com/en/europe/rss", is_spaceflight_json: false },
+    // Tier 1 Regional: Guardian (5)
+    RelayNewsSource { id: "GDN-AFRICA", route: "/api/news/guardian-africa", url: "https://www.theguardian.com/world/africa/rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "GDN-AMERICAS", route: "/api/news/guardian-americas", url: "https://www.theguardian.com/world/americas/rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "GDN-ASIA", route: "/api/news/guardian-asia", url: "https://www.theguardian.com/world/asia/rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "GDN-MENA", route: "/api/news/guardian-mena", url: "https://www.theguardian.com/world/middleeast/rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "GDN-EUROPE", route: "/api/news/guardian-europe", url: "https://www.theguardian.com/world/europe-news/rss", is_spaceflight_json: false },
+    // Tier 1 Regional: UN News (5, including Asia-Pacific!)
+    RelayNewsSource { id: "UN-AFRICA", route: "/api/news/un-africa", url: "https://news.un.org/feed/subscribe/en/news/region/africa/feed/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "UN-AMERICAS", route: "/api/news/un-americas", url: "https://news.un.org/feed/subscribe/en/news/region/americas/feed/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "UN-ASIAPAC", route: "/api/news/un-asiapac", url: "https://news.un.org/feed/subscribe/en/news/region/asia-pacific/feed/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "UN-EUROPE", route: "/api/news/un-europe", url: "https://news.un.org/feed/subscribe/en/news/region/europe/feed/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "UN-MENA", route: "/api/news/un-mena", url: "https://news.un.org/feed/subscribe/en/news/region/middle-east/feed/rss.xml", is_spaceflight_json: false },
+    // Tier 2 Regional Outlets
+    RelayNewsSource { id: "AFRICANEWS", route: "/api/news/africanews", url: "https://www.africanews.com/feed/rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "ALLAFRICA", route: "/api/news/allafrica", url: "https://allafrica.com/tools/headlines/rdf/latest/headlines.rdf", is_spaceflight_json: false },
+    RelayNewsSource { id: "DAILY-MAVERICK", route: "/api/news/dailymaverick", url: "https://www.dailymaverick.co.za/dmrss/", is_spaceflight_json: false },
+    RelayNewsSource { id: "BA-TIMES", route: "/api/news/batimes", url: "https://www.batimes.com.ar/feed", is_spaceflight_json: false },
+    RelayNewsSource { id: "MERCOPRESS", route: "/api/news/mercopress", url: "https://en.mercopress.com/rss/", is_spaceflight_json: false },
+    RelayNewsSource { id: "AGENCIA-BR", route: "/api/news/agenciabrasil", url: "https://agenciabrasil.ebc.com.br/rss/internacional/feed.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "MEXICO-NEWS", route: "/api/news/mexiconewsdaily", url: "https://mexiconewsdaily.com/feed/", is_spaceflight_json: false },
+    RelayNewsSource { id: "CARIBBEAN-NG", route: "/api/news/caribbean", url: "https://www.caribbeannewsglobal.com/feed/", is_spaceflight_json: false },
+    RelayNewsSource { id: "CBC-CANADA", route: "/api/news/cbc-canada", url: "https://www.cbc.ca/webfeed/rss/rss-canada", is_spaceflight_json: false },
+    RelayNewsSource { id: "CBC-WORLD", route: "/api/news/cbc-world", url: "https://www.cbc.ca/webfeed/rss/rss-world", is_spaceflight_json: false },
+    RelayNewsSource { id: "PBS-WORLD", route: "/api/news/pbs-world", url: "https://www.pbs.org/newshour/feeds/rss/world", is_spaceflight_json: false },
+    RelayNewsSource { id: "YONHAP", route: "/api/news/yonhap", url: "https://en.yna.co.kr/RSS/news.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "JAPAN-TIMES", route: "/api/news/japantimes", url: "https://www.japantimes.co.jp/feed/", is_spaceflight_json: false },
+    RelayNewsSource { id: "TAIPEI-TIMES", route: "/api/news/taipeitimes", url: "https://www.taipeitimes.com/xml/index.rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "THE-HINDU", route: "/api/news/thehindu", url: "https://www.thehindu.com/news/national/feeder/default.rss", is_spaceflight_json: false },
+    RelayNewsSource { id: "DAWN", route: "/api/news/dawn", url: "https://www.dawn.com/feeds/home", is_spaceflight_json: false },
+    RelayNewsSource { id: "STRAITS-TIMES", route: "/api/news/straitstimes", url: "https://www.straitstimes.com/news/asia/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "CNA-ASIA", route: "/api/news/cna-asia", url: "https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml&category=6511", is_spaceflight_json: false },
+    RelayNewsSource { id: "BANGKOK-POST", route: "/api/news/bangkokpost", url: "https://www.bangkokpost.com/rss/data/topstories.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "RNZ-PACIFIC", route: "/api/news/rnz-pacific", url: "https://www.rnz.co.nz/rss/pacific.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "RNZ-NATIONAL", route: "/api/news/rnz-national", url: "https://www.rnz.co.nz/rss/national.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "EURONEWS", route: "/api/news/euronews", url: "https://www.euronews.com/rss?format=mrss&level=theme&name=news", is_spaceflight_json: false },
+    RelayNewsSource { id: "BALKAN-INSIGHT", route: "/api/news/balkaninsight", url: "https://balkaninsight.com/feed/", is_spaceflight_json: false },
+    RelayNewsSource { id: "RFERL", route: "/api/news/rferl", url: "https://www.rferl.org/api/z$qimet$_km", is_spaceflight_json: false },
+    RelayNewsSource { id: "CENTRAL-ASIA", route: "/api/news/timesca", url: "https://timesca.com/feed/", is_spaceflight_json: false },
+    RelayNewsSource { id: "MOSCOW-TIMES", route: "/api/news/moscowtimes", url: "https://www.themoscowtimes.com/rss/news", is_spaceflight_json: false },
+    RelayNewsSource { id: "ARAB-NEWS", route: "/api/news/arabnews", url: "https://www.arabnews.com/rss.xml", is_spaceflight_json: false },
+    RelayNewsSource { id: "GLOBAL-VOICES", route: "/api/news/globalvoices", url: "https://globalvoices.org/feed/", is_spaceflight_json: false },
+    RelayNewsSource { id: "GCAPTAIN", route: "/api/news/gcaptain", url: "https://gcaptain.com/feed/", is_spaceflight_json: false },
+    RelayNewsSource { id: "SPACEFLIGHT-V4", route: "/api/news/spaceflight", url: "https://api.spaceflightnewsapi.net/v4/articles/?limit=15", is_spaceflight_json: true },
+];
+
+const ALLOWED_NEWS_HOSTS: &[&str] = &[
+    "www.bbc.co.uk", "bbc.co.uk", "www.bbc.com", "bbc.com",
+    "www.aljazeera.com", "aljazeera.com",
+    "www.dw.com", "dw.com",
+    "www.france24.com", "france24.com",
+    "www.theguardian.com", "theguardian.com",
+    "www.npr.org", "npr.org",
+    "www.abc.net.au", "abc.net.au",
+    "news.un.org",
+    "subtelforum.com", "www.subtelforum.com",
+    "www.africanews.com", "africanews.com",
+    "allafrica.com", "www.allafrica.com",
+    "www.dailymaverick.co.za", "dailymaverick.co.za",
+    "www.batimes.com.ar", "batimes.com.ar",
+    "en.mercopress.com", "mercopress.com",
+    "agenciabrasil.ebc.com.br",
+    "mexiconewsdaily.com", "www.mexiconewsdaily.com",
+    "www.caribbeannewsglobal.com", "caribbeannewsglobal.com",
+    "www.cbc.ca", "cbc.ca",
+    "www.pbs.org", "pbs.org",
+    "en.yna.co.kr", "yna.co.kr",
+    "www.japantimes.co.jp", "japantimes.co.jp",
+    "www.taipeitimes.com", "taipeitimes.com",
+    "www.thehindu.com", "thehindu.com",
+    "www.dawn.com", "dawn.com",
+    "www.straitstimes.com", "straitstimes.com",
+    "www.channelnewsasia.com", "channelnewsasia.com",
+    "www.bangkokpost.com", "bangkokpost.com",
+    "www.rnz.co.nz", "rnz.co.nz",
+    "www.euronews.com", "euronews.com",
+    "balkaninsight.com", "www.balkaninsight.com",
+    "www.rferl.org", "rferl.org",
+    "timesca.com", "www.timesca.com",
+    "www.themoscowtimes.com", "themoscowtimes.com",
+    "www.arabnews.com", "arabnews.com",
+    "globalvoices.org", "www.globalvoices.org",
+    "gcaptain.com", "www.gcaptain.com",
+    "api.spaceflightnewsapi.net",
+];
+
+fn is_allowed_news_url(raw_url: &str) -> bool {
+    let Some(rest) = raw_url.strip_prefix("https://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
+    ALLOWED_NEWS_HOSTS.contains(&host.as_str())
+}
+
+fn evict_cache_map(
+    map: &mut HashMap<String, CacheEntry>,
+    max_entries: usize,
+    max_bytes: u64,
+) -> u64 {
+    let mut total_bytes: u64 = map.values().map(|e| e.body.len() as u64).sum();
+    if map.len() <= max_entries && total_bytes <= max_bytes {
+        return total_bytes;
+    }
+    let mut keys_by_age: Vec<(String, Instant, usize)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.fetched_at, v.body.len()))
+        .collect();
+    keys_by_age.sort_by_key(|(_, ts, _)| *ts);
+    for (k, _, sz) in keys_by_age {
+        if map.len() <= max_entries && total_bytes <= max_bytes {
+            break;
+        }
+        if map.remove(&k).is_some() {
+            total_bytes = total_bytes.saturating_sub(sz as u64);
+        }
+    }
+    total_bytes
+}
+
+async fn insert_cache_bounded(state: &AppState, key: String, entry: CacheEntry) {
+    let mut cache = state.cache.write().await;
+    cache.insert(key, entry);
+    let bytes = evict_cache_map(&mut cache, MAX_RAM_CACHE_ENTRIES, MAX_RAM_CACHE_BYTES);
+    state
+        .cache_ram_bytes
+        .store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+async fn record_route_stat(
+    state: &AppState,
+    route: &str,
+    ttl_s: u64,
+    hit: bool,
+    stale: bool,
+    updated: bool,
+) {
+    let mut stats = state.route_stats.write().await;
+    let st = stats.entry(route.to_string()).or_default();
+    st.ttl_s = ttl_s;
+    if hit {
+        st.hits = st.hits.saturating_add(1);
+    }
+    if stale {
+        st.stale_served = st.stale_served.saturating_add(1);
+    }
+    if updated {
+        st.last_ok_unix = Utc::now().timestamp();
+    }
+}
+
+#[derive(Serialize)]
+struct RelayBundleItem {
+    source: &'static str,
+    title: String,
+    summary: String,
+    url: String,
+    published_unix: Option<i64>,
+}
+
+fn relay_extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start_idx = xml.find(&open)?;
+    let after_open = xml[start_idx + open.len()..].find('>')?;
+    let body_start = start_idx + open.len() + after_open + 1;
+    let end_rel = xml[body_start..].find(&close)?;
+    Some(xml[body_start..body_start + end_rel].trim())
+}
+
+fn relay_clean_text(s: &str) -> String {
+    let inner = s
+        .trim()
+        .strip_prefix("<![CDATA[")
+        .and_then(|x| x.strip_suffix("]]>"))
+        .unwrap_or(s.trim());
+    let mut out = String::with_capacity(inner.len());
+    let mut in_tag = false;
+    for ch in inner.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn parse_relay_news_source_items(body: &str, src: &RelayNewsSource) -> Vec<RelayBundleItem> {
+    let mut items = Vec::with_capacity(15);
+    if src.is_spaceflight_json {
+        let Ok(root) = serde_json::from_str::<Value>(body) else {
+            return items;
+        };
+        let Some(arr) = root.get("results").and_then(|v| v.as_array()) else {
+            return items;
+        };
+        for entry in arr.iter().take(15) {
+            let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if title.is_empty() {
+                continue;
+            }
+            let summary: String = entry
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(400)
+                .collect();
+            let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let published_unix = entry
+                .get("published_at")
+                .and_then(|v| v.as_str())
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp());
+            items.push(RelayBundleItem {
+                source: src.id,
+                title: title.to_string(),
+                summary,
+                url,
+                published_unix,
+            });
+        }
+        return items;
+    }
+
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find("<item") {
+        let start = cursor + rel;
+        let Some(end_rel) = body[start..].find("</item>") else {
+            break;
+        };
+        let block = &body[start..start + end_rel + "</item>".len()];
+        cursor = start + end_rel + "</item>".len();
+
+        let title = relay_extract_xml_tag(block, "title")
+            .map(relay_clean_text)
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let summary: String = relay_extract_xml_tag(block, "description")
+            .map(relay_clean_text)
+            .unwrap_or_default()
+            .chars()
+            .take(400)
+            .collect();
+        let url = relay_extract_xml_tag(block, "link")
+            .map(relay_clean_text)
+            .unwrap_or_default();
+        let published_unix = relay_extract_xml_tag(block, "pubDate")
+            .or_else(|| relay_extract_xml_tag(block, "dc:date"))
+            .map(relay_clean_text)
+            .and_then(|s| {
+                chrono::DateTime::parse_from_rfc2822(s.trim())
+                    .or_else(|_| chrono::DateTime::parse_from_rfc3339(s.trim()))
+                    .ok()
+            })
+            .map(|dt| dt.timestamp());
+        items.push(RelayBundleItem {
+            source: src.id,
+            title,
+            summary,
+            url,
+            published_unix,
+        });
+        if items.len() >= 15 {
+            break;
+        }
+    }
+    items
+}
+
+async fn refresh_news_bundle_bytes(state: &AppState) -> (Arc<Vec<u8>>, usize) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut handles = Vec::with_capacity(RELAY_NEWS_SOURCES.len());
+    for src in RELAY_NEWS_SOURCES {
+        let client = state.client.clone();
+        let sem_c = Arc::clone(&sem);
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem_c.acquire().await else {
+                return (src.id, false, Vec::new());
+            };
+            match client
+                .get(src.url)
+                .timeout(Duration::from_secs(7))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(txt) = resp.text().await {
+                        let parsed = parse_relay_news_source_items(&txt, src);
+                        let ok = !parsed.is_empty();
+                        return (src.id, ok, parsed);
+                    }
+                    (src.id, false, Vec::new())
+                }
+                _ => (src.id, false, Vec::new()),
+            }
+        }));
+    }
+
+    let mut all_items: Vec<RelayBundleItem> = Vec::new();
+    let mut sources_ok = 0usize;
+    let mut per_source_status: Vec<Value> = Vec::with_capacity(RELAY_NEWS_SOURCES.len());
+    for h in handles {
+        if let Ok((id, ok, items)) = h.await {
+            if ok {
+                sources_ok += 1;
+            }
+            per_source_status.push(serde_json::json!({
+                "id": id,
+                "ok": ok,
+                "items": items.len(),
+            }));
+            all_items.extend(items);
+        }
+    }
+    let now_unix = Utc::now().timestamp();
+    let payload = serde_json::json!({
+        "updated_unix": now_unix,
+        "sources_ok": sources_ok,
+        "sources_total": RELAY_NEWS_SOURCES.len(),
+        "sources": per_source_status,
+        "items": all_items,
+    });
+    let bytes = Arc::new(serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec()));
+    if sources_ok > 0 {
+        let _ = fs::write(state.cache_dir.join("news_bundle.json"), bytes.as_slice());
+        *state.news_bundle.write().await = Some((Instant::now(), now_unix, Arc::clone(&bytes)));
+        record_route_stat(state, "/api/news/bundle", TTL_NEWS_BUNDLE.as_secs(), false, false, true).await;
+    }
+    (bytes, sources_ok)
+}
+
+async fn handle_news_bundle(
+    stream: &TcpStream,
+    state: &AppState,
+    accept_gzip: bool,
+) -> Result<(), String> {
+    if let Some((fetched_at, _, ref bytes)) = *state.news_bundle.read().await {
+        if fetched_at.elapsed() < TTL_NEWS_BUNDLE {
+            state
+                .cache_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            record_route_stat(state, "/api/news/bundle", TTL_NEWS_BUNDLE.as_secs(), true, false, false).await;
+            return send_response(
+                stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                Some("HIT"),
+                &[],
+                accept_gzip,
+                bytes.as_slice(),
+            )
+            .await;
+        }
+    }
+    state
+        .cache_misses
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (bytes, sources_ok) = refresh_news_bundle_bytes(state).await;
+    if sources_ok > 0 {
+        send_response(
+            stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            Some("MISS"),
+            &[],
+            accept_gzip,
+            bytes.as_slice(),
+        )
+        .await
+    } else if let Some((_, _, ref stale)) = *state.news_bundle.read().await {
+        state
+            .cache_stale_served
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        record_route_stat(state, "/api/news/bundle", TTL_NEWS_BUNDLE.as_secs(), false, true, false).await;
+        send_response(
+            stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            Some("STALE"),
+            &[],
+            accept_gzip,
+            stale.as_slice(),
+        )
+        .await
+    } else {
+        send_json_error(stream, 502, "Bad Gateway", "No news sources responded").await
+    }
+}
+
+async fn handle_aviation_routeset(
+    stream: &TcpStream,
+    state: &AppState,
+    req_body: &[u8],
+    accept_gzip: bool,
+) -> Result<(), String> {
+    if req_body.is_empty() || serde_json::from_slice::<Value>(req_body).is_err() {
+        return send_json_error(stream, 400, "Bad Request", "Expected JSON body for routeset").await;
+    }
+    let cache_key = format!("aviation:routeset:{:016x}", simple_fnv1a64(req_body));
+    {
+        let cache = state.cache.read().await;
+        if let Some(entry) = cache.get(&cache_key) {
+            if entry.is_fresh() {
+                state
+                    .cache_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return send_response(
+                    stream,
+                    200,
+                    "OK",
+                    entry.content_type.as_str(),
+                    Some("HIT"),
+                    &[],
+                    accept_gzip,
+                    entry.body.as_slice(),
+                )
+                .await;
+            }
+        }
+    }
+    state
+        .cache_misses
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match state
+        .client
+        .post("https://api.adsb.lol/api/0/routeset")
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(req_body.to_vec())
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(bytes) = resp.bytes().await {
+                let body_arc = Arc::new(bytes.to_vec());
+                insert_cache_bounded(
+                    state,
+                    cache_key,
+                    CacheEntry {
+                        body: Arc::clone(&body_arc),
+                        content_type: Arc::new("application/json; charset=utf-8".to_string()),
+                        fetched_at: Instant::now(),
+                        ttl: TTL_ROUTESET,
+                    },
+                )
+                .await;
+                record_route_stat(state, "/api/aviation/routeset", TTL_ROUTESET.as_secs(), false, false, true).await;
+                return send_response(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    Some("MISS"),
+                    &[],
+                    accept_gzip,
+                    body_arc.as_slice(),
+                )
+                .await;
+            }
+            send_json_error(stream, 502, "Bad Gateway", "Failed reading routeset body").await
+        }
+        _ => {
+            serve_stale_or_error(
+                stream,
+                state,
+                "/api/aviation/routeset",
+                TTL_ROUTESET.as_secs(),
+                &cache_key,
+                "application/json; charset=utf-8",
+                false,
+                accept_gzip,
+                "adsb.lol routeset upstream failed",
+            )
+            .await
+        }
+    }
+}
+
+/// Build redacted `/api/system/status` JSON matching `BackendStatusSnapshot`.
+/// NEVER leaks API keys, emails, raw keyed URLs, or local server file paths!
+async fn build_system_status_json(state: &AppState) -> Value {
+    let now_unix = Utc::now().timestamp();
+    let pmtiles_ready = state.pmtiles.read().await.is_some();
+    let cache_entries = state.cache.read().await.len();
+    let air = state.global_aircraft.read().await;
+    let air_count = air.count;
+    let air_src = air.source.clone();
+    let air_ts = air.updated_unix;
+    drop(air);
+    let sat = state.global_satellites.read().await;
+    let sat_count = sat.count;
+    let sat_src = sat.source.clone();
+    let sat_ts = sat.updated_unix;
+    drop(sat);
+    let ships = state.global_ships.read().await;
+    let ships_count = ships.ships.len();
+    let ships_src = ships.source.clone();
+    let ships_ts = ships.updated_unix;
+    drop(ships);
+    let wx = state.global_weather.read().await;
+    let wx_count = usize::from(wx.wx_bytes.is_some());
+    let wx_ts = wx.updated_unix;
+    drop(wx);
+    let light_count = state.lightning.lock().map(|g| g.len()).unwrap_or(0);
+    let light_ts = state
+        .lightning_last_ok_unix
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    let warm = state.warm_done.load(std::sync::atomic::Ordering::Relaxed);
+    let total = state.warm_total.load(std::sync::atomic::Ordering::Relaxed);
+    let complete = state.warm_complete.load(std::sync::atomic::Ordering::Relaxed);
+    let cold = total.saturating_sub(warm);
+
+    let stats_guard = state.route_stats.read().await;
+    let mut feeds: Vec<Value> = stats_guard
+        .iter()
+        .map(|(route, st)| {
+            let age_s = if st.last_ok_unix > 0 {
+                (now_unix - st.last_ok_unix).max(0) as u64
+            } else {
+                u64::MAX / 2
+            };
+            let fresh = st.last_ok_unix > 0 && age_s <= st.ttl_s.max(60);
+            serde_json::json!({
+                "route": route,
+                "fresh": fresh,
+                "age_s": if st.last_ok_unix > 0 { age_s } else { 0 },
+                "hits": st.hits,
+                "stale_served": st.stale_served,
+            })
+        })
+        .collect();
+    feeds.sort_by(|a, b| a["route"].as_str().cmp(&b["route"].as_str()));
+    drop(stats_guard);
+
+    serde_json::json!({
+        "schema": 1,
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_s": state.started_at.elapsed().as_secs(),
+        "connected": true,
+        "rtt_ms": 0,
+        "legacy_relay": false,
+        "hydration": {
+            "warm": warm,
+            "total": total,
+            "cold": cold,
+            "complete": complete,
+        },
+        "cache": {
+            "entries": cache_entries,
+            "ram_bytes": state.cache_ram_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            "disk_bytes": state.disk_cache_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            "hits": state.cache_hits.load(std::sync::atomic::Ordering::Relaxed),
+            "misses": state.cache_misses.load(std::sync::atomic::Ordering::Relaxed),
+            "stale_served": state.cache_stale_served.load(std::sync::atomic::Ordering::Relaxed),
+        },
+        "collectors": [
+            { "id": "aircraft", "count": air_count, "source": air_src, "last_ok_unix": air_ts },
+            { "id": "satellites", "count": sat_count, "source": sat_src, "last_ok_unix": sat_ts },
+            { "id": "ships", "count": ships_count, "source": ships_src, "last_ok_unix": ships_ts },
+            { "id": "weather_grid", "count": wx_count, "source": "OPEN-METEO", "last_ok_unix": wx_ts },
+            { "id": "lightning", "count": light_count, "source": "BLITZORTUNG", "last_ok_unix": light_ts },
+        ],
+        "feeds": feeds,
+        "pmtiles_ready": pmtiles_ready,
+        "db_status": "not_wired",
+    })
+}
+
+async fn handle_system_status(
+    stream: &TcpStream,
+    state: &AppState,
+    accept_gzip: bool,
+) -> Result<(), String> {
+    let val = build_system_status_json(state).await;
+    let body = serde_json::to_vec(&val).unwrap_or_else(|_| br#"{"schema":1}"#.to_vec());
+    send_response(
+        stream,
+        200,
+        "OK",
+        "application/json; charset=utf-8",
+        Some("LIVE"),
+        &[],
+        accept_gzip,
+        &body,
+    )
+    .await
+}
+
+const WARMER_ROUTES: &[&str] = &[
+    "/api/space/aurora",
+    "/api/space/kp",
+    "/api/space/solar-wind-speed",
+    "/api/space/solar-wind-mag",
+    "/api/space/xray",
+    "/api/space/scales",
+    "/api/space/alerts",
+    "/api/events/quakes",
+    "/api/events/nws",
+    "/api/events/volcanoes",
+    "/api/events/eonet",
+    "/api/events/gdacs",
+    "/api/events/nhc",
+    "/api/events/launches",
+    "/api/ocean/ndbc-obs",
+    "/api/energy/carbon-uk",
+    "/api/energy/elexon-uk",
+    "/api/news/bundle",
+];
+
+/// Bounded startup warmer (concurrency 4, staggered jitter, skips fresh disk-cached entries).
+async fn run_startup_warmer(state: AppState) {
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut handles = Vec::with_capacity(WARMER_ROUTES.len());
+    for (idx, &route) in WARMER_ROUTES.iter().enumerate() {
+        let st = state.clone();
+        let sem_c = Arc::clone(&sem);
+        handles.push(tokio::spawn(async move {
+            // Stagger jitter slightly so we don't burst all upstreams at t=0
+            tokio::time::sleep(Duration::from_millis((idx as u64) * 250)).await;
+            let Ok(_permit) = sem_c.acquire().await else {
+                return;
+            };
+            if route == "/api/news/bundle" {
+                let p = st.cache_dir.join("news_bundle.json");
+                let fresh_disk = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mt| mt.elapsed().ok())
+                    .is_some_and(|age| age < TTL_NEWS_BUNDLE);
+                if fresh_disk {
+                    if let Ok(bytes) = fs::read(&p) {
+                        if !bytes.is_empty() {
+                            *st.news_bundle.write().await =
+                                Some((Instant::now(), Utc::now().timestamp(), Arc::new(bytes)));
+                            st.warm_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+                let (_, ok) = refresh_news_bundle_bytes(&st).await;
+                if ok > 0 {
+                    st.warm_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return;
+            }
+            if let Ok(spec) = resolve_upstream(route, "") {
+                if spec.persist_disk {
+                    let p = st.cache_dir.join(sanitize_cache_filename(&spec.cache_key));
+                    let fresh_disk = fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mt| mt.elapsed().ok())
+                        .is_some_and(|age| age < spec.ttl);
+                    if fresh_disk {
+                        if let Ok(bytes) = fs::read(&p) {
+                            if !bytes.is_empty() {
+                                insert_cache_bounded(
+                                    &st,
+                                    spec.cache_key,
+                                    CacheEntry {
+                                        body: Arc::new(bytes),
+                                        content_type: Arc::new(spec.content_type.to_string()),
+                                        fetched_at: Instant::now(),
+                                        ttl: spec.ttl,
+                                    },
+                                )
+                                .await;
+                                record_route_stat(&st, route, spec.ttl.as_secs(), false, false, true).await;
+                                st.warm_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                }
+                let mut req = st.client.get(&spec.url).timeout(Duration::from_secs(10));
+                for (k, v) in &spec.extra_headers {
+                    req = req.header(*k, *v);
+                }
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            let raw = bytes.to_vec();
+                            if spec.persist_disk {
+                                let p = st.cache_dir.join(sanitize_cache_filename(&spec.cache_key));
+                                let _ = fs::write(&p, &raw);
+                            }
+                            insert_cache_bounded(
+                                &st,
+                                spec.cache_key,
+                                CacheEntry {
+                                    body: Arc::new(raw),
+                                    content_type: Arc::new(spec.content_type.to_string()),
+                                    fetched_at: Instant::now(),
+                                    ttl: spec.ttl,
+                                },
+                            )
+                            .await;
+                            record_route_stat(&st, route, spec.ttl.as_secs(), false, false, true).await;
+                            st.warm_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    state
+        .warm_complete
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    println!(
+        "[terra-relay] Startup warmer complete: {}/{} core routes warm",
+        state.warm_done.load(std::sync::atomic::Ordering::Relaxed),
+        state.warm_total.load(std::sync::atomic::Ordering::Relaxed),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5228,5 +6256,137 @@ mod tests {
         assert!(client_wants_keep_alive(
             "GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
         ));
+    }
+
+    #[test]
+    fn track_b_news_routes_allowlist_cache_caps_and_enrichment_proxies() {
+        // Every registered regional news route resolves cleanly
+        for src in RELAY_NEWS_SOURCES {
+            assert!(
+                resolve_upstream(src.route, "").is_ok(),
+                "route failed to resolve: {}",
+                src.route
+            );
+        }
+        assert!(RELAY_NEWS_SOURCES.iter().any(|s| s.id == "UN-ASIAPAC"));
+
+        // Expanded news allowlist accepts Tier 2 hosts & rejects HTTP / localhost / evil hosts
+        assert!(is_allowed_news_url("https://www.dailymaverick.co.za/article/test"));
+        assert!(is_allowed_news_url("https://www.japantimes.co.jp/news/2026/test"));
+        assert!(is_allowed_news_url("https://www.rnz.co.nz/international/pacific-news/1"));
+        assert!(!is_allowed_news_url("http://www.bbc.co.uk/news/1"));
+        assert!(!is_allowed_news_url("https://127.0.0.1:8787/health"));
+        assert!(!is_allowed_news_url("https://evil.example.com/redirect"));
+
+        // Zero-key enrichment proxies resolve and validate params strictly
+        assert!(resolve_upstream("/api/aviation/photo/4ca123", "").is_ok());
+        assert!(resolve_upstream("/api/aviation/photo/zzzzzz", "").is_err());
+        assert!(resolve_upstream("/api/energy/nrc-us", "").is_ok());
+        assert!(resolve_upstream("/api/energy/ieso-ca", "").is_ok());
+        assert!(resolve_upstream("/api/energy/elexon-uk", "").is_ok());
+        assert!(resolve_upstream("/api/energy/carbon-uk", "").is_ok());
+        assert!(resolve_upstream("/api/energy/public-power/de", "").is_ok());
+        assert!(resolve_upstream("/api/energy/public-power/usa", "").is_err());
+        assert!(resolve_upstream("/api/wiki/summary/London", "").is_ok());
+        assert!(resolve_upstream("/api/wiki/summary/../etc/passwd", "").is_err());
+
+        // Bounded RAM cache eviction enforces max_entries AND max_bytes
+        let mut cache: HashMap<String, CacheEntry> = HashMap::new();
+        let base = Instant::now();
+        for i in 0..10usize {
+            cache.insert(
+                format!("k{i}"),
+                CacheEntry {
+                    body: Arc::new(vec![0u8; 100]),
+                    content_type: Arc::new("text/plain".into()),
+                    fetched_at: base + Duration::from_millis(i as u64),
+                    ttl: Duration::from_secs(60),
+                },
+            );
+        }
+        let rem_bytes = evict_cache_map(&mut cache, 5, 10_000);
+        assert_eq!(cache.len(), 5);
+        assert_eq!(rem_bytes, 500);
+        assert!(cache.contains_key("k9") && !cache.contains_key("k0"));
+        let rem_bytes2 = evict_cache_map(&mut cache, 100, 250);
+        assert!(rem_bytes2 <= 250);
+        assert!(cache.len() <= 2);
+
+        // Bundle parser caps summaries at 400 chars and items at 15/source
+        let long_desc = "a".repeat(600);
+        let mut xml = String::from("<rss><channel>");
+        for i in 0..20 {
+            xml.push_str(&format!(
+                "<item><title>Story {i}</title><description>{long_desc}</description><link>https://www.bbc.co.uk/news/{i}</link></item>"
+            ));
+        }
+        xml.push_str("</channel></rss>");
+        let parsed = parse_relay_news_source_items(&xml, &RELAY_NEWS_SOURCES[0]);
+        assert_eq!(parsed.len(), 15);
+        assert_eq!(parsed[0].summary.chars().count(), 400);
+    }
+
+    #[tokio::test]
+    async fn system_status_json_matches_schema_and_leaks_no_paths_or_secrets() {
+        let state = AppState {
+            started_at: Instant::now(),
+            client: reqwest::Client::new(),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            cache_dir: PathBuf::from("/secret/local/cache_dir"),
+            static_dir: PathBuf::from("/secret/local/static_dir"),
+            pmtiles_path: PathBuf::from("/secret/local/planet.pmtiles"),
+            pmtiles: Arc::new(RwLock::new(None)),
+            ofm_template: Arc::new(RwLock::new(None)),
+            aviation_db: Arc::new(RwLock::new(Arc::new(StaticAviationDb::default()))),
+            routes_cache: Arc::new(RwLock::new(HashMap::new())),
+            disk_cache_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cache_ram_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cache_hits: Arc::new(std::sync::atomic::AtomicU64::new(7)),
+            cache_misses: Arc::new(std::sync::atomic::AtomicU64::new(3)),
+            cache_stale_served: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            warm_done: Arc::new(std::sync::atomic::AtomicU32::new(4)),
+            warm_total: Arc::new(std::sync::atomic::AtomicU32::new(10)),
+            warm_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            route_stats: Arc::new(RwLock::new(HashMap::new())),
+            news_bundle: Arc::new(RwLock::new(None)),
+            global_aircraft: Arc::new(RwLock::new(GlobalAircraftSnapshot {
+                json_bytes: Arc::new(b"{}".to_vec()),
+                count: 0,
+                source: "BOOTING".into(),
+                updated_unix: 0,
+            })),
+            global_satellites: Arc::new(RwLock::new(GlobalSatellitesSnapshot {
+                json_bytes: Arc::new(b"[]".to_vec()),
+                count: 0,
+                source: "BOOTING".into(),
+                updated_unix: 0,
+            })),
+            global_ships: Arc::new(RwLock::new(GlobalShipsState {
+                ships: HashMap::new(),
+                meta: HashMap::new(),
+                source: "BOOTING".into(),
+                json_bytes: Arc::new(b"{}".to_vec()),
+                updated_unix: 0,
+            })),
+            global_weather: Arc::new(RwLock::new(GlobalWeatherSnapshot {
+                wx_bytes: None,
+                aq_bytes: None,
+                updated_unix: 0,
+            })),
+            lightning: Arc::new(Mutex::new(VecDeque::new())),
+            lightning_last_ok_unix: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        };
+        let status = build_system_status_json(&state).await;
+        let text = serde_json::to_string(&status).unwrap();
+        assert_eq!(status["schema"], 1);
+        assert_eq!(status["db_status"], "not_wired");
+        assert_eq!(status["hydration"]["warm"], 4);
+        assert_eq!(status["hydration"]["total"], 10);
+        assert_eq!(status["hydration"]["cold"], 6);
+        assert_eq!(status["cache"]["hits"], 7);
+        assert_eq!(status["cache"]["misses"], 3);
+        assert_eq!(status["cache"]["stale_served"], 1);
+        assert!(!text.contains("/secret/local"), "local path leaked in /api/system/status: {text}");
+        assert!(!text.contains('@'), "email leaked in /api/system/status: {text}");
     }
 }
