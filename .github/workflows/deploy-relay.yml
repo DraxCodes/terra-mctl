@@ -10,6 +10,8 @@ on:
       - "src/cam_extra.rs"
       - "src/cam_pacific.rs"
       - "src/relay_cams.rs"
+      - "src/geodesy.rs"
+      - "src/feeds/trains.rs"
       - "Cargo.toml"
       - "Cargo.lock"
       - "deploy/**"

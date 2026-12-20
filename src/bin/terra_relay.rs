@@ -41,8 +41,14 @@ mod cam_agencies;
 mod cam_extra;
 #[path = "../cam_pacific.rs"]
 mod cam_pacific;
+#[path = "../geodesy.rs"]
+#[allow(dead_code)]
+mod geodesy;
 #[path = "../relay_cams.rs"]
 mod relay_cams;
+#[path = "../feeds/trains.rs"]
+#[allow(dead_code)]
+mod trains;
 #[path = "../worldcam.rs"]
 mod worldcam;
 
@@ -267,6 +273,34 @@ struct GlobalWeatherSnapshot {
     aq_bytes: Option<Arc<Vec<u8>>>,
     updated_unix: i64,
 }
+
+struct GlobalTrainsSnapshot {
+    json_bytes: Arc<Vec<u8>>,
+    count: usize,
+    status_count: usize,
+    source: String,
+    updated_unix: i64,
+}
+
+struct RipeRisSnapshot {
+    json_bytes: Arc<Vec<u8>>,
+    msg_rate_per_min: u64,
+    spike_count: usize,
+    updated_unix: i64,
+}
+
+const RIPE_RIS_WS_URL: &str = "wss://ris-live.ripe.net/v1/ws/?client=terra-mctl-relay";
+const RIPE_RIS_RRCS: &[(&str, &str, f64, f64)] = &[
+    ("rrc01", "London LINX", 51.51, -0.09),
+    ("rrc03", "Amsterdam AMS-IX", 52.37, 4.90),
+    ("rrc11", "New York NYIIX", 40.71, -74.01),
+    ("rrc12", "Frankfurt DE-CIX", 50.11, 8.68),
+];
+
+const OPEN_METEO_FLOOD_BATCH_URL: &str = "https://flood-api.open-meteo.com/v1/flood?latitude=-1.94,-4.32,30.82,25.18,24.07,32.31,30.18,11.56,44.82,51.84,51.41,48.86,44.91,53.54,48.71,34.91,25.40,7.80,-16.52,-31.73,8.15,45.64,32.73,45.50,-34.11,33.31,31.04,48.48,62.03,67.45,62.78,52.19&longitude=-55.52,15.32,111.00,89.66,89.03,-90.90,31.14,104.93,20.46,6.12,-0.31,2.35,11.61,9.99,44.51,113.62,68.36,6.74,28.76,-60.52,-63.55,-121.18,-114.62,-73.55,142.16,44.36,46.26,135.07,129.74,-133.74,-164.48,-2.22&daily=river_discharge&past_days=1&forecast_days=1";
+
+const BIRDWEATHER_GQL_URL: &str = "https://app.birdweather.com/graphql";
+const BIRDWEATHER_DEFAULT_QUERY: &str = r#"{"query":"{ detections(first: 25) { nodes { id timestamp coords { lat lon } species { commonName scientificName } } } }"}"#;
 
 const OPENWATERS_CHOKEPOINTS: &[[f64; 4]] = &[
     [48.5, -5.5, 52.5, 4.5],     // English Channel & Dover Strait
@@ -1040,6 +1074,8 @@ struct AppState {
     global_satellites: Arc<RwLock<GlobalSatellitesSnapshot>>,
     global_ships: Arc<RwLock<GlobalShipsState>>,
     global_weather: Arc<RwLock<GlobalWeatherSnapshot>>,
+    global_trains: Arc<RwLock<GlobalTrainsSnapshot>>,
+    ripe_ris: Arc<RwLock<RipeRisSnapshot>>,
     lightning: Arc<Mutex<VecDeque<LightningStrike>>>,
     lightning_last_ok_unix: Arc<std::sync::atomic::AtomicI64>,
 }
@@ -1134,6 +1170,8 @@ fn parse_args() -> Result<RelayConfig, String> {
                        GET /api/satellites?group=<g>\n  \
                        GET /api/ships/digitraffic\n  \
                        GET /api/ships/digitraffic-meta\n  \
+                       GET /api/trains/global\n  \
+                       GET /api/intel/ripe-ris\n  \
                        GET /api/lightning/recent\n  \
                        GET /api/ocean/*, /api/ew/*, /api/weather/*, /api/events/*, /api/intel/*, /api/news/*"
                 );
@@ -1240,6 +1278,25 @@ async fn main() {
 
     let init_routes = load_routes_disk_cache(&config.cache_dir);
     let init_wx = load_disk_global_weather(&config.cache_dir);
+    let init_trains = load_disk_global_trains(&config.cache_dir).unwrap_or_else(|| {
+        GlobalTrainsSnapshot {
+            json_bytes: Arc::new(
+                br#"{"updated_unix":0,"source":"BOOTING","trains":[],"line_statuses":[],"provider_counts":[]}"#.to_vec(),
+            ),
+            count: 0,
+            status_count: 0,
+            source: "BOOTING".to_string(),
+            updated_unix: 0,
+        }
+    });
+    let init_ripe = RipeRisSnapshot {
+        json_bytes: Arc::new(
+            br#"{"updated_unix":0,"msg_rate_per_min":0,"spikes":[]}"#.to_vec(),
+        ),
+        msg_rate_per_min: 0,
+        spike_count: 0,
+        updated_unix: 0,
+    };
     let init_air = load_disk_global_aircraft(&config.cache_dir).unwrap_or_else(|| GlobalAircraftSnapshot {
         json_bytes: Arc::new(
             br#"{"updated_unix":0,"source":"BOOTING","aircraft":[]}"#.to_vec(),
@@ -1282,6 +1339,8 @@ async fn main() {
             updated_unix: 0,
         })),
         global_weather: Arc::new(RwLock::new(init_wx)),
+        global_trains: Arc::new(RwLock::new(init_trains)),
+        ripe_ris: Arc::new(RwLock::new(init_ripe)),
         lightning: Arc::clone(&lightning),
         lightning_last_ok_unix: Arc::new(std::sync::atomic::AtomicI64::new(0)),
     };
@@ -1329,6 +1388,8 @@ async fn main() {
     tokio::spawn(run_global_ships_digitraffic_collector(state.clone()));
     tokio::spawn(run_global_ships_openwaters_collector(state.clone()));
     tokio::spawn(run_global_weather_collector(state.clone()));
+    tokio::spawn(run_global_trains_collector(state.clone()));
+    tokio::spawn(run_ripe_ris_collector(state.clone()));
     tokio::spawn(run_startup_warmer(state.clone()));
 
     println!("[terra-relay] Listening on http://{addr}");
@@ -2746,11 +2807,14 @@ async fn handle_single_request(
         if path == "/api/aviation/routeset" {
             return handle_aviation_routeset(stream, state, req_body, accept_gzip).await;
         }
+        if path == "/api/bio/birdweather" {
+            return handle_bio_birdweather(stream, state, req_body, accept_gzip).await;
+        }
         return send_json_error(
             stream,
             405,
             "Method Not Allowed",
-            "POST is only supported on /api/aviation/routeset",
+            "POST is only supported on /api/aviation/routeset and /api/bio/birdweather",
         )
         .await;
     }
@@ -2791,6 +2855,12 @@ async fn handle_single_request(
         let sat_count = sat.count;
         drop(sat);
         let ships_count = state.global_ships.read().await.ships.len();
+        let trains_snap = state.global_trains.read().await;
+        let trains_count = trains_snap.count;
+        let trains_status_count = trains_snap.status_count;
+        let trains_src = trains_snap.source.clone();
+        drop(trains_snap);
+        let ripe_ris_msg_rate = state.ripe_ris.read().await.msg_rate_per_min;
         let global_weather_ready = state.global_weather.read().await.wx_bytes.is_some();
         let light_count = state.lightning.lock().map(|g| g.len()).unwrap_or(0);
         let cache_count = state.cache.read().await.len();
@@ -2816,6 +2886,10 @@ async fn handle_single_request(
             "aircraft_count": air_count,
             "aircraft_source": air_src,
             "ships_count": ships_count,
+            "trains_count": trains_count,
+            "trains_status_count": trains_status_count,
+            "trains_source": trains_src,
+            "ripe_ris_msg_rate_per_min": ripe_ris_msg_rate,
             "satellites_count": sat_count,
             "global_weather_ready": global_weather_ready,
             "lightning_count": light_count,
@@ -2957,6 +3031,50 @@ async fn handle_single_request(
     }
     if path == "/api/weather/gibs-tile" {
         return handle_gibs_tile(&stream, &state, query).await;
+    }
+
+    // Active Global Rail Snapshot (instant RAM hit!)
+    if path == "/api/trains/global" {
+        let snap = state.global_trains.read().await;
+        let bytes = Arc::clone(&snap.json_bytes);
+        let src = snap.source.clone();
+        drop(snap);
+        record_route_stat(state, path, 30, true, false, false).await;
+        return send_response(
+            &stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            Some("COLLECTOR"),
+            &[("X-Terra-Source", src.as_str())],
+            accept_gzip,
+            bytes.as_slice(),
+        )
+        .await;
+    }
+
+    // Active RIPE RIS Live Filtered BGP Churn Snapshot (instant RAM hit!)
+    if path == "/api/intel/ripe-ris" {
+        let snap = state.ripe_ris.read().await;
+        let bytes = Arc::clone(&snap.json_bytes);
+        drop(snap);
+        record_route_stat(state, path, 30, true, false, false).await;
+        return send_response(
+            &stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            Some("COLLECTOR"),
+            &[],
+            accept_gzip,
+            bytes.as_slice(),
+        )
+        .await;
+    }
+
+    // BirdWeather GraphQL live detections (GET or POST share 900s RAM cache)
+    if path == "/api/bio/birdweather" {
+        return handle_bio_birdweather(stream, state, &[], accept_gzip).await;
     }
 
     // Unified Active Global SGP4 Satellite Catalog (instant RAM hit!)
@@ -4354,6 +4472,265 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
                 persist_disk: true,
             })
         }
+        // ====================================================================
+        // Phases 2–8 Research & Telemetry Cached Proxy Routes
+        // ====================================================================
+        "/api/atmosphere/sondehub" => Ok(UpstreamSpec {
+            cache_key: "atmosphere:sondehub".into(),
+            url: "https://api.v2.sondehub.org/sondes?lat=30&lon=0&distance=20000000".into(),
+            ttl: Duration::from_secs(120),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/aviation/faa-nas" => Ok(UpstreamSpec {
+            cache_key: "aviation:faa_nas".into(),
+            url: "https://nasstatus.faa.gov/api/airport-status-information".into(),
+            ttl: Duration::from_secs(180),
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: true,
+        }),
+        "/api/ocean/ioc-stations" => Ok(UpstreamSpec {
+            cache_key: "ocean:ioc_stations".into(),
+            url: "https://www.ioc-sealevelmonitoring.org/service.php?query=stationlist&format=json".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/maritime/portwatch" => Ok(UpstreamSpec {
+            cache_key: "maritime:portwatch".into(),
+            url: "https://services9.arcgis.com/weJ1QsnbMYJlCHdG/arcgis/rest/services/Daily_Chokepoints_Data/FeatureServer/0/query?where=1%3D1&outFields=*&orderByFields=date%20DESC&resultRecordCount=300&f=json".into(),
+            ttl: Duration::from_secs(3600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/hazards/emsc" => Ok(UpstreamSpec {
+            cache_key: "hazards:emsc".into(),
+            url: "https://www.seismicportal.eu/fdsnws/event/1/query?format=json&limit=100".into(),
+            ttl: Duration::from_secs(120),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/hazards/smithsonian-volcanoes" => Ok(UpstreamSpec {
+            cache_key: "hazards:smithsonian_volcanoes".into(),
+            url: "https://volcano.si.edu/news/WeeklyVolcanoRSS.xml".into(),
+            ttl: Duration::from_secs(3600),
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml, application/rss+xml")],
+            persist_disk: true,
+        }),
+        "/api/air/sensor-community" => Ok(UpstreamSpec {
+            cache_key: "air:sensor_community".into(),
+            url: "https://data.sensor.community/static/v2/data.1h.json".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/earth/floods" => Ok(UpstreamSpec {
+            cache_key: "earth:floods".into(),
+            url: OPEN_METEO_FLOOD_BATCH_URL.into(),
+            ttl: Duration::from_secs(21600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/energy/energinet" => Ok(UpstreamSpec {
+            cache_key: "energy:energinet".into(),
+            url: "https://api.energidataservice.dk/dataset/PowerSystemRightNow?limit=5".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/energy/ukpn-faults" => Ok(UpstreamSpec {
+            cache_key: "energy:ukpn_faults".into(),
+            url: "https://ukpowernetworks.opendatasoft.com/api/explore/v2.1/catalog/datasets/ukpn-live-faults/records?limit=60".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/energy/entsog" => Ok(UpstreamSpec {
+            cache_key: "energy:entsog".into(),
+            url: "https://transparency.entsog.eu/api/v1/operationaldata.json?indicator=Physical%20Flow&periodType=day&limit=80".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/jpl-fireballs" => Ok(UpstreamSpec {
+            cache_key: "space:jpl_fireballs".into(),
+            url: "https://ssd-api.jpl.nasa.gov/fireball.api?limit=50".into(),
+            ttl: Duration::from_secs(21600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/jpl-sentry" => Ok(UpstreamSpec {
+            cache_key: "space:jpl_sentry".into(),
+            url: "https://ssd-api.jpl.nasa.gov/sentry.api?removed=0".into(),
+            ttl: Duration::from_secs(43200),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/gracedb" => Ok(UpstreamSpec {
+            cache_key: "space:gracedb".into(),
+            url: "https://gracedb.ligo.org/api/superevents/?format=json&count=25".into(),
+            ttl: Duration::from_secs(600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/gwosc" => Ok(UpstreamSpec {
+            cache_key: "space:gwosc".into(),
+            url: "https://gwosc.org/eventapi/jsonfull/GWTC-3-confident/".into(),
+            ttl: Duration::from_secs(43200),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/fink" => Ok(UpstreamSpec {
+            cache_key: "space:fink".into(),
+            url: "https://api.ztf.fink-portal.org/api/v1/latests?class=Early%20SN%20Ia%20candidate&n=20".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/climate/nsidc-north" => Ok(UpstreamSpec {
+            cache_key: "climate:nsidc_north".into(),
+            url: "https://noaadata.apps.nsidc.org/NOAA/G02135/north/daily/data/N_seaice_extent_daily_v4.0.csv".into(),
+            ttl: Duration::from_secs(43200),
+            content_type: "text/csv; charset=utf-8",
+            extra_headers: vec![("Accept", "text/csv, text/plain")],
+            persist_disk: true,
+        }),
+        "/api/climate/nsidc-south" => Ok(UpstreamSpec {
+            cache_key: "climate:nsidc_south".into(),
+            url: "https://noaadata.apps.nsidc.org/NOAA/G02135/south/daily/data/S_seaice_extent_daily_v4.0.csv".into(),
+            ttl: Duration::from_secs(43200),
+            content_type: "text/csv; charset=utf-8",
+            extra_headers: vec![("Accept", "text/csv, text/plain")],
+            persist_disk: true,
+        }),
+        "/api/climate/noaa-co2" => Ok(UpstreamSpec {
+            cache_key: "climate:noaa_co2".into(),
+            url: "https://gml.noaa.gov/webdata/ccgg/trends/co2/co2_weekly_mlo.csv".into(),
+            ttl: Duration::from_secs(43200),
+            content_type: "text/csv; charset=utf-8",
+            extra_headers: vec![("Accept", "text/csv, text/plain")],
+            persist_disk: true,
+        }),
+        "/api/climate/noaa-ch4" => Ok(UpstreamSpec {
+            cache_key: "climate:noaa_ch4".into(),
+            url: "https://gml.noaa.gov/webdata/ccgg/trends/ch4/ch4_mm_gl.csv".into(),
+            ttl: Duration::from_secs(43200),
+            content_type: "text/csv; charset=utf-8",
+            extra_headers: vec![("Accept", "text/csv, text/plain")],
+            persist_disk: true,
+        }),
+        "/api/humanitarian/ifrc" => Ok(UpstreamSpec {
+            cache_key: "humanitarian:ifrc".into(),
+            url: "https://goadmin.ifrc.org/api/v2/event/?limit=40&ordering=-disaster_start_date".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/humanitarian/who-don" => Ok(UpstreamSpec {
+            cache_key: "humanitarian:who_don".into(),
+            url: "https://www.who.int/api/news/diseaseoutbreaknews?$top=20&$orderby=PublicationDate%20desc".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/humanitarian/unhcr" => Ok(UpstreamSpec {
+            cache_key: "humanitarian:unhcr".into(),
+            url: "https://api.unhcr.org/population/v1/population/?limit=40&year=2024&coo_all=true".into(),
+            ttl: Duration::from_secs(86400),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/intel/worldbank" => Ok(UpstreamSpec {
+            cache_key: "intel:worldbank".into(),
+            url: "https://api.worldbank.org/v2/country/USA;CHN;GBR;DEU;JPN;IND;FRA;BRA/indicator/NY.GDP.MKTP.CD?format=json&mrv=1&per_page=20".into(),
+            ttl: Duration::from_secs(86400),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/mobility/cbp-borders" => Ok(UpstreamSpec {
+            cache_key: "mobility:cbp_borders".into(),
+            url: "https://bwt.cbp.gov/xml/bwt.xml".into(),
+            ttl: Duration::from_secs(600),
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: true,
+        }),
+        "/api/mobility/gbfs-systems" => Ok(UpstreamSpec {
+            cache_key: "mobility:gbfs_systems".into(),
+            url: "https://raw.githubusercontent.com/MobilityData/gbfs/master/systems.csv".into(),
+            ttl: Duration::from_secs(86400),
+            content_type: "text/csv; charset=utf-8",
+            extra_headers: vec![("Accept", "text/csv, text/plain")],
+            persist_disk: true,
+        }),
+        "/api/mobility/french-fuel" => Ok(UpstreamSpec {
+            cache_key: "mobility:french_fuel".into(),
+            url: "https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/prix-des-carburants-en-france-flux-instantane-v2/records?limit=60".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/mobility/melbourne-ped" => Ok(UpstreamSpec {
+            cache_key: "mobility:melbourne_ped".into(),
+            url: "https://data.melbourne.vic.gov.au/api/explore/v2.1/catalog/datasets/pedestrian-counting-system-past-hour-counts-per-minute/records?limit=40".into(),
+            ttl: Duration::from_secs(600),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/mobility/seattle-911" => Ok(UpstreamSpec {
+            cache_key: "mobility:seattle_911".into(),
+            url: "https://data.seattle.gov/resource/kzjm-xkqj.json?$limit=35".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/bio/inaturalist" => Ok(UpstreamSpec {
+            cache_key: "bio:inaturalist".into(),
+            url: "https://api.inaturalist.org/v1/observations?per_page=40&geo=true&order_by=observed_on".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/bio/gbif" => Ok(UpstreamSpec {
+            cache_key: "bio:gbif".into(),
+            url: "https://api.gbif.org/v1/occurrence/search?limit=40&hasCoordinate=true&hasGeospatialIssue=false".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/bio/obis" => Ok(UpstreamSpec {
+            cache_key: "bio:obis".into(),
+            url: "https://api.obis.org/v3/occurrence?size=40".into(),
+            ttl: Duration::from_secs(1800),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
         _ => Err((
             404,
             "Not Found",
@@ -6096,6 +6473,15 @@ async fn build_system_status_json(state: &AppState) -> Value {
     let ships_src = ships.source.clone();
     let ships_ts = ships.updated_unix;
     drop(ships);
+    let trains = state.global_trains.read().await;
+    let trains_count = trains.count;
+    let trains_src = trains.source.clone();
+    let trains_ts = trains.updated_unix;
+    drop(trains);
+    let ripe = state.ripe_ris.read().await;
+    let ripe_spikes = ripe.spike_count;
+    let ripe_ts = ripe.updated_unix;
+    drop(ripe);
     let wx = state.global_weather.read().await;
     let wx_count = usize::from(wx.wx_bytes.is_some());
     let wx_ts = wx.updated_unix;
@@ -6157,8 +6543,10 @@ async fn build_system_status_json(state: &AppState) -> Value {
             { "id": "aircraft", "count": air_count, "source": air_src, "last_ok_unix": air_ts },
             { "id": "satellites", "count": sat_count, "source": sat_src, "last_ok_unix": sat_ts },
             { "id": "ships", "count": ships_count, "source": ships_src, "last_ok_unix": ships_ts },
+            { "id": "trains", "count": trains_count, "source": trains_src, "last_ok_unix": trains_ts },
             { "id": "weather_grid", "count": wx_count, "source": "OPEN-METEO", "last_ok_unix": wx_ts },
             { "id": "lightning", "count": light_count, "source": "BLITZORTUNG", "last_ok_unix": light_ts },
+            { "id": "ripe_ris", "count": ripe_spikes, "source": "RIPE-RIS-LIVE", "last_ok_unix": ripe_ts },
         ],
         "feeds": feeds,
         "pmtiles_ready": pmtiles_ready,
@@ -6205,6 +6593,30 @@ const WARMER_ROUTES: &[&str] = &[
     "/api/energy/carbon-uk",
     "/api/energy/elexon-uk",
     "/api/news/bundle",
+    // Phases 2–8 core warm routes
+    "/api/atmosphere/sondehub",
+    "/api/aviation/faa-nas",
+    "/api/ocean/ioc-stations",
+    "/api/maritime/portwatch",
+    "/api/hazards/emsc",
+    "/api/hazards/smithsonian-volcanoes",
+    "/api/earth/floods",
+    "/api/energy/energinet",
+    "/api/energy/ukpn-faults",
+    "/api/space/jpl-fireballs",
+    "/api/space/jpl-sentry",
+    "/api/space/gracedb",
+    "/api/climate/nsidc-north",
+    "/api/climate/nsidc-south",
+    "/api/climate/noaa-co2",
+    "/api/climate/noaa-ch4",
+    "/api/humanitarian/ifrc",
+    "/api/humanitarian/who-don",
+    "/api/intel/worldbank",
+    "/api/mobility/cbp-borders",
+    "/api/mobility/seattle-911",
+    "/api/bio/inaturalist",
+    "/api/bio/gbif",
 ];
 
 /// Bounded startup warmer (concurrency 4, staggered jitter, skips fresh disk-cached entries).
@@ -6315,6 +6727,590 @@ async fn run_startup_warmer(state: AppState) {
         state.warm_done.load(std::sync::atomic::Ordering::Relaxed),
         state.warm_total.load(std::sync::atomic::Ordering::Relaxed),
     );
+}
+
+// ============================================================================
+// Phase 1 Active Global Rail Collector & Phase 5 Active RIPE RIS Collector
+// ============================================================================
+
+const GLOBAL_TRAINS_DISK_MAX_AGE_SECS: i64 = 10 * 60;
+
+fn load_disk_global_trains(cache_dir: &Path) -> Option<GlobalTrainsSnapshot> {
+    let p = cache_dir.join("global_trains.json");
+    let bytes = fs::read(&p).ok()?;
+    let parsed: trains::RelayTrainsBundle = serde_json::from_slice(&bytes).ok()?;
+    let age = Utc::now().timestamp() - parsed.updated_unix;
+    if parsed.updated_unix <= 0 || age > GLOBAL_TRAINS_DISK_MAX_AGE_SECS || (parsed.trains.is_empty() && parsed.line_statuses.is_empty()) {
+        return None;
+    }
+    Some(GlobalTrainsSnapshot {
+        count: parsed.trains.len(),
+        status_count: parsed.line_statuses.len(),
+        source: format!("DISK/{}", parsed.source),
+        updated_unix: parsed.updated_unix,
+        json_bytes: Arc::new(bytes),
+    })
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8]) {
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+async fn run_global_trains_collector(state: AppState) {
+    let mut prev_trains: Vec<trains::Train> = Vec::new();
+    let mut cached_digitraffic: Vec<trains::Train> = Vec::new();
+    let mut cached_entur: Vec<trains::Train> = Vec::new();
+    let mut cached_mbta: Vec<trains::Train> = Vec::new();
+    let mut cached_irish: Vec<trains::Train> = Vec::new();
+    let mut cached_amtraker: Vec<trains::Train> = Vec::new();
+    let mut cached_tfl: Vec<trains::RailLineStatus> = Vec::new();
+    let mut cycle: u64 = 0;
+
+    loop {
+        let now = Utc::now();
+        let client = &state.client;
+        let poll_slow = cycle % 2 == 0;
+
+        let mut ok_sources: Vec<&'static str> = Vec::new();
+
+        // 1. Digitraffic Finland (every 30s)
+        let digi_fut = async {
+            let resp = client
+                .get("https://rata.digitraffic.fi/api/v1/train-locations/latest/")
+                .header("Digitraffic-User", "terra-mctl/0.3")
+                .header("Accept", "application/json, application/geo+json")
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            let parsed = trains::parse_digitraffic_trains(&text, now);
+            (!parsed.is_empty()).then_some(parsed)
+        };
+
+        // 2. Entur Norway SIRI-VM (VYG, GOA, SJN) (every 30s)
+        let entur_fut = async {
+            let mut merged = Vec::new();
+            let mut any_ok = false;
+            for ds in ["VYG", "GOA", "SJN"] {
+                let url = format!("https://api.entur.io/realtime/v1/rest/vm?datasetId={ds}");
+                if let Ok(resp) = client
+                    .get(&url)
+                    .header("ET-Client-Name", "terra-mctl-observatory")
+                    .header("Accept", "application/xml, text/xml")
+                    .timeout(Duration::from_secs(12))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(text) = resp.text().await {
+                            any_ok = true;
+                            merged.extend(trains::parse_entur_siri_vm(&text, now));
+                        }
+                    }
+                }
+            }
+            (any_ok && !merged.is_empty()).then_some(merged)
+        };
+
+        // 3. Boston MBTA GTFS-RT (every 30s)
+        let mbta_fut = async {
+            let resp = client
+                .get("https://cdn.mbta.com/realtime/VehiclePositions.json")
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            let parsed = trains::parse_mbta_rail(&text, now);
+            (!parsed.is_empty()).then_some(parsed)
+        };
+
+        // 4. Irish Rail XML (every 30s)
+        let irish_fut = async {
+            let resp = client
+                .get("https://api.irishrail.ie/realtime/realtime.asmx/getCurrentTrainsXML")
+                .header("Accept", "application/xml, text/xml")
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            let parsed = trains::parse_irish_rail_xml(&text, now);
+            (!parsed.is_empty()).then_some(parsed)
+        };
+
+        // 5. Amtrak & VIA Rail via Amtraker v3 (every 60s)
+        let amtraker_fut = async {
+            if !poll_slow {
+                return None;
+            }
+            let resp = client
+                .get("https://api-v3.amtraker.com/v3/trains")
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            let parsed = trains::parse_amtraker_trains(&text, now);
+            (!parsed.is_empty()).then_some(parsed)
+        };
+
+        // 6. TfL London Line Status (every 60s)
+        let tfl_fut = async {
+            if !poll_slow {
+                return None;
+            }
+            let resp = client
+                .get("https://api.tfl.gov.uk/Line/Mode/tube,elizabeth-line,overground,dlr,national-rail/Status")
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            let parsed = trains::parse_tfl_line_status(&text, now);
+            (!parsed.is_empty()).then_some(parsed)
+        };
+
+        let (digi_res, entur_res, mbta_res, irish_res, amtr_res, tfl_res) =
+            tokio::join!(digi_fut, entur_fut, mbta_fut, irish_fut, amtraker_fut, tfl_fut);
+
+        if let Some(v) = digi_res {
+            cached_digitraffic = v;
+            ok_sources.push("FI");
+        }
+        if let Some(v) = entur_res {
+            cached_entur = v;
+            ok_sources.push("NO");
+        }
+        if let Some(v) = mbta_res {
+            cached_mbta = v;
+            ok_sources.push("MBTA");
+        }
+        if let Some(v) = irish_res {
+            cached_irish = v;
+            ok_sources.push("IE");
+        }
+        if let Some(v) = amtr_res {
+            cached_amtraker = v;
+            ok_sources.push("AMTR");
+        }
+        if let Some(v) = tfl_res {
+            cached_tfl = v;
+            ok_sources.push("TFL");
+        }
+
+        // Combine and deduplicate trains by id
+        let mut seen = std::collections::HashSet::new();
+        let mut combined: Vec<trains::Train> = Vec::with_capacity(
+            cached_digitraffic.len()
+                + cached_entur.len()
+                + cached_mbta.len()
+                + cached_irish.len()
+                + cached_amtraker.len(),
+        );
+        for t in cached_digitraffic
+            .iter()
+            .chain(cached_entur.iter())
+            .chain(cached_mbta.iter())
+            .chain(cached_irish.iter())
+            .chain(cached_amtraker.iter())
+        {
+            if seen.insert(t.id.as_str()) {
+                combined.push(t.clone());
+            }
+        }
+
+        trains::infer_headings_from_previous(&prev_trains, &mut combined);
+
+        let mut counts_map: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for t in &combined {
+            *counts_map.entry(t.source.clone()).or_insert(0) += 1;
+        }
+        if !cached_tfl.is_empty() {
+            counts_map.insert("tfl-status".to_string(), cached_tfl.len());
+        }
+        let provider_counts: Vec<(String, usize)> = counts_map.into_iter().collect();
+
+        if !combined.is_empty() || !cached_tfl.is_empty() {
+            let updated_unix = Utc::now().timestamp();
+            let source = if ok_sources.is_empty() {
+                "CACHED".to_string()
+            } else {
+                format!("LIVE({})", ok_sources.join("+"))
+            };
+            let bundle = trains::RelayTrainsBundle {
+                updated_unix,
+                source: source.clone(),
+                trains: combined.clone(),
+                line_statuses: cached_tfl.clone(),
+                provider_counts,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&bundle) {
+                let disk_path = state.cache_dir.join("global_trains.json");
+                let bytes_clone = bytes.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    write_atomic_file(&disk_path, &bytes_clone);
+                })
+                .await;
+                let count = bundle.trains.len();
+                let status_count = bundle.line_statuses.len();
+                *state.global_trains.write().await = GlobalTrainsSnapshot {
+                    json_bytes: Arc::new(bytes),
+                    count,
+                    status_count,
+                    source,
+                    updated_unix,
+                };
+                if !ok_sources.is_empty() {
+                    record_route_stat(&state, "/api/trains/global", 30, false, false, true).await;
+                }
+            }
+            prev_trains = combined;
+        }
+
+        cycle = cycle.wrapping_add(1);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+#[derive(Default)]
+struct RipeRrcBucket {
+    withdrawals: u64,
+    announcements: u64,
+    asn_counts: HashMap<String, u64>,
+    sample_prefix: Option<String>,
+}
+
+fn process_ripe_ris_message(
+    raw: &str,
+    buckets: &mut HashMap<&'static str, RipeRrcBucket>,
+    total_msgs: &mut u64,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    if val.get("type").and_then(Value::as_str) != Some("ris_message") {
+        return;
+    }
+    let Some(data) = val.get("data") else {
+        return;
+    };
+    let host_raw = data
+        .get("host")
+        .or_else(|| val.get("host"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let rrc_key = host_raw
+        .trim()
+        .strip_suffix(".ripe.net")
+        .unwrap_or(host_raw.trim())
+        .to_ascii_lowercase();
+    let Some(&(matched_rrc, _, _, _)) = RIPE_RIS_RRCS.iter().find(|&&(r, _, _, _)| r == rrc_key) else {
+        return;
+    };
+
+    *total_msgs = total_msgs.saturating_add(1);
+    let bucket = buckets.entry(matched_rrc).or_default();
+
+    if let Some(w_arr) = data.get("withdrawals").and_then(Value::as_array) {
+        if !w_arr.is_empty() {
+            bucket.withdrawals = bucket.withdrawals.saturating_add(w_arr.len() as u64);
+            if bucket.sample_prefix.is_none() {
+                if let Some(pfx) = w_arr.first().and_then(Value::as_str) {
+                    bucket.sample_prefix = Some(pfx.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(a_arr) = data.get("announcements").and_then(Value::as_array) {
+        let mut ann_prefixes: u64 = 0;
+        for ann in a_arr {
+            if let Some(pfxs) = ann.get("prefixes").and_then(Value::as_array) {
+                ann_prefixes = ann_prefixes.saturating_add(pfxs.len() as u64);
+                if bucket.sample_prefix.is_none() {
+                    if let Some(pfx) = pfxs.first().and_then(Value::as_str) {
+                        bucket.sample_prefix = Some(pfx.to_string());
+                    }
+                }
+            }
+        }
+        if ann_prefixes > 0 {
+            bucket.announcements = bucket.announcements.saturating_add(ann_prefixes);
+            if let Some(path_arr) = data.get("path").and_then(Value::as_array) {
+                if let Some(origin) = path_arr.last() {
+                    let asn_opt = origin
+                        .as_u64()
+                        .map(|n| n.to_string())
+                        .or_else(|| origin.as_str().map(|s| s.to_string()));
+                    if let Some(asn) = asn_opt {
+                        *bucket.asn_counts.entry(asn).or_insert(0) += ann_prefixes;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_ripe_ris_summary_json(
+    buckets: &HashMap<&'static str, RipeRrcBucket>,
+    total_msgs: u64,
+    elapsed_secs: f64,
+    updated_unix: i64,
+) -> (Vec<u8>, u64, usize) {
+    let scale = 60.0 / elapsed_secs.max(1.0);
+    let msg_rate_per_min = (total_msgs as f64 * scale).round() as u64;
+    let mut spikes = Vec::new();
+    for &(rrc, city, lat, lon) in RIPE_RIS_RRCS {
+        if let Some(b) = buckets.get(rrc) {
+            if b.withdrawals == 0 && b.announcements == 0 {
+                continue;
+            }
+            let withdrawals_min = (b.withdrawals as f64 * scale).round() as u64;
+            let announcements_min = (b.announcements as f64 * scale).round() as u64;
+            let top_asn = b
+                .asn_counts
+                .iter()
+                .max_by_key(|&(_, count)| count)
+                .map(|(asn, _)| asn.clone());
+            let mut obj = serde_json::json!({
+                "rrc": rrc,
+                "city": city,
+                "lat": lat,
+                "lon": lon,
+                "withdrawals_min": withdrawals_min,
+                "announcements_min": announcements_min,
+            });
+            if let Some(asn) = top_asn {
+                obj["top_asn"] = Value::String(asn);
+            }
+            if let Some(ref pfx) = b.sample_prefix {
+                obj["sample_prefix"] = Value::String(pfx.clone());
+            }
+            spikes.push(obj);
+        }
+    }
+    let spike_count = spikes.len();
+    let payload = serde_json::json!({
+        "updated_unix": updated_unix,
+        "msg_rate_per_min": msg_rate_per_min,
+        "spikes": spikes,
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .unwrap_or_else(|_| br#"{"updated_unix":0,"msg_rate_per_min":0,"spikes":[]}"#.to_vec());
+    (bytes, msg_rate_per_min, spike_count)
+}
+
+async fn run_ripe_ris_collector(state: AppState) {
+    let mut backoff_secs: u64 = 5;
+
+    loop {
+        let connected_at = Instant::now();
+        match tokio_tungstenite::connect_async(RIPE_RIS_WS_URL).await {
+            Ok((mut ws, _)) => {
+                let mut sub_ok = true;
+                for &(rrc, _, _, _) in RIPE_RIS_RRCS {
+                    let sub_msg = serde_json::json!({
+                        "type": "ris_subscribe",
+                        "data": {
+                            "type": "UPDATE",
+                            "host": rrc,
+                            "moreSpecific": false,
+                        }
+                    });
+                    if let Err(err) = ws.send(Message::Text(sub_msg.to_string().into())).await {
+                        eprintln!("[terra-relay] RIPE RIS subscribe failed ({rrc}): {err}");
+                        sub_ok = false;
+                        break;
+                    }
+                }
+                if sub_ok {
+                    println!("[terra-relay] Connected to RIPE RIS Live (4 filtered RRCs)");
+                    let mut buckets: HashMap<&'static str, RipeRrcBucket> = HashMap::new();
+                    let mut total_msgs: u64 = 0;
+                    let mut window_started = Instant::now();
+                    let mut flush_tick = tokio::time::interval(Duration::from_secs(15));
+                    flush_tick.tick().await; // consume immediate initial tick
+
+                    loop {
+                        tokio::select! {
+                            _ = flush_tick.tick() => {
+                                let elapsed_secs = window_started.elapsed().as_secs_f64();
+                                let now_unix = Utc::now().timestamp();
+                                let (bytes, rate, spike_count) = build_ripe_ris_summary_json(
+                                    &buckets,
+                                    total_msgs,
+                                    elapsed_secs,
+                                    now_unix,
+                                );
+                                *state.ripe_ris.write().await = RipeRisSnapshot {
+                                    json_bytes: Arc::new(bytes),
+                                    msg_rate_per_min: rate,
+                                    spike_count,
+                                    updated_unix: now_unix,
+                                };
+                                if total_msgs > 0 {
+                                    record_route_stat(&state, "/api/intel/ripe-ris", 30, false, false, true).await;
+                                }
+                                buckets.clear();
+                                total_msgs = 0;
+                                window_started = Instant::now();
+                            }
+                            frame_opt = ws.next() => {
+                                match frame_opt {
+                                    Some(Ok(Message::Text(text))) => {
+                                        process_ripe_ris_message(text.as_str(), &mut buckets, &mut total_msgs);
+                                    }
+                                    Some(Ok(Message::Ping(payload))) => {
+                                        let _ = ws.send(Message::Pong(payload)).await;
+                                    }
+                                    Some(Ok(Message::Close(_))) | None => break,
+                                    Some(Ok(_)) => {}
+                                    Some(Err(err)) => {
+                                        eprintln!("[terra-relay] RIPE RIS read error: {err}");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if connected_at.elapsed() >= Duration::from_secs(20) {
+                        backoff_secs = 5;
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[terra-relay] RIPE RIS connect error: {err}");
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(60);
+    }
+}
+
+async fn handle_bio_birdweather(
+    stream: &TcpStream,
+    state: &AppState,
+    req_body: &[u8],
+    accept_gzip: bool,
+) -> Result<(), String> {
+    const TTL_BIRDWEATHER: Duration = Duration::from_secs(900);
+    let body_to_send: Vec<u8> = if req_body.is_empty() || serde_json::from_slice::<Value>(req_body).is_err() {
+        BIRDWEATHER_DEFAULT_QUERY.as_bytes().to_vec()
+    } else {
+        req_body.to_vec()
+    };
+    let cache_key = if body_to_send == BIRDWEATHER_DEFAULT_QUERY.as_bytes() {
+        "bio:birdweather".to_string()
+    } else {
+        format!("bio:birdweather:{:016x}", simple_fnv1a64(&body_to_send))
+    };
+
+    {
+        let cache = state.cache.read().await;
+        if let Some(entry) = cache.get(&cache_key) {
+            if entry.is_fresh() {
+                state
+                    .cache_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                record_route_stat(state, "/api/bio/birdweather", TTL_BIRDWEATHER.as_secs(), true, false, false).await;
+                return send_response(
+                    stream,
+                    200,
+                    "OK",
+                    entry.content_type.as_str(),
+                    Some("HIT"),
+                    &[],
+                    accept_gzip,
+                    entry.body.as_slice(),
+                )
+                .await;
+            }
+        }
+    }
+
+    state
+        .cache_misses
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match state
+        .client
+        .post(BIRDWEATHER_GQL_URL)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(body_to_send)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(bytes) = resp.bytes().await {
+                let body_arc = Arc::new(bytes.to_vec());
+                insert_cache_bounded(
+                    state,
+                    cache_key,
+                    CacheEntry {
+                        body: Arc::clone(&body_arc),
+                        content_type: Arc::new("application/json; charset=utf-8".to_string()),
+                        fetched_at: Instant::now(),
+                        ttl: TTL_BIRDWEATHER,
+                    },
+                )
+                .await;
+                record_route_stat(state, "/api/bio/birdweather", TTL_BIRDWEATHER.as_secs(), false, false, true).await;
+                return send_response(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    Some("MISS"),
+                    &[],
+                    accept_gzip,
+                    body_arc.as_slice(),
+                )
+                .await;
+            }
+            send_json_error(stream, 502, "Bad Gateway", "Failed reading BirdWeather response").await
+        }
+        _ => {
+            serve_stale_or_error(
+                stream,
+                state,
+                "/api/bio/birdweather",
+                TTL_BIRDWEATHER.as_secs(),
+                &cache_key,
+                "application/json; charset=utf-8",
+                false,
+                accept_gzip,
+                "BirdWeather GraphQL upstream failed",
+            )
+            .await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6564,6 +7560,19 @@ mod tests {
                 aq_bytes: None,
                 updated_unix: 0,
             })),
+            global_trains: Arc::new(RwLock::new(GlobalTrainsSnapshot {
+                json_bytes: Arc::new(b"{}".to_vec()),
+                count: 0,
+                status_count: 0,
+                source: "BOOTING".into(),
+                updated_unix: 0,
+            })),
+            ripe_ris: Arc::new(RwLock::new(RipeRisSnapshot {
+                json_bytes: Arc::new(b"{}".to_vec()),
+                msg_rate_per_min: 0,
+                spike_count: 0,
+                updated_unix: 0,
+            })),
             lightning: Arc::new(Mutex::new(VecDeque::new())),
             lightning_last_ok_unix: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         };
@@ -6579,6 +7588,69 @@ mod tests {
         assert_eq!(status["cache"]["stale_served"], 1);
         assert!(!text.contains("/secret/local"), "local path leaked in /api/system/status: {text}");
         assert!(!text.contains('@'), "email leaked in /api/system/status: {text}");
+        let collectors = status["collectors"].as_array().expect("collectors array");
+        assert!(collectors.iter().any(|c| c["id"] == "trains"));
+        assert!(collectors.iter().any(|c| c["id"] == "ripe_ris"));
+    }
+
+    #[test]
+    fn phases_1_to_8_routes_and_ripe_ris_aggregator_work() {
+        let routes = [
+            "/api/atmosphere/sondehub",
+            "/api/aviation/faa-nas",
+            "/api/ocean/ioc-stations",
+            "/api/maritime/portwatch",
+            "/api/hazards/emsc",
+            "/api/hazards/smithsonian-volcanoes",
+            "/api/air/sensor-community",
+            "/api/earth/floods",
+            "/api/energy/energinet",
+            "/api/energy/ukpn-faults",
+            "/api/energy/entsog",
+            "/api/space/jpl-fireballs",
+            "/api/space/jpl-sentry",
+            "/api/space/gracedb",
+            "/api/space/gwosc",
+            "/api/space/fink",
+            "/api/climate/nsidc-north",
+            "/api/climate/nsidc-south",
+            "/api/climate/noaa-co2",
+            "/api/climate/noaa-ch4",
+            "/api/humanitarian/ifrc",
+            "/api/humanitarian/who-don",
+            "/api/humanitarian/unhcr",
+            "/api/intel/worldbank",
+            "/api/mobility/cbp-borders",
+            "/api/mobility/gbfs-systems",
+            "/api/mobility/french-fuel",
+            "/api/mobility/melbourne-ped",
+            "/api/mobility/seattle-911",
+            "/api/bio/inaturalist",
+            "/api/bio/gbif",
+            "/api/bio/obis",
+        ];
+        for r in routes {
+            assert!(resolve_upstream(r, "").is_ok(), "route failed to resolve: {r}");
+        }
+        assert_eq!(OPEN_METEO_FLOOD_BATCH_URL.matches(',').count(), 62); // 31 commas in lats + 31 in lons
+
+        let mut buckets: HashMap<&'static str, RipeRrcBucket> = HashMap::new();
+        let mut total = 0u64;
+        let sample = r#"{"type":"ris_message","data":{"host":"rrc01.ripe.net","path":[3356,13335],"announcements":[{"prefixes":["1.1.1.0/24","1.0.0.0/24"]}],"withdrawals":["192.0.2.0/24"]}}"#;
+        process_ripe_ris_message(sample, &mut buckets, &mut total);
+        assert_eq!(total, 1);
+        let (bytes, rate, spike_count) = build_ripe_ris_summary_json(&buckets, total, 15.0, 1_766_262_000);
+        assert_eq!(rate, 4);
+        assert_eq!(spike_count, 1);
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["updated_unix"], 1_766_262_000);
+        assert_eq!(v["msg_rate_per_min"], 4);
+        assert_eq!(v["spikes"][0]["rrc"], "rrc01");
+        assert_eq!(v["spikes"][0]["city"], "London LINX");
+        assert_eq!(v["spikes"][0]["withdrawals_min"], 4);
+        assert_eq!(v["spikes"][0]["announcements_min"], 8);
+        assert_eq!(v["spikes"][0]["top_asn"], "13335");
+        assert_eq!(v["spikes"][0]["sample_prefix"], "192.0.2.0/24");
     }
 
     #[test]
