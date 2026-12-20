@@ -29,6 +29,8 @@
 
 ## Overview
 
+**[World Cams](docs/WORLD_CAMERAS.md)** adds searchable public cameras across seven continents, clustered map markers, favorites and nearby views for tracked objects. Open **[CAM]** in the bottom bar or launch `terra-mctl --preset cams`. Camera metadata loads on demand. Desktop HLS playback uses a system FFmpeg installation.
+
 Inspired by Liam Droog's [`mctl`](https://github.com/LiamDroog/mctl) mission-control aesthetic, **TERRA-MCTL** renders a physically accurate **1:1 WGS-84 oblate spheroid** (`a = 6,378.137 km`, `f = 1/298.257223563`) with **4× MSAA**, **3-level Dual-Filter Kawase HDR bloom**, **3D extruded PMTiles buildings**, **60+ FPS SGP4/SDP4 orbital propagation**, **photorealistic GGX PBR 3D aircraft & dedicated `0.04 m` 3D cockpit view**, **site-specific curated 3D engineering wireframes**, **56 free zero-key global news feeds**, and an integrated **`[F8]` System & Endpoint Health Monitor**.
 
 - **Zero API keys required to start:** 25+ live official telemetry feeds and 56 regional news outlets stream out of the box across all 6 inhabited continents (with optional free keys for NASA FIRMS thermal hotspots, ACLED conflicts, OpenWeatherMap raster tiles, FRED macro yields, OpenAQ v3, Cloudflare Radar, and expanded AIS/Argovis streams).

@@ -69,6 +69,12 @@ ssh antax "mkdir -p ~/terra-mctl && tar -xzf ~/terra-relay-src.tar.gz -C ~/terra
 curl.exe -fsS http://100.68.122.81:8787/health
 ```
 
+### Camera catalogue
+
+The first `GET /api/cameras` starts up to four concurrent provider downloads and can return an empty JSON array. Repeat after the upstream requests finish. Each provider refreshes on demand at its own interval. Failed refreshes keep the last good in-memory rows. Search the container log for `[cameras]` to see failed providers. The client adds curated locations and local optional feeds separately.
+
+`GET /api/cameras/image?id=<encoded-id>` accepts a known catalogue ID and uses the server's trusted host and path list. The relay disables redirects, checks the JPEG signature, caps upstream responses at 1 MiB, and keeps up to 32 pictures in memory for 30 seconds. Video is delivered by the original provider. Camera routes do not require a database migration.
+
 ### Inspecting Logs & Container Health on `antax`
 ```powershell
 ssh antax "cd ~/terra-mctl/deploy && docker compose ps"
