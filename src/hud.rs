@@ -1739,6 +1739,15 @@ fn draw_left_layer_browser(
                                 now,
                                 pal,
                             );
+                            layer_feed_row_meta(
+                                ui,
+                                "Bolides · GW · Transients",
+                                &mut config.layers.deep_space_events,
+                                &format_commas_u64(telemetry.deep_space_events.len() as u64),
+                                &telemetry.fireball_meta,
+                                now,
+                                pal,
+                            );
 
                             // Compact Live Space Weather Strip (Solar Wind / IMF Bz / GOES X-Ray / R-S-G)
                             let sw = &telemetry.space_weather;
@@ -2440,14 +2449,23 @@ fn draw_left_layer_browser(
                             );
                             layer_feed_row_meta(
                                 ui,
-                                "OpenAQ Air Sensors",
+                                "Grid · Gas · BGP Nodes",
+                                &mut config.layers.grid_monitors,
+                                &format_commas_u64(telemetry.grid_nodes.len() as u64),
+                                &telemetry.energinet_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Air Quality (AQ+SC)",
                                 &mut config.layers.air_quality_stations,
                                 &if telemetry.air_quality_stations.is_empty() {
-                                    "KEY".to_string()
+                                    "SYNC".to_string()
                                 } else {
                                     format_commas_u64(telemetry.air_quality_stations.len() as u64)
                                 },
-                                &telemetry.openaq_meta,
+                                &telemetry.sensor_comm_meta,
                                 now,
                                 pal,
                             );
@@ -2538,6 +2556,93 @@ fn draw_left_layer_browser(
                                                     .color(pal.info),
                                             );
                                         }
+                                    });
+                            }
+                        });
+
+                        // ---- 6d. CLIMATE, HUMANITARIAN, MOBILITY & BIOSPHERE (Phases 7–8) ----
+                        let earth_hdr = format!(
+                            "EARTH & BIOSPHERE  [{} HUM · {} BIO]",
+                            telemetry.humanitarian_alerts.len(),
+                            telemetry.bio_sightings.len()
+                        );
+                        CollapsingHeader::new(
+                            RichText::new(earth_hdr)
+                                .font(FontId::monospace(9.5_f32))
+                                .color(pal.accent_bright)
+                                .strong(),
+                        )
+                        .id_salt("grp_earth_biosphere")
+                        .default_open(
+                            config.active_preset == Some(LayerPreset::Biosphere)
+                                || config.layers.biodiversity
+                                || config.layers.ground_mobility,
+                        )
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            layer_feed_row_meta(
+                                ui,
+                                "Humanitarian (IFRC/WHO)",
+                                &mut config.layers.humanitarian_events,
+                                &format_commas_u64(telemetry.humanitarian_alerts.len() as u64),
+                                &telemetry.ifrc_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Borders · GBFS · Fuel · City",
+                                &mut config.layers.ground_mobility,
+                                &format_commas_u64(telemetry.ground_activities.len() as u64),
+                                &telemetry.cbp_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Biosphere (iNat/GBIF/OBIS)",
+                                &mut config.layers.biodiversity,
+                                &format_commas_u64(telemetry.bio_sightings.len() as u64),
+                                &telemetry.biosphere_meta,
+                                now,
+                                pal,
+                            );
+
+                            let cb = &telemetry.climate_baseline;
+                            if cb.co2_ppm.is_some() || cb.arctic_ice_mkm2.is_some() {
+                                Frame::new()
+                                    .fill(pal.bg_deep)
+                                    .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                                    .corner_radius(CornerRadius::same(1))
+                                    .inner_margin(Margin::symmetric(5, 3))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let co2 = cb
+                                            .co2_ppm
+                                            .map(|v| format!("CO₂ {v:.1}ppm"))
+                                            .unwrap_or_else(|| "CO₂ --".into());
+                                        let ch4 = cb
+                                            .ch4_ppb
+                                            .map(|v| format!("CH₄ {v:.0}ppb"))
+                                            .unwrap_or_else(|| "CH₄ --".into());
+                                        let arc = cb
+                                            .arctic_ice_mkm2
+                                            .map(|v| format!("N-ICE {v:.2}Mkm²"))
+                                            .unwrap_or_else(|| "N-ICE --".into());
+                                        let ant = cb
+                                            .antarctic_ice_mkm2
+                                            .map(|v| format!("S-ICE {v:.2}Mkm²"))
+                                            .unwrap_or_else(|| "S-ICE --".into());
+                                        ui.label(
+                                            RichText::new(format!("{co2} · {ch4}"))
+                                                .font(FontId::monospace(8.3_f32))
+                                                .color(pal.warn),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("{arc} · {ant}"))
+                                                .font(FontId::monospace(8.2_f32))
+                                                .color(pal.info),
+                                        );
                                     });
                             }
                         });
@@ -3443,6 +3548,11 @@ fn target_kind_header(sel: &SelectedTarget) -> &'static str {
         SelectedTarget::TideGauge(_) => "TGT // IOC SEA-LEVEL GAUGE",
         SelectedTarget::Chokepoint(_) => "TGT // IMF PORTWATCH STRAIT",
         SelectedTarget::RiverFlood(_) => "TGT // RIVER DISCHARGE GAUGE",
+        SelectedTarget::GridNode(_) => "TGT // GRID · GAS · BGP NODE",
+        SelectedTarget::DeepSpaceEvent(_) => "TGT // DEEP-SPACE EVENT",
+        SelectedTarget::Humanitarian(_) => "TGT // HUMANITARIAN / HEALTH",
+        SelectedTarget::GroundActivity(_) => "TGT // GROUND ACTIVITY",
+        SelectedTarget::BioSighting(_) => "TGT // BIOSPHERE SIGHTING",
     }
 }
 
@@ -4686,6 +4796,100 @@ fn draw_target_details(
                 kv_row(ui, "BASELINE", &format!("{:.0} m³/s", rf.baseline_m3s), pal.text_dim, pal);
                 kv_row(ui, "DATE", &rf.obs_date, pal.text_dim, pal);
                 kv_row(ui, "SOURCE", &rf.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::GridNode(id) => {
+            let Some(gn) = telemetry.grid_nodes.iter().find(|n| &n.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let col = if gn.severity_norm > 0.65 { pal.err } else if gn.severity_norm > 0.35 { pal.warn } else { pal.ok };
+            draw_inspector_title(ui, &gn.title, gn.kind.label(), col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "REGION", &gn.region, pal.info, pal);
+                kv_row(ui, "METRIC", &truncate_label(&gn.metric_primary, 32), col, pal);
+                if !gn.metric_secondary.is_empty() {
+                    kv_row(ui, "DETAIL", &truncate_label(&gn.metric_secondary, 34), pal.text, pal);
+                }
+                kv_row(ui, "NOTE", &truncate_label(&gn.caveat, 40), pal.warn, pal);
+                kv_row(ui, "UPDATED", &gn.observed_at.format("%H:%M UTC").to_string(), pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &gn.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::DeepSpaceEvent(id) => {
+            let Some(ds) = telemetry.deep_space_events.iter().find(|e| &e.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let col = if ds.status_badge == "RETRACTED" { pal.text_dim } else { pal.accent_bright };
+            draw_inspector_title(ui, &ds.name, &ds.status_badge, col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "CLASS", ds.kind.label(), pal.info, pal);
+                kv_row(ui, "METRIC", &truncate_label(&ds.energy_or_metric, 30), pal.ok, pal);
+                kv_row(ui, "SUMMARY", &truncate_label(&ds.summary, 38), pal.text, pal);
+                kv_row(ui, "DATE", &ds.catalogue_date, pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &ds.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::Humanitarian(id) => {
+            let Some(hu) = telemetry.humanitarian_alerts.iter().find(|h| &h.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            draw_inspector_title(ui, &hu.title, &hu.source_kind, pal.warn, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "COUNTRY", &hu.country, pal.info, pal);
+                kv_row(
+                    ui,
+                    "COORDS",
+                    if hu.is_country_centroid { "Country summary centroid" } else { "Event coordinate" },
+                    pal.warn,
+                    pal,
+                );
+                kv_row(ui, "PUBLISHED", &hu.published_date, pal.text_dim, pal);
+                if !hu.summary.is_empty() {
+                    kv_row(ui, "SUMMARY", &truncate_label(&hu.summary, 42), pal.text, pal);
+                }
+                kv_row(ui, "SOURCE", &hu.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::GroundActivity(id) => {
+            let Some(ga) = telemetry.ground_activities.iter().find(|a| &a.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            draw_inspector_title(
+                ui,
+                &ga.title,
+                if ga.is_delayed { "DELAYED" } else { ga.kind.label() },
+                if ga.is_delayed { pal.warn } else { pal.info },
+                pal,
+            );
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "LOCATION", &truncate_label(&ga.subtitle, 30), pal.text, pal);
+                kv_row(ui, "READING", &truncate_label(&ga.metric, 32), pal.ok, pal);
+                kv_row(ui, "TIME", &ga.observed_at, pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &ga.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::BioSighting(id) => {
+            let Some(bs) = telemetry.bio_sightings.iter().find(|b| &b.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            draw_inspector_title(ui, &bs.common_name, &bs.source, pal.ok, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "TAXON", &truncate_label(&bs.species_name, 30), pal.info, pal);
+                kv_row(ui, "OBSERVED", &bs.observed_on, pal.text, pal);
+                kv_row(
+                    ui,
+                    "LOCATION",
+                    if bs.obscured { "Obscured (sensitive species)" } else { "Public coordinate" },
+                    if bs.obscured { pal.warn } else { pal.ok },
+                    pal,
+                );
+                kv_row(ui, "LICENCE", &bs.licence, pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &bs.attribution, pal.text_dim, pal);
             });
         }
     }

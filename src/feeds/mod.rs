@@ -15,6 +15,7 @@ pub mod health;
 pub mod news;
 pub mod ocean;
 pub mod research_alpha;
+pub mod research_beta;
 pub mod satellites;
 pub mod ships;
 pub mod space_weather;
@@ -115,6 +116,11 @@ pub enum SelectedTarget {
     TideGauge(String),
     Chokepoint(String),
     RiverFlood(String),
+    GridNode(String),
+    DeepSpaceEvent(String),
+    Humanitarian(String),
+    GroundActivity(String),
+    BioSighting(String),
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +224,31 @@ pub struct TelemetryState {
     pub emsc_meta: FeedMeta,
     pub smithsonian_meta: FeedMeta,
     pub sensor_comm_meta: FeedMeta,
+    // Phases 5–8 Extended Live Telemetry (Grid/Gas/BGP, Deep Space, Climate/Humanitarian/Ref, Ground Mobility & Biosphere)
+    pub grid_nodes: Vec<research_beta::GridMonitorNode>,
+    pub energinet_meta: FeedMeta,
+    pub ukpn_meta: FeedMeta,
+    pub entsog_meta: FeedMeta,
+    pub ripe_ris_meta: FeedMeta,
+    pub deep_space_events: Vec<research_beta::DeepSpaceEvent>,
+    pub fireball_meta: FeedMeta,
+    pub sentry_meta: FeedMeta,
+    pub gw_meta: FeedMeta,
+    pub fink_meta: FeedMeta,
+    pub climate_baseline: research_beta::ClimateBaseline,
+    pub climate_meta: FeedMeta,
+    pub humanitarian_alerts: Vec<research_beta::HumanitarianAlert>,
+    pub ifrc_meta: FeedMeta,
+    pub who_meta: FeedMeta,
+    pub country_refs: Vec<research_beta::CountryReference>,
+    pub unhcr_wb_meta: FeedMeta,
+    pub ground_activities: Vec<research_beta::GroundActivityPoint>,
+    pub cbp_meta: FeedMeta,
+    pub gbfs_meta: FeedMeta,
+    pub fuel_ev_meta: FeedMeta,
+    pub city_activity_meta: FeedMeta,
+    pub bio_sightings: Vec<research_beta::BioSighting>,
+    pub biosphere_meta: FeedMeta,
     // Ocean Science
     pub buoys: Vec<OceanBuoy>,
     pub buoy_meta: FeedMeta,
@@ -483,6 +514,30 @@ impl TelemetryState {
             emsc_meta: FeedMeta::default(),
             smithsonian_meta: FeedMeta::default(),
             sensor_comm_meta: FeedMeta::default(),
+            grid_nodes: Vec::new(),
+            energinet_meta: FeedMeta::default(),
+            ukpn_meta: FeedMeta::default(),
+            entsog_meta: FeedMeta::default(),
+            ripe_ris_meta: FeedMeta::default(),
+            deep_space_events: Vec::new(),
+            fireball_meta: FeedMeta::default(),
+            sentry_meta: FeedMeta::default(),
+            gw_meta: FeedMeta::default(),
+            fink_meta: FeedMeta::default(),
+            climate_baseline: research_beta::ClimateBaseline::default(),
+            climate_meta: FeedMeta::default(),
+            humanitarian_alerts: Vec::new(),
+            ifrc_meta: FeedMeta::default(),
+            who_meta: FeedMeta::default(),
+            country_refs: Vec::new(),
+            unhcr_wb_meta: FeedMeta::default(),
+            ground_activities: Vec::new(),
+            cbp_meta: FeedMeta::default(),
+            gbfs_meta: FeedMeta::default(),
+            fuel_ev_meta: FeedMeta::default(),
+            city_activity_meta: FeedMeta::default(),
+            bio_sightings: Vec::new(),
+            biosphere_meta: FeedMeta::default(),
             buoys: Vec::new(),
             buoy_meta: FeedMeta::default(),
             argo_floats: Vec::new(),
@@ -4440,6 +4495,701 @@ async fn native_feed_supervisor(
         });
     }
 
+    // 16. Phases 5–8 Live Research Feeds (Grid/Gas/BGP, Deep Space, Climate/Humanitarian/Ref, Ground Mobility & Biosphere)
+    {
+        let client = client.clone();
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let health_reg = Arc::clone(&health_reg);
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            let mut cycle: u64 = 0;
+            let trp = transport_for_relay(&relay);
+            while is_active_gen(&gen_arc, my_gen) {
+                let now = Utc::now();
+
+                // === Phase 5: Energinet DK, UKPN Faults, ENTSOG Gas & RIPE RIS BGP (every 5m) ===
+                {
+                    let mut next_nodes: Vec<research_beta::GridMonitorNode> = Vec::new();
+                    // 5a. Energinet Denmark
+                    let u = match relay.as_deref() {
+                        Some(r) => format!("{}/api/energy/energinet", r.trim_end_matches('/')),
+                        None => "https://api.energidataservice.dk/dataset/PowerSystemRightNow?limit=5".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_energinet_json(&txt, now);
+                                health::record_ok_shared(&health_reg, "energy.energinet", pts.len(), trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.energinet_meta.mark_live("ENERGINET-DK"); }
+                                next_nodes.extend(pts);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("Energinet HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.energinet_meta.mark_http_error(code, "Energinet"); }
+                            health::record_error_shared(&health_reg, "energy.energinet", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("Energinet: {e}");
+                            if let Ok(mut g) = state.lock() { g.energinet_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "energy.energinet", None, &msg, trp, true);
+                        }
+                    }
+
+                    // 5b. UK Power Networks Live Faults
+                    let u = match relay.as_deref() {
+                        Some(r) => format!("{}/api/energy/ukpn-faults", r.trim_end_matches('/')),
+                        None => "https://ukpowernetworks.opendatasoft.com/api/explore/v2.1/catalog/datasets/ukpn-live-faults/records?limit=60".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_ukpn_faults_json(&txt, now);
+                                health::record_ok_shared(&health_reg, "energy.ukpn", pts.len(), trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.ukpn_meta.mark_live("UKPN-LIVE"); }
+                                next_nodes.extend(pts);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("UKPN HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.ukpn_meta.mark_http_error(code, "UKPN"); }
+                            health::record_error_shared(&health_reg, "energy.ukpn", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("UKPN: {e}");
+                            if let Ok(mut g) = state.lock() { g.ukpn_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "energy.ukpn", None, &msg, trp, true);
+                        }
+                    }
+
+                    // 5c. ENTSOG European Gas Transmission (every 30m = cycle % 6 == 0)
+                    if cycle % 6 == 0 {
+                        let u = match relay.as_deref() {
+                            Some(r) => format!("{}/api/energy/entsog", r.trim_end_matches('/')),
+                            None => "https://transparency.entsog.eu/api/v1/operationaldata.json?indicator=Physical%20Flow&periodType=day&limit=80".to_string(),
+                        };
+                        let t0 = std::time::Instant::now();
+                        match client.get(&u).send().await {
+                            Ok(r) if r.status().is_success() => {
+                                let tag = response_cache_tag(&r);
+                                let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                if let Ok(txt) = r.text().await {
+                                    let pts = research_beta::parse_entsog_json(&txt, now);
+                                    health::record_ok_shared(&health_reg, "energy.entsog", pts.len(), trp, Some(lat), Some(200), &tag);
+                                    if let Ok(mut g) = state.lock() { g.entsog_meta.mark_live("ENTSOG-GAS"); }
+                                    next_nodes.extend(pts);
+                                }
+                            }
+                            Ok(r) => {
+                                let code = r.status().as_u16();
+                                let msg = format!("ENTSOG HTTP {code}");
+                                if let Ok(mut g) = state.lock() { g.entsog_meta.mark_http_error(code, "ENTSOG"); }
+                                health::record_error_shared(&health_reg, "energy.entsog", Some(code), &msg, trp, true);
+                            }
+                            Err(e) => {
+                                let msg = format!("ENTSOG: {e}");
+                                if let Ok(mut g) = state.lock() { g.entsog_meta.mark_net_error(&msg); }
+                                health::record_error_shared(&health_reg, "energy.entsog", None, &msg, trp, true);
+                            }
+                        }
+                    } else if let Ok(g) = state.lock() {
+                        for n in &g.grid_nodes {
+                            if n.kind == research_beta::GridNodeKind::EntsogGas {
+                                next_nodes.push(n.clone());
+                            }
+                        }
+                    }
+
+                    // 5d. RIPE RIS Live BGP Churn (relay-filtered only!)
+                    if let Some(ref rbase) = relay {
+                        let u = format!("{}/api/intel/ripe-ris", rbase.trim_end_matches('/'));
+                        let t0 = std::time::Instant::now();
+                        match client.get(&u).send().await {
+                            Ok(r) if r.status().is_success() => {
+                                let tag = response_cache_tag(&r);
+                                let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                if let Ok(txt) = r.text().await {
+                                    let pts = research_beta::parse_ripe_ris_summary_json(&txt, now);
+                                    health::record_ok_shared(&health_reg, "intel.ripe_ris", pts.len(), health::TransportKind::Relay, Some(lat), Some(200), &tag);
+                                    if let Ok(mut g) = state.lock() { g.ripe_ris_meta.mark_live("RIPE-RIS-RELAY"); }
+                                    next_nodes.extend(pts);
+                                }
+                            }
+                            Ok(r) => {
+                                let code = r.status().as_u16();
+                                let msg = format!("RIPE RIS relay HTTP {code}");
+                                if let Ok(mut g) = state.lock() { g.ripe_ris_meta.mark_http_error(code, "RIPE RIS"); }
+                                health::record_error_shared(&health_reg, "intel.ripe_ris", Some(code), &msg, health::TransportKind::Relay, true);
+                            }
+                            Err(e) => {
+                                let msg = format!("RIPE RIS relay: {e}");
+                                if let Ok(mut g) = state.lock() { g.ripe_ris_meta.mark_net_error(&msg); }
+                                health::record_error_shared(&health_reg, "intel.ripe_ris", None, &msg, health::TransportKind::Relay, true);
+                            }
+                        }
+                    } else {
+                        if let Ok(mut g) = state.lock() {
+                            g.ripe_ris_meta.status = FeedStatus::Cached;
+                            g.ripe_ris_meta.source = "RELAY-REQUIRED".to_string();
+                            g.ripe_ris_meta.last_updated = Some(now);
+                        }
+                        if let Ok(mut hr) = health_reg.write() {
+                            hr.set_state("intel.ripe_ris", health::EndpointState::Disabled);
+                        }
+                    }
+
+                    if !next_nodes.is_empty() {
+                        if let Ok(mut g) = state.lock() {
+                            g.grid_nodes = next_nodes;
+                        }
+                    }
+                }
+
+                // === Phase 6: Deep Space — JPL Fireballs, Sentry, GraceDB/GWOSC, Fink (every 30m = cycle % 6 == 0) ===
+                if cycle % 6 == 0 {
+                    let mut ds_all: Vec<research_beta::DeepSpaceEvent> = Vec::new();
+                    // 6a. JPL Fireballs
+                    let u = match relay.as_deref() {
+                        Some(r) => format!("{}/api/space/jpl-fireballs", r.trim_end_matches('/')),
+                        None => "https://ssd-api.jpl.nasa.gov/fireball.api?limit=50".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_jpl_fireballs_json(&txt);
+                                health::record_ok_shared(&health_reg, "space.jpl_fireballs", pts.len(), trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.fireball_meta.mark_live("NASA-JPL-CNEOS"); }
+                                ds_all.extend(pts);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("JPL Fireballs HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.fireball_meta.mark_http_error(code, "JPL Fireballs"); }
+                            health::record_error_shared(&health_reg, "space.jpl_fireballs", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("JPL Fireballs: {e}");
+                            if let Ok(mut g) = state.lock() { g.fireball_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "space.jpl_fireballs", None, &msg, trp, true);
+                        }
+                    }
+
+                    // 6b. JPL Sentry
+                    let u = match relay.as_deref() {
+                        Some(r) => format!("{}/api/space/jpl-sentry", r.trim_end_matches('/')),
+                        None => "https://ssd-api.jpl.nasa.gov/sentry.api?removed=0".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_jpl_sentry_json(&txt);
+                                health::record_ok_shared(&health_reg, "space.jpl_sentry", pts.len(), trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.sentry_meta.mark_live("NASA-JPL-SENTRY"); }
+                                ds_all.extend(pts);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("JPL Sentry HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.sentry_meta.mark_http_error(code, "JPL Sentry"); }
+                            health::record_error_shared(&health_reg, "space.jpl_sentry", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("JPL Sentry: {e}");
+                            if let Ok(mut g) = state.lock() { g.sentry_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "space.jpl_sentry", None, &msg, trp, true);
+                        }
+                    }
+
+                    // 6c. GraceDB + GWOSC Gravitational Waves
+                    let mut gw_cnt = 0usize;
+                    let u_gdb = match relay.as_deref() {
+                        Some(r) => format!("{}/api/space/gracedb", r.trim_end_matches('/')),
+                        None => "https://gracedb.ligo.org/api/superevents/?format=json&count=25".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u_gdb).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_gracedb_json(&txt);
+                                gw_cnt += pts.len();
+                                ds_all.extend(pts);
+                                health::record_ok_shared(&health_reg, "space.gracedb_gwosc", gw_cnt, trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.gw_meta.mark_live("LVK-GRACEDB+GWOSC"); }
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("GraceDB HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.gw_meta.mark_http_error(code, "GraceDB"); }
+                            health::record_error_shared(&health_reg, "space.gracedb_gwosc", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("GraceDB: {e}");
+                            if let Ok(mut g) = state.lock() { g.gw_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "space.gracedb_gwosc", None, &msg, trp, true);
+                        }
+                    }
+                    let u_gw = match relay.as_deref() {
+                        Some(r) => format!("{}/api/space/gwosc", r.trim_end_matches('/')),
+                        None => "https://gwosc.org/eventapi/jsonfull/GWTC-3-confident/".to_string(),
+                    };
+                    if let Ok(r) = client.get(&u_gw).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_gwosc_json(&txt);
+                                gw_cnt += pts.len();
+                                ds_all.extend(pts);
+                                if gw_cnt > 0 {
+                                    if let Ok(mut g) = state.lock() { g.gw_meta.mark_live("LVK-GRACEDB+GWOSC"); }
+                                    health::record_ok_shared(&health_reg, "space.gracedb_gwosc", gw_cnt, trp, None, Some(200), "OK");
+                                }
+                            }
+                        }
+                    }
+
+                    // 6d. Fink Astronomical Broker
+                    let u_fink = match relay.as_deref() {
+                        Some(r) => format!("{}/api/space/fink", r.trim_end_matches('/')),
+                        None => "https://api.ztf.fink-portal.org/api/v1/latests?class=Early%20SN%20Ia%20candidate&n=20".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u_fink).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_fink_json(&txt);
+                                health::record_ok_shared(&health_reg, "space.fink", pts.len(), trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.fink_meta.mark_live("FINK-ZTF"); }
+                                ds_all.extend(pts);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("Fink HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.fink_meta.mark_http_error(code, "Fink"); }
+                            health::record_error_shared(&health_reg, "space.fink", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("Fink: {e}");
+                            if let Ok(mut g) = state.lock() { g.fink_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "space.fink", None, &msg, trp, true);
+                        }
+                    }
+
+                    if !ds_all.is_empty() {
+                        if let Ok(mut g) = state.lock() {
+                            g.deep_space_events = ds_all;
+                        }
+                    }
+                }
+
+                // === Phase 7: Climate Baselines, IFRC GO, WHO DON, UNHCR & World Bank (every 30m = cycle % 6 == 0) ===
+                if cycle % 6 == 0 {
+                    // 7a. Humanitarian: IFRC GO + WHO DON
+                    let mut hum_all: Vec<research_beta::HumanitarianAlert> = Vec::new();
+                    let u_ifrc = match relay.as_deref() {
+                        Some(r) => format!("{}/api/humanitarian/ifrc", r.trim_end_matches('/')),
+                        None => "https://goadmin.ifrc.org/api/v2/event/?limit=40&ordering=-disaster_start_date".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u_ifrc).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_ifrc_go_json(&txt);
+                                health::record_ok_shared(&health_reg, "hazards.ifrc_go", pts.len(), trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.ifrc_meta.mark_live("IFRC-GO-V2"); }
+                                hum_all.extend(pts);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("IFRC GO HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.ifrc_meta.mark_http_error(code, "IFRC GO"); }
+                            health::record_error_shared(&health_reg, "hazards.ifrc_go", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("IFRC GO: {e}");
+                            if let Ok(mut g) = state.lock() { g.ifrc_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "hazards.ifrc_go", None, &msg, trp, true);
+                        }
+                    }
+
+                    let u_who = match relay.as_deref() {
+                        Some(r) => format!("{}/api/humanitarian/who-don", r.trim_end_matches('/')),
+                        None => "https://www.who.int/api/news/diseaseoutbreaknews?$top=20&$orderby=PublicationDate%20desc".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u_who).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_who_don_json(&txt);
+                                health::record_ok_shared(&health_reg, "hazards.who_don", pts.len(), trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.who_meta.mark_live("WHO-DON"); }
+                                hum_all.extend(pts);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("WHO DON HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.who_meta.mark_http_error(code, "WHO DON"); }
+                            health::record_error_shared(&health_reg, "hazards.who_don", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("WHO DON: {e}");
+                            if let Ok(mut g) = state.lock() { g.who_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "hazards.who_don", None, &msg, trp, true);
+                        }
+                    }
+                    if !hum_all.is_empty() {
+                        if let Ok(mut g) = state.lock() {
+                            g.humanitarian_alerts = hum_all;
+                        }
+                    }
+                }
+
+                // 7b. Slow Climate & Demographic Reference (every 12h = cycle % 144 == 0)
+                if cycle % 144 == 0 {
+                    let mut cb = research_beta::ClimateBaseline::default();
+                    let mut got_climate = 0usize;
+                    let u_n = match relay.as_deref() {
+                        Some(r) => format!("{}/api/climate/nsidc-north", r.trim_end_matches('/')),
+                        None => "https://noaadata.apps.nsidc.org/NOAA/G02135/north/daily/data/N_seaice_extent_daily_v4.0.csv".to_string(),
+                    };
+                    if let Ok(r) = client.get(&u_n).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                let (v, d, h) = research_beta::parse_nsidc_sea_ice_csv(&txt);
+                                if v.is_some() { got_climate += 1; }
+                                cb.arctic_ice_mkm2 = v; cb.arctic_date = d; cb.arctic_history = h;
+                            }
+                        }
+                    }
+                    let u_s = match relay.as_deref() {
+                        Some(r) => format!("{}/api/climate/nsidc-south", r.trim_end_matches('/')),
+                        None => "https://noaadata.apps.nsidc.org/NOAA/G02135/south/daily/data/S_seaice_extent_daily_v4.0.csv".to_string(),
+                    };
+                    if let Ok(r) = client.get(&u_s).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                let (v, d, h) = research_beta::parse_nsidc_sea_ice_csv(&txt);
+                                if v.is_some() { got_climate += 1; }
+                                cb.antarctic_ice_mkm2 = v; cb.antarctic_date = d; cb.antarctic_history = h;
+                            }
+                        }
+                    }
+                    let u_co2 = match relay.as_deref() {
+                        Some(r) => format!("{}/api/climate/noaa-co2", r.trim_end_matches('/')),
+                        None => "https://gml.noaa.gov/webdata/ccgg/trends/co2/co2_weekly_mlo.csv".to_string(),
+                    };
+                    if let Ok(r) = client.get(&u_co2).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                let (v, d, h) = research_beta::parse_noaa_gml_csv(&txt);
+                                if v.is_some() { got_climate += 1; }
+                                cb.co2_ppm = v; cb.co2_date = d; cb.co2_history = h;
+                            }
+                        }
+                    }
+                    let u_ch4 = match relay.as_deref() {
+                        Some(r) => format!("{}/api/climate/noaa-ch4", r.trim_end_matches('/')),
+                        None => "https://gml.noaa.gov/webdata/ccgg/trends/ch4/ch4_mm_gl.csv".to_string(),
+                    };
+                    if let Ok(r) = client.get(&u_ch4).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                let (v, d, h) = research_beta::parse_noaa_gml_csv(&txt);
+                                if v.is_some() { got_climate += 1; }
+                                cb.ch4_ppb = v; cb.ch4_date = d; cb.ch4_history = h;
+                            }
+                        }
+                    }
+                    if got_climate > 0 {
+                        if let Ok(mut g) = state.lock() {
+                            g.climate_baseline = cb;
+                            g.climate_meta.mark_live("NSIDC+NOAA-GML");
+                        }
+                        health::record_ok_shared(&health_reg, "climate.nsidc_noaa", got_climate, trp, None, Some(200), "OK");
+                    } else {
+                        if let Ok(mut g) = state.lock() { g.climate_meta.mark_net_error("NSIDC/NOAA climate unavailable"); }
+                        health::record_error_shared(&health_reg, "climate.nsidc_noaa", None, "NSIDC/NOAA climate unavailable", trp, true);
+                    }
+
+                    // UNHCR + World Bank country context
+                    let mut refs: Vec<research_beta::CountryReference> = Vec::new();
+                    let u_unhcr = match relay.as_deref() {
+                        Some(r) => format!("{}/api/humanitarian/unhcr", r.trim_end_matches('/')),
+                        None => "https://api.unhcr.org/population/v1/population/?limit=40&year=2024&coo_all=true".to_string(),
+                    };
+                    if let Ok(r) = client.get(&u_unhcr).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                refs.extend(research_beta::parse_unhcr_population_json(&txt));
+                            }
+                        }
+                    }
+                    let u_wb = match relay.as_deref() {
+                        Some(r) => format!("{}/api/intel/worldbank", r.trim_end_matches('/')),
+                        None => "https://api.worldbank.org/v2/country/USA;CHN;GBR;DEU;JPN;IND;FRA;BRA/indicator/NY.GDP.MKTP.CD?format=json&mrv=1&per_page=20".to_string(),
+                    };
+                    if let Ok(r) = client.get(&u_wb).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                if let Some((iso, gdp_bn, yr)) = research_beta::parse_worldbank_indicator_json(&txt) {
+                                    refs.push(research_beta::CountryReference {
+                                        iso3: iso.clone(),
+                                        name: iso,
+                                        refugees_displaced: None,
+                                        unhcr_year: None,
+                                        gdp_usd_bn: Some(gdp_bn),
+                                        wb_year: Some(yr),
+                                        attribution: "World Bank Open Data (CC BY 4.0)".to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if !refs.is_empty() {
+                        let cnt = refs.len();
+                        if let Ok(mut g) = state.lock() {
+                            g.country_refs = refs;
+                            g.unhcr_wb_meta.mark_live("UNHCR+WORLDBANK");
+                        }
+                        health::record_ok_shared(&health_reg, "intel.unhcr_worldbank", cnt, trp, None, Some(200), "OK");
+                    } else {
+                        if let Ok(mut g) = state.lock() { g.unhcr_wb_meta.mark_net_error("UNHCR/World Bank unavailable"); }
+                        health::record_error_shared(&health_reg, "intel.unhcr_worldbank", None, "UNHCR/World Bank unavailable", trp, true);
+                    }
+                }
+
+                // === Phase 8: Borders, GBFS, Fuel/EV, City Activity & Biosphere (every 10m = cycle % 2 == 0) ===
+                if cycle % 2 == 0 {
+                    let mut mob_all: Vec<research_beta::GroundActivityPoint> = Vec::new();
+                    // 8a. US CBP Border Wait Times
+                    let u = match relay.as_deref() {
+                        Some(r) => format!("{}/api/mobility/cbp-borders", r.trim_end_matches('/')),
+                        None => "https://bwt.cbp.gov/xml/bwt.xml".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_cbp_bwt_xml(&txt);
+                                health::record_ok_shared(&health_reg, "mobility.cbp_borders", pts.len(), trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.cbp_meta.mark_live("US-CBP-BWT"); }
+                                mob_all.extend(pts);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("CBP BWT HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.cbp_meta.mark_http_error(code, "CBP BWT"); }
+                            health::record_error_shared(&health_reg, "mobility.cbp_borders", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("CBP BWT: {e}");
+                            if let Ok(mut g) = state.lock() { g.cbp_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "mobility.cbp_borders", None, &msg, trp, true);
+                        }
+                    }
+
+                    // 8b. GBFS Global Shared Mobility Systems (every 6h = cycle % 72 == 0)
+                    if cycle % 72 == 0 {
+                        let u = match relay.as_deref() {
+                            Some(r) => format!("{}/api/mobility/gbfs-systems", r.trim_end_matches('/')),
+                            None => "https://raw.githubusercontent.com/MobilityData/gbfs/master/systems.csv".to_string(),
+                        };
+                        let t0 = std::time::Instant::now();
+                        match client.get(&u).send().await {
+                            Ok(r) if r.status().is_success() => {
+                                let tag = response_cache_tag(&r);
+                                let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                if let Ok(txt) = r.text().await {
+                                    let pts = research_beta::parse_gbfs_systems_csv(&txt);
+                                    health::record_ok_shared(&health_reg, "mobility.gbfs", pts.len(), trp, Some(lat), Some(200), &tag);
+                                    if let Ok(mut g) = state.lock() { g.gbfs_meta.mark_live("MOBILITYDATA-GBFS"); }
+                                    mob_all.extend(pts);
+                                }
+                            }
+                            Ok(r) => {
+                                let code = r.status().as_u16();
+                                let msg = format!("GBFS HTTP {code}");
+                                if let Ok(mut g) = state.lock() { g.gbfs_meta.mark_http_error(code, "GBFS"); }
+                                health::record_error_shared(&health_reg, "mobility.gbfs", Some(code), &msg, trp, true);
+                            }
+                            Err(e) => {
+                                let msg = format!("GBFS: {e}");
+                                if let Ok(mut g) = state.lock() { g.gbfs_meta.mark_net_error(&msg); }
+                                health::record_error_shared(&health_reg, "mobility.gbfs", None, &msg, trp, true);
+                            }
+                        }
+                    } else if let Ok(g) = state.lock() {
+                        for p in &g.ground_activities {
+                            if p.kind == research_beta::GroundActivityKind::GbfsHub {
+                                mob_all.push(p.clone());
+                            }
+                        }
+                    }
+
+                    // 8c. French Live Fuel + Dutch NDW EV Summary
+                    let u_fr = match relay.as_deref() {
+                        Some(r) => format!("{}/api/mobility/french-fuel", r.trim_end_matches('/')),
+                        None => "https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/prix-des-carburants-en-france-flux-instantane-v2/records?limit=60".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&u_fr).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_french_fuel_json(&txt);
+                                health::record_ok_shared(&health_reg, "mobility.fuel_ev", pts.len(), trp, Some(lat), Some(200), &tag);
+                                if let Ok(mut g) = state.lock() { g.fuel_ev_meta.mark_live("FR-FUEL+NL-NDW"); }
+                                mob_all.extend(pts);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("French Fuel HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.fuel_ev_meta.mark_http_error(code, "French Fuel"); }
+                            health::record_error_shared(&health_reg, "mobility.fuel_ev", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("French Fuel: {e}");
+                            if let Ok(mut g) = state.lock() { g.fuel_ev_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "mobility.fuel_ev", None, &msg, trp, true);
+                        }
+                    }
+
+                    // 8d. City Activity: Melbourne Pedestrians + Seattle 911 Fire Dispatch
+                    let mut city_cnt = 0usize;
+                    let u_sea = match relay.as_deref() {
+                        Some(r) => format!("{}/api/mobility/seattle-911", r.trim_end_matches('/')),
+                        None => "https://data.seattle.gov/resource/kzjm-xkqj.json?$limit=35".to_string(),
+                    };
+                    if let Ok(r) = client.get(&u_sea).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_seattle_fire_json(&txt);
+                                city_cnt += pts.len();
+                                mob_all.extend(pts);
+                            }
+                        }
+                    }
+                    let u_mel = match relay.as_deref() {
+                        Some(r) => format!("{}/api/mobility/melbourne-ped", r.trim_end_matches('/')),
+                        None => "https://data.melbourne.vic.gov.au/api/explore/v2.1/catalog/datasets/pedestrian-counting-system-past-hour-counts-per-minute/records?limit=40".to_string(),
+                    };
+                    if let Ok(r) = client.get(&u_mel).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                let pts = research_beta::parse_melbourne_ped_json(&txt);
+                                city_cnt += pts.len();
+                                mob_all.extend(pts);
+                            }
+                        }
+                    }
+                    if city_cnt > 0 {
+                        if let Ok(mut g) = state.lock() { g.city_activity_meta.mark_live("SEATTLE911+MELB"); }
+                        health::record_ok_shared(&health_reg, "mobility.city_activity", city_cnt, trp, None, Some(200), "OK");
+                    } else {
+                        if let Ok(mut g) = state.lock() { g.city_activity_meta.mark_net_error("City feeds unavailable"); }
+                        health::record_error_shared(&health_reg, "mobility.city_activity", None, "City feeds unavailable", trp, true);
+                    }
+
+                    if !mob_all.is_empty() {
+                        if let Ok(mut g) = state.lock() {
+                            g.ground_activities = mob_all;
+                        }
+                    }
+                }
+
+                // 8e. Biosphere (iNaturalist + GBIF + OBIS + BirdWeather — every 20m = cycle % 4 == 0)
+                if cycle % 4 == 0 {
+                    let mut bio_all: Vec<research_beta::BioSighting> = Vec::new();
+                    for (sub_path, direct_url, parser_kind) in [
+                        ("/api/bio/inaturalist", "https://api.inaturalist.org/v1/observations?per_page=40&geo=true&order_by=observed_on", 0u8),
+                        ("/api/bio/gbif", "https://api.gbif.org/v1/occurrence/search?limit=40&hasCoordinate=true&hasGeospatialIssue=false", 1u8),
+                        ("/api/bio/obis", "https://api.obis.org/v3/occurrence?size=40", 2u8),
+                    ] {
+                        let u = match relay.as_deref() {
+                            Some(r) => format!("{}{sub_path}", r.trim_end_matches('/')),
+                            None => direct_url.to_string(),
+                        };
+                        if let Ok(r) = client.get(&u).send().await {
+                            if r.status().is_success() {
+                                if let Ok(txt) = r.text().await {
+                                    let pts = match parser_kind {
+                                        0 => research_beta::parse_inaturalist_json(&txt),
+                                        1 => research_beta::parse_gbif_json(&txt),
+                                        _ => research_beta::parse_obis_json(&txt),
+                                    };
+                                    bio_all.extend(pts);
+                                }
+                            }
+                        }
+                    }
+                    // BirdWeather GraphQL (via relay GET/POST or direct POST)
+                    let bw_resp = if let Some(ref rbase) = relay {
+                        client.get(format!("{}/api/bio/birdweather", rbase.trim_end_matches('/'))).send().await
+                    } else {
+                        client
+                            .post("https://app.birdweather.com/graphql")
+                            .json(&serde_json::json!({"query": "{ detections(first: 25) { nodes { id timestamp coords { lat lon } species { commonName scientificName } } } }"}))
+                            .send()
+                            .await
+                    };
+                    if let Ok(r) = bw_resp {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                bio_all.extend(research_beta::parse_birdweather_graphql_json(&txt));
+                            }
+                        }
+                    }
+                    if !bio_all.is_empty() {
+                        let cnt = bio_all.len();
+                        if let Ok(mut g) = state.lock() {
+                            g.bio_sightings = bio_all;
+                            g.biosphere_meta.mark_live("iNAT+GBIF+OBIS+BW");
+                        }
+                        health::record_ok_shared(&health_reg, "biosphere.observations", cnt, trp, None, Some(200), "OK");
+                    } else {
+                        if let Ok(mut g) = state.lock() { g.biosphere_meta.mark_net_error("Biosphere feeds unavailable"); }
+                        health::record_error_shared(&health_reg, "biosphere.observations", None, "Biosphere feeds unavailable", trp, true);
+                    }
+                }
+
+                cycle = cycle.wrapping_add(1);
+                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            }
+        });
+    }
+
     // Keep tokio runtime alive until superseded by a newer feed generation
     while is_active_gen(&gen_arc, my_gen) {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -4921,13 +5671,13 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
         );
     }
 
-    if let Some(r) = relay_url {
+    if let Some(ref r) = relay_url {
         // Poll local relay's live Blitzortung lightning buffer every 2s
         let state = state.clone();
         let gen_arc = gen_arc.clone();
+        let url = format!("{}/api/lightning/recent", r.trim_end_matches('/'));
         spawn_local(async move {
             let mut last_seen_id = 0u64;
-            let url = format!("{}/api/lightning/recent", r.trim_end_matches('/'));
             while is_active_gen(&gen_arc, my_gen) {
                 if let Ok(txt) = wasm_fetch_text(&url, &[]).await {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
@@ -5136,6 +5886,94 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                 }
                 cycle = cycle.wrapping_add(1);
                 gloo_timers::future::TimeoutFuture::new(120_000).await;
+            }
+        });
+    }
+
+    // 5d. WASM Phases 5–8 (via terra-relay when configured, plus CORS-friendly fallbacks)
+    {
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            let mut cycle: u64 = 0;
+            while is_active_gen(&gen_arc, my_gen) {
+                let now = Utc::now();
+                if let Some(ref rbase) = relay {
+                    let rb = rbase.trim_end_matches('/');
+                    let mut nodes = Vec::new();
+                    if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/energy/energinet"), &[]).await {
+                        nodes.extend(research_beta::parse_energinet_json(&txt, now));
+                        if let Ok(mut g) = state.lock() { g.energinet_meta.mark_live("ENERGINET-DK"); }
+                    }
+                    if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/energy/ukpn-faults"), &[]).await {
+                        nodes.extend(research_beta::parse_ukpn_faults_json(&txt, now));
+                        if let Ok(mut g) = state.lock() { g.ukpn_meta.mark_live("UKPN-LIVE"); }
+                    }
+                    if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/energy/entsog"), &[]).await {
+                        nodes.extend(research_beta::parse_entsog_json(&txt, now));
+                        if let Ok(mut g) = state.lock() { g.entsog_meta.mark_live("ENTSOG-GAS"); }
+                    }
+                    if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/intel/ripe-ris"), &[]).await {
+                        nodes.extend(research_beta::parse_ripe_ris_summary_json(&txt, now));
+                        if let Ok(mut g) = state.lock() { g.ripe_ris_meta.mark_live("RIPE-RIS-RELAY"); }
+                    }
+                    if !nodes.is_empty() {
+                        if let Ok(mut g) = state.lock() { g.grid_nodes = nodes; }
+                    }
+                    if cycle % 3 == 0 {
+                        let mut ds = Vec::new();
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/space/jpl-fireballs"), &[]).await {
+                            ds.extend(research_beta::parse_jpl_fireballs_json(&txt));
+                            if let Ok(mut g) = state.lock() { g.fireball_meta.mark_live("NASA-JPL-CNEOS"); }
+                        }
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/space/jpl-sentry"), &[]).await {
+                            ds.extend(research_beta::parse_jpl_sentry_json(&txt));
+                            if let Ok(mut g) = state.lock() { g.sentry_meta.mark_live("NASA-JPL-SENTRY"); }
+                        }
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/space/gracedb"), &[]).await {
+                            ds.extend(research_beta::parse_gracedb_json(&txt));
+                            if let Ok(mut g) = state.lock() { g.gw_meta.mark_live("LVK-GRACEDB"); }
+                        }
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/space/fink"), &[]).await {
+                            ds.extend(research_beta::parse_fink_json(&txt));
+                            if let Ok(mut g) = state.lock() { g.fink_meta.mark_live("FINK-ZTF"); }
+                        }
+                        if !ds.is_empty() {
+                            if let Ok(mut g) = state.lock() { g.deep_space_events = ds; }
+                        }
+                        let mut hum = Vec::new();
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/humanitarian/ifrc"), &[]).await {
+                            hum.extend(research_beta::parse_ifrc_go_json(&txt));
+                            if let Ok(mut g) = state.lock() { g.ifrc_meta.mark_live("IFRC-GO-V2"); }
+                        }
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/humanitarian/who-don"), &[]).await {
+                            hum.extend(research_beta::parse_who_don_json(&txt));
+                            if let Ok(mut g) = state.lock() { g.who_meta.mark_live("WHO-DON"); }
+                        }
+                        if !hum.is_empty() {
+                            if let Ok(mut g) = state.lock() { g.humanitarian_alerts = hum; }
+                        }
+                        let mut bio = Vec::new();
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/bio/inaturalist"), &[]).await {
+                            bio.extend(research_beta::parse_inaturalist_json(&txt));
+                        }
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/bio/gbif"), &[]).await {
+                            bio.extend(research_beta::parse_gbif_json(&txt));
+                        }
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/bio/obis"), &[]).await {
+                            bio.extend(research_beta::parse_obis_json(&txt));
+                        }
+                        if !bio.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                g.bio_sightings = bio;
+                                g.biosphere_meta.mark_live("iNAT+GBIF+OBIS");
+                            }
+                        }
+                    }
+                }
+                cycle = cycle.wrapping_add(1);
+                gloo_timers::future::TimeoutFuture::new(300_000).await;
             }
         });
     }

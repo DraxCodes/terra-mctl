@@ -2373,6 +2373,61 @@ fn draw_selected_target_callout<F>(
                 Some(format!("{:.0} m³/s ({:.2}×)", rf.discharge_m3s, rf.ratio)),
             )
         }
+        SelectedTarget::GridNode(id) => {
+            let Some(gn) = telemetry.grid_nodes.iter().find(|n| &n.id == id) else {
+                return;
+            };
+            (
+                9.0_f32,
+                if gn.severity_norm > 0.65 { pal.err } else { pal.accent_bright },
+                format!("{} // {}", gn.kind.label(), truncate_label(&gn.title, 18)),
+                Some(truncate_label(&gn.metric_primary, 28)),
+            )
+        }
+        SelectedTarget::DeepSpaceEvent(id) => {
+            let Some(ds) = telemetry.deep_space_events.iter().find(|e| &e.id == id) else {
+                return;
+            };
+            (
+                9.0_f32,
+                pal.accent_bright,
+                format!("{} // {}", ds.kind.label(), truncate_label(&ds.name, 16)),
+                Some(format!("{} · {}", ds.status_badge, truncate_label(&ds.energy_or_metric, 20))),
+            )
+        }
+        SelectedTarget::Humanitarian(id) => {
+            let Some(hu) = telemetry.humanitarian_alerts.iter().find(|h| &h.id == id) else {
+                return;
+            };
+            (
+                9.0_f32,
+                pal.warn,
+                format!("{} // {}", hu.source_kind, truncate_label(&hu.country, 16)),
+                Some(truncate_label(&hu.title, 28)),
+            )
+        }
+        SelectedTarget::GroundActivity(id) => {
+            let Some(ga) = telemetry.ground_activities.iter().find(|a| &a.id == id) else {
+                return;
+            };
+            (
+                8.5_f32,
+                pal.info,
+                format!("{} // {}", ga.kind.label(), truncate_label(&ga.title, 18)),
+                Some(truncate_label(&ga.metric, 26)),
+            )
+        }
+        SelectedTarget::BioSighting(id) => {
+            let Some(bs) = telemetry.bio_sightings.iter().find(|b| &b.id == id) else {
+                return;
+            };
+            (
+                8.0_f32,
+                pal.ok,
+                format!("BIO // {}", truncate_label(&bs.common_name, 18)),
+                Some(format!("{} · {}", bs.source, bs.observed_on)),
+            )
+        }
     };
 
     draw_tactical_callout(

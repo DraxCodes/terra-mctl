@@ -3380,6 +3380,81 @@ impl PlanetRenderer {
             }
         }
 
+        // 2l-d. Phases 5–8: Grid/Gas/BGP, Deep Space, Humanitarian, Ground Mobility & Biosphere
+        if config.layers.grid_monitors {
+            for gn in &telemetry.grid_nodes {
+                let pg = geodetic_to_world_vec3(gn.lat_deg, gn.lon_deg, 4_650.0);
+                let pf = geodetic_to_flat_vec2(gn.lat_deg, gn.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: (7.5 + gn.severity_norm * 2.5).clamp(7.2, 10.5),
+                    kind: 41,
+                    param1: gn.kind.shader_sub(),
+                });
+            }
+        }
+        if config.layers.deep_space_events {
+            for ds in &telemetry.deep_space_events {
+                let pg = geodetic_to_world_vec3(ds.lat_deg, ds.lon_deg, 5_350.0);
+                let pf = geodetic_to_flat_vec2(ds.lat_deg, ds.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 8.8,
+                    kind: 42,
+                    param1: ds.kind.shader_sub(),
+                });
+            }
+        }
+        if config.layers.humanitarian_events {
+            for hu in &telemetry.humanitarian_alerts {
+                let pg = geodetic_to_world_vec3(hu.lat_deg, hu.lon_deg, 4_950.0);
+                let pf = geodetic_to_flat_vec2(hu.lat_deg, hu.lon_deg);
+                let is_who = hu.source_kind.contains("WHO");
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 8.8,
+                    kind: 43,
+                    param1: if is_who { 1.0 } else { 0.0 },
+                });
+            }
+        }
+        if config.layers.ground_mobility {
+            let sz = (5.8_f32 + (1.0_f32 - zoom) * 2.2_f32).clamp(5.2_f32, 9.0_f32);
+            for ga in &telemetry.ground_activities {
+                let pg = geodetic_to_world_vec3(ga.lat_deg, ga.lon_deg, 4_350.0);
+                let pf = geodetic_to_flat_vec2(ga.lat_deg, ga.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: sz,
+                    kind: 44,
+                    param1: ga.kind.shader_sub(),
+                });
+            }
+        }
+        if config.layers.biodiversity {
+            let sz = (5.6_f32 + (1.0_f32 - zoom) * 2.0_f32).clamp(5.0_f32, 8.6_f32);
+            for bs in &telemetry.bio_sightings {
+                let pg = geodetic_to_world_vec3(bs.lat_deg, bs.lon_deg, 4_200.0);
+                let pf = geodetic_to_flat_vec2(bs.lat_deg, bs.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: sz,
+                    kind: 44,
+                    param1: 3.0,
+                });
+            }
+        }
+
         // 2m. Selected target corner brackets (always drawn on top — suppressed for active Cockpit/Chase plane!)
         if let Some(sel) = &telemetry.selected {
             let hide_followed = matches!(
@@ -3940,6 +4015,46 @@ pub fn resolve_selected_pos(
                 (
                     geodetic_to_world_vec3(f.lat_deg, f.lon_deg, 4_550.0),
                     geodetic_to_flat_vec2(f.lat_deg, f.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::GridNode(id) => {
+            telemetry.grid_nodes.iter().find(|n| n.id == *id).map(|n| {
+                (
+                    geodetic_to_world_vec3(n.lat_deg, n.lon_deg, 4_650.0),
+                    geodetic_to_flat_vec2(n.lat_deg, n.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::DeepSpaceEvent(id) => {
+            telemetry.deep_space_events.iter().find(|e| e.id == *id).map(|e| {
+                (
+                    geodetic_to_world_vec3(e.lat_deg, e.lon_deg, 5_350.0),
+                    geodetic_to_flat_vec2(e.lat_deg, e.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::Humanitarian(id) => {
+            telemetry.humanitarian_alerts.iter().find(|h| h.id == *id).map(|h| {
+                (
+                    geodetic_to_world_vec3(h.lat_deg, h.lon_deg, 4_950.0),
+                    geodetic_to_flat_vec2(h.lat_deg, h.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::GroundActivity(id) => {
+            telemetry.ground_activities.iter().find(|a| a.id == *id).map(|a| {
+                (
+                    geodetic_to_world_vec3(a.lat_deg, a.lon_deg, 4_350.0),
+                    geodetic_to_flat_vec2(a.lat_deg, a.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::BioSighting(id) => {
+            telemetry.bio_sightings.iter().find(|b| b.id == *id).map(|b| {
+                (
+                    geodetic_to_world_vec3(b.lat_deg, b.lon_deg, 4_200.0),
+                    geodetic_to_flat_vec2(b.lat_deg, b.lon_deg),
                 )
             })
         }

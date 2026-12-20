@@ -517,6 +517,67 @@ pub fn resolve_nadir_target(
                 is_moving: false,
             })
         }
+        SelectedTarget::GridNode(id) => {
+            let gn = telemetry.grid_nodes.iter().find(|n| &n.id == id)?;
+            Some(NadirTargetInfo {
+                lat_deg: gn.lat_deg,
+                lon_deg: gn.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                base_swath_km: 12.0,
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
+        SelectedTarget::DeepSpaceEvent(id) => {
+            let ds = telemetry.deep_space_events.iter().find(|e| &e.id == id)?;
+            Some(NadirTargetInfo {
+                lat_deg: ds.lat_deg,
+                lon_deg: ds.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                base_swath_km: 80.0,
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
+        SelectedTarget::Humanitarian(id) => {
+            let hu = telemetry.humanitarian_alerts.iter().find(|h| &h.id == id)?;
+            Some(NadirTargetInfo {
+                lat_deg: hu.lat_deg,
+                lon_deg: hu.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                base_swath_km: if hu.is_country_centroid { 160.0 } else { 24.0 },
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
+        SelectedTarget::GroundActivity(id) => {
+            let ga = telemetry.ground_activities.iter().find(|a| &a.id == id)?;
+            Some(NadirTargetInfo {
+                lat_deg: ga.lat_deg,
+                lon_deg: ga.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                base_swath_km: 1.8,
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
+        SelectedTarget::BioSighting(id) => {
+            let bs = telemetry.bio_sightings.iter().find(|b| &b.id == id)?;
+            Some(NadirTargetInfo {
+                lat_deg: bs.lat_deg,
+                lon_deg: bs.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                // Keep wide swath when coordinates are obscured for threatened species!
+                base_swath_km: if bs.obscured { 45.0 } else { 3.5 },
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
     }
 }
 

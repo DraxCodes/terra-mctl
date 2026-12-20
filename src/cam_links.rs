@@ -197,6 +197,32 @@ fn selection_position(telemetry: &TelemetryState, geo: &GeoDataset) -> Option<(P
             .iter()
             .find(|f| &f.id == id)
             .map(|f| ((f.lat_deg, f.lon_deg), HAZARD)),
+        GridNode(id) => telemetry
+            .grid_nodes
+            .iter()
+            .find(|n| &n.id == id)
+            .map(|n| ((n.lat_deg, n.lon_deg), LOCAL)),
+        DeepSpaceEvent(id) => telemetry
+            .deep_space_events
+            .iter()
+            .find(|e| &e.id == id)
+            .map(|e| ((e.lat_deg, e.lon_deg), CITY)),
+        Humanitarian(id) => telemetry
+            .humanitarian_alerts
+            .iter()
+            .find(|h| &h.id == id)
+            .map(|h| ((h.lat_deg, h.lon_deg), HAZARD)),
+        GroundActivity(id) => telemetry
+            .ground_activities
+            .iter()
+            .find(|a| &a.id == id)
+            .map(|a| ((a.lat_deg, a.lon_deg), LOCAL)),
+        BioSighting(id) => telemetry
+            .bio_sightings
+            .iter()
+            .find(|b| &b.id == id)
+            .filter(|b| !b.obscured)
+            .map(|b| ((b.lat_deg, b.lon_deg), LOCAL)),
         WeatherPoint => telemetry
             .selected_weather
             .as_ref()

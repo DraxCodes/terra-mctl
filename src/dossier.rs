@@ -1758,6 +1758,43 @@ fn dossier_header_info(
                 ("RIVER GAUGE", id.clone(), "OFFLINE".into(), pal.text_dim)
             }
         }
+        SelectedTarget::GridNode(id) => {
+            if let Some(gn) = telemetry.grid_nodes.iter().find(|n| &n.id == id) {
+                let col = if gn.severity_norm > 0.65 { pal.err } else if gn.severity_norm > 0.35 { pal.warn } else { pal.ok };
+                (gn.kind.label(), gn.title.clone(), gn.region.clone(), col)
+            } else {
+                ("GRID / NET NODE", id.clone(), "OFFLINE".into(), pal.text_dim)
+            }
+        }
+        SelectedTarget::DeepSpaceEvent(id) => {
+            if let Some(ds) = telemetry.deep_space_events.iter().find(|e| &e.id == id) {
+                let col = if ds.status_badge == "RETRACTED" { pal.text_dim } else { pal.accent_bright };
+                (ds.kind.label(), ds.name.clone(), ds.status_badge.clone(), col)
+            } else {
+                ("DEEP SPACE EVENT", id.clone(), "CATALOG".into(), pal.text_dim)
+            }
+        }
+        SelectedTarget::Humanitarian(id) => {
+            if let Some(hu) = telemetry.humanitarian_alerts.iter().find(|h| &h.id == id) {
+                ("HUMANITARIAN / HEALTH", hu.title.clone(), hu.source_kind.clone(), pal.warn)
+            } else {
+                ("HUMANITARIAN", id.clone(), "ACTIVE".into(), pal.text_dim)
+            }
+        }
+        SelectedTarget::GroundActivity(id) => {
+            if let Some(ga) = telemetry.ground_activities.iter().find(|a| &a.id == id) {
+                (ga.kind.label(), ga.title.clone(), if ga.is_delayed { "DELAYED".into() } else { "REPORTED".into() }, pal.info)
+            } else {
+                ("GROUND ACTIVITY", id.clone(), "OFFLINE".into(), pal.text_dim)
+            }
+        }
+        SelectedTarget::BioSighting(id) => {
+            if let Some(bs) = telemetry.bio_sightings.iter().find(|b| &b.id == id) {
+                ("BIOSPHERE OBSERVATION", format!("{} ({})", bs.common_name, bs.species_name), bs.source.clone(), pal.ok)
+            } else {
+                ("BIOSPHERE", id.clone(), "RECORDED".into(), pal.text_dim)
+            }
+        }
         _ => ("TARGET DOSSIER", format!("{sel:?}"), "ACTIVE".into(), pal.accent),
     }
 }
@@ -1999,6 +2036,85 @@ fn draw_dossier_specs_column(
                         dossier_kv(ui, "FLOW RATIO", &format!("{:.2}× normal", rf.ratio), if rf.ratio >= 1.5 { pal.warn } else { pal.ok }, pal);
                         dossier_kv(ui, "DATE", &rf.obs_date, pal.text_dim, pal);
                         dossier_kv(ui, "ATTRIBUTION", &rf.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::GridNode(id) => {
+                    if let Some(gn) = telemetry.grid_nodes.iter().find(|n| &n.id == id) {
+                        dossier_kv(ui, "TYPE", gn.kind.label(), pal.accent_bright, pal);
+                        dossier_kv(ui, "REGION", &gn.region, pal.info, pal);
+                        dossier_kv(ui, "PRIMARY METRIC", &gn.metric_primary, pal.ok, pal);
+                        if !gn.metric_secondary.is_empty() {
+                            dossier_kv(ui, "DETAIL", &gn.metric_secondary, pal.text, pal);
+                        }
+                        dossier_kv(ui, "SCOPE / CAVEAT", &gn.caveat, pal.warn, pal);
+                        dossier_kv(ui, "UPDATED", &gn.observed_at.format("%Y-%m-%d %H:%M UTC").to_string(), pal.text_dim, pal);
+                        dossier_kv(ui, "ATTRIBUTION", &gn.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::DeepSpaceEvent(id) => {
+                    if let Some(ds) = telemetry.deep_space_events.iter().find(|e| &e.id == id) {
+                        dossier_kv(ui, "CLASS", ds.kind.label(), pal.accent_bright, pal);
+                        dossier_kv(ui, "STATUS", &ds.status_badge, pal.warn, pal);
+                        dossier_kv(ui, "METRIC", &ds.energy_or_metric, pal.ok, pal);
+                        dossier_kv(ui, "SUMMARY", &ds.summary, pal.text, pal);
+                        if !ds.detail.is_empty() {
+                            dossier_kv(ui, "DETAIL", &ds.detail, pal.info, pal);
+                        }
+                        dossier_kv(ui, "CATALOGUE DATE", &ds.catalogue_date, pal.text_dim, pal);
+                        dossier_kv(ui, "ATTRIBUTION", &ds.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::Humanitarian(id) => {
+                    if let Some(hu) = telemetry.humanitarian_alerts.iter().find(|h| &h.id == id) {
+                        dossier_kv(ui, "SOURCE", &hu.source_kind, pal.accent_bright, pal);
+                        dossier_kv(ui, "COUNTRY", &hu.country, pal.info, pal);
+                        dossier_kv(
+                            ui,
+                            "COORDINATE BASIS",
+                            if hu.is_country_centroid { "Country-level summary centroid" } else { "Reported event location" },
+                            pal.warn,
+                            pal,
+                        );
+                        dossier_kv(ui, "PUBLISHED", &hu.published_date, pal.text_dim, pal);
+                        if !hu.summary.is_empty() {
+                            dossier_kv(ui, "SUMMARY", &hu.summary, pal.text, pal);
+                        }
+                        if let Some(cref) = telemetry.country_refs.iter().find(|c| {
+                            !hu.country.is_empty() && (c.name.eq_ignore_ascii_case(&hu.country) || c.iso3.eq_ignore_ascii_case(&hu.country))
+                        }) {
+                            if let Some(disp) = cref.refugees_displaced {
+                                dossier_kv(ui, "UNHCR DISPLACED", &format!("{disp} ({})", cref.unhcr_year.unwrap_or(2024)), pal.warn, pal);
+                            }
+                            if let Some(gdp) = cref.gdp_usd_bn {
+                                dossier_kv(ui, "WORLD BANK GDP", &format!("${gdp:.1}B ({})", cref.wb_year.unwrap_or(2024)), pal.info, pal);
+                            }
+                        }
+                        dossier_kv(ui, "ATTRIBUTION", &hu.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::GroundActivity(id) => {
+                    if let Some(ga) = telemetry.ground_activities.iter().find(|a| &a.id == id) {
+                        dossier_kv(ui, "TYPE", ga.kind.label(), pal.accent_bright, pal);
+                        dossier_kv(ui, "LOCATION", &ga.subtitle, pal.info, pal);
+                        dossier_kv(ui, "READING", &ga.metric, pal.ok, pal);
+                        dossier_kv(ui, "TIMESTAMP", &ga.observed_at, if ga.is_delayed { pal.warn } else { pal.text_dim }, pal);
+                        dossier_kv(ui, "ATTRIBUTION", &ga.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::BioSighting(id) => {
+                    if let Some(bs) = telemetry.bio_sightings.iter().find(|b| &b.id == id) {
+                        dossier_kv(ui, "COMMON NAME", &bs.common_name, pal.accent_bright, pal);
+                        dossier_kv(ui, "SCIENTIFIC NAME", &bs.species_name, pal.info, pal);
+                        dossier_kv(ui, "OBSERVED", &bs.observed_on, pal.text, pal);
+                        dossier_kv(
+                            ui,
+                            "LOCATION PRECISION",
+                            if bs.obscured { "OBSCURED (sensitive species protection)" } else { "Reported coordinate" },
+                            if bs.obscured { pal.warn } else { pal.ok },
+                            pal,
+                        );
+                        dossier_kv(ui, "LICENCE", &bs.licence, pal.text_dim, pal);
+                        dossier_kv(ui, "ATTRIBUTION", &bs.attribution, pal.text_dim, pal);
                     }
                 }
                 _ => {

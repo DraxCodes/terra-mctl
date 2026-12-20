@@ -523,6 +523,234 @@ impl HealthViewData {
                 6 * 3600,
                 config.openaq_api_key.is_none(),
             ),
+            // PHASE 5: REGIONAL ENERGY GRIDS, GAS & BGP ROUTING
+            make_row(
+                "energy.energinet",
+                "Energinet Denmark Grid",
+                EndpointDomain::InfraEnergy,
+                &telemetry.energinet_meta,
+                telemetry
+                    .grid_nodes
+                    .iter()
+                    .filter(|n| n.kind == crate::feeds::research_beta::GridNodeKind::EnerginetDk)
+                    .count(),
+                1800,
+                false,
+            ),
+            make_row(
+                "energy.ukpn",
+                "UK Power Networks Faults",
+                EndpointDomain::InfraEnergy,
+                &telemetry.ukpn_meta,
+                telemetry
+                    .grid_nodes
+                    .iter()
+                    .filter(|n| n.kind == crate::feeds::research_beta::GridNodeKind::UkpnFault)
+                    .count(),
+                1800,
+                false,
+            ),
+            make_row(
+                "energy.entsog",
+                "ENTSOG EU Gas Flows",
+                EndpointDomain::InfraEnergy,
+                &telemetry.entsog_meta,
+                telemetry
+                    .grid_nodes
+                    .iter()
+                    .filter(|n| n.kind == crate::feeds::research_beta::GridNodeKind::EntsogGas)
+                    .count(),
+                7200,
+                false,
+            ),
+            make_row(
+                "intel.ripe_ris",
+                "RIPE RIS Live BGP Churn",
+                EndpointDomain::InfraEnergy,
+                &telemetry.ripe_ris_meta,
+                telemetry
+                    .grid_nodes
+                    .iter()
+                    .filter(|n| n.kind == crate::feeds::research_beta::GridNodeKind::RipeRisBgp)
+                    .count(),
+                1800,
+                !relay_enabled,
+            ),
+            // PHASE 6: DEEP SPACE, FIREBALLS & MULTI-MESSENGER ASTRONOMY
+            make_row(
+                "space.jpl_fireballs",
+                "NASA/JPL Bolide Fireballs",
+                EndpointDomain::Space,
+                &telemetry.fireball_meta,
+                telemetry
+                    .deep_space_events
+                    .iter()
+                    .filter(|e| e.kind == crate::feeds::research_beta::DeepSpaceKind::JplFireball)
+                    .count(),
+                86400,
+                false,
+            ),
+            make_row(
+                "space.jpl_sentry",
+                "NASA/JPL Sentry Impact Risk",
+                EndpointDomain::Space,
+                &telemetry.sentry_meta,
+                telemetry
+                    .deep_space_events
+                    .iter()
+                    .filter(|e| e.kind == crate::feeds::research_beta::DeepSpaceKind::JplSentry)
+                    .count(),
+                172800,
+                false,
+            ),
+            make_row(
+                "space.gracedb_gwosc",
+                "LIGO/Virgo GraceDB & GWOSC",
+                EndpointDomain::Space,
+                &telemetry.gw_meta,
+                telemetry
+                    .deep_space_events
+                    .iter()
+                    .filter(|e| e.kind == crate::feeds::research_beta::DeepSpaceKind::GravitationalWave)
+                    .count(),
+                14400,
+                false,
+            ),
+            make_row(
+                "space.fink",
+                "Fink Optical Transients",
+                EndpointDomain::Space,
+                &telemetry.fink_meta,
+                telemetry
+                    .deep_space_events
+                    .iter()
+                    .filter(|e| e.kind == crate::feeds::research_beta::DeepSpaceKind::FinkTransient)
+                    .count(),
+                14400,
+                false,
+            ),
+            // PHASE 7: CLIMATE BASELINES, HUMANITARIAN & DEMOGRAPHICS
+            make_row(
+                "climate.nsidc_noaa",
+                "NSIDC Sea Ice & NOAA GML",
+                EndpointDomain::Weather,
+                &telemetry.climate_meta,
+                usize::from(telemetry.climate_baseline.arctic_ice_mkm2.is_some())
+                    + usize::from(telemetry.climate_baseline.antarctic_ice_mkm2.is_some())
+                    + usize::from(telemetry.climate_baseline.co2_ppm.is_some())
+                    + usize::from(telemetry.climate_baseline.ch4_ppb.is_some()),
+                172800,
+                false,
+            ),
+            make_row(
+                "hazards.ifrc_go",
+                "IFRC GO Emergencies",
+                EndpointDomain::HazardsNews,
+                &telemetry.ifrc_meta,
+                telemetry
+                    .humanitarian_alerts
+                    .iter()
+                    .filter(|h| h.source_kind.contains("IFRC"))
+                    .count(),
+                14400,
+                false,
+            ),
+            make_row(
+                "hazards.who_don",
+                "WHO Disease Outbreak News",
+                EndpointDomain::HazardsNews,
+                &telemetry.who_meta,
+                telemetry
+                    .humanitarian_alerts
+                    .iter()
+                    .filter(|h| h.source_kind.contains("WHO"))
+                    .count(),
+                14400,
+                false,
+            ),
+            make_row(
+                "intel.unhcr_worldbank",
+                "UNHCR & World Bank Context",
+                EndpointDomain::HazardsNews,
+                &telemetry.unhcr_wb_meta,
+                telemetry.country_refs.len(),
+                259200,
+                false,
+            ),
+            // PHASE 8: BORDERS, GBFS, FUEL/EV, CITY ACTIVITY & BIOSPHERE
+            make_row(
+                "mobility.cbp_borders",
+                "US CBP Border Wait Times",
+                EndpointDomain::InfraEnergy,
+                &telemetry.cbp_meta,
+                telemetry
+                    .ground_activities
+                    .iter()
+                    .filter(|a| a.kind == crate::feeds::research_beta::GroundActivityKind::CbpBorder)
+                    .count(),
+                3600,
+                false,
+            ),
+            make_row(
+                "mobility.gbfs",
+                "GBFS Shared Mobility",
+                EndpointDomain::InfraEnergy,
+                &telemetry.gbfs_meta,
+                telemetry
+                    .ground_activities
+                    .iter()
+                    .filter(|a| a.kind == crate::feeds::research_beta::GroundActivityKind::GbfsHub)
+                    .count(),
+                259200,
+                false,
+            ),
+            make_row(
+                "mobility.fuel_ev",
+                "FR Live Fuel & NL EV",
+                EndpointDomain::InfraEnergy,
+                &telemetry.fuel_ev_meta,
+                telemetry
+                    .ground_activities
+                    .iter()
+                    .filter(|a| {
+                        matches!(
+                            a.kind,
+                            crate::feeds::research_beta::GroundActivityKind::FrenchFuel
+                                | crate::feeds::research_beta::GroundActivityKind::NdwEv
+                        )
+                    })
+                    .count(),
+                7200,
+                false,
+            ),
+            make_row(
+                "mobility.city_activity",
+                "Seattle 911 & Melbourne Ped",
+                EndpointDomain::HazardsNews,
+                &telemetry.city_activity_meta,
+                telemetry
+                    .ground_activities
+                    .iter()
+                    .filter(|a| {
+                        matches!(
+                            a.kind,
+                            crate::feeds::research_beta::GroundActivityKind::SeattleFire
+                                | crate::feeds::research_beta::GroundActivityKind::MelbournePed
+                        )
+                    })
+                    .count(),
+                3600,
+                false,
+            ),
+            make_row(
+                "biosphere.observations",
+                "Biosphere (iNat/GBIF/OBIS/BW)",
+                EndpointDomain::Weather,
+                &telemetry.biosphere_meta,
+                telemetry.bio_sightings.len(),
+                7200,
+                false,
+            ),
         ];
 
         if config.world_cams {
@@ -815,6 +1043,16 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
 pub(crate) fn format_t3_fix_line(row: &EndpointHealthRow) -> String {
     let src = redact_secrets(&row.source).replace('"', "'");
     let err = redact_secrets(&row.root_cause_plain()).replace('"', "'");
+    if let Some(spec) = crate::feeds::health::ENDPOINT_SPECS
+        .iter()
+        .find(|s| s.id == row.id)
+    {
+        let route = spec.relay_route.unwrap_or("direct");
+        return format!(
+            "T3 FIX [{}] route={} upstream={} source={} error=\"{}\" transport={} owner={} client={} task=\"Reproduce, fix or replace this endpoint; preserve fallback; add parser/route test.\"",
+            row.id, route, spec.upstream_host, src, err, row.transport, spec.owner_backend, spec.owner_client
+        );
+    }
     format!(
         "T3 FIX [{}] source={} error=\"{}\" transport={} client=src/feeds/mod.rs task=\"Reproduce, fix or replace this endpoint; preserve fallback; add parser/route test.\"",
         row.id, src, err, row.transport

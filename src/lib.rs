@@ -414,6 +414,31 @@ impl TerraApp {
                     self.camera.fly_to(f.lat_deg, f.lon_deg, 0.0, 380.0);
                 }
             }
+            SelectedTarget::GridNode(id) => {
+                if let Some(n) = tele.grid_nodes.iter().find(|n| n.id == *id) {
+                    self.camera.fly_to(n.lat_deg, n.lon_deg, 0.0, 260.0);
+                }
+            }
+            SelectedTarget::DeepSpaceEvent(id) => {
+                if let Some(e) = tele.deep_space_events.iter().find(|e| e.id == *id) {
+                    self.camera.fly_to(e.lat_deg, e.lon_deg, 0.0, 2_400.0);
+                }
+            }
+            SelectedTarget::Humanitarian(id) => {
+                if let Some(h) = tele.humanitarian_alerts.iter().find(|h| h.id == *id) {
+                    self.camera.fly_to(h.lat_deg, h.lon_deg, 0.0, 1_400.0);
+                }
+            }
+            SelectedTarget::GroundActivity(id) => {
+                if let Some(a) = tele.ground_activities.iter().find(|a| a.id == *id) {
+                    self.camera.fly_to(a.lat_deg, a.lon_deg, 0.0, 65.0);
+                }
+            }
+            SelectedTarget::BioSighting(id) => {
+                if let Some(b) = tele.bio_sightings.iter().find(|b| b.id == *id) {
+                    self.camera.fly_to(b.lat_deg, b.lon_deg, 0.0, 120.0);
+                }
+            }
         }
     }
 
@@ -790,6 +815,71 @@ impl TerraApp {
                     if d < best_dist {
                         best_dist = d;
                         best_target = Some(SelectedTarget::RiverFlood(rf.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.grid_monitors {
+            for gn in &tele.grid_nodes {
+                let g = geodetic_to_world_vec3(gn.lat_deg, gn.lon_deg, 4_650.0);
+                let f = geodetic_to_flat_vec2(gn.lat_deg, gn.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::GridNode(gn.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.deep_space_events {
+            for ds in &tele.deep_space_events {
+                let g = geodetic_to_world_vec3(ds.lat_deg, ds.lon_deg, 5_350.0);
+                let f = geodetic_to_flat_vec2(ds.lat_deg, ds.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::DeepSpaceEvent(ds.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.humanitarian_events {
+            for hu in &tele.humanitarian_alerts {
+                let g = geodetic_to_world_vec3(hu.lat_deg, hu.lon_deg, 4_950.0);
+                let f = geodetic_to_flat_vec2(hu.lat_deg, hu.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Humanitarian(hu.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.ground_mobility {
+            for ga in &tele.ground_activities {
+                let g = geodetic_to_world_vec3(ga.lat_deg, ga.lon_deg, 4_350.0);
+                let f = geodetic_to_flat_vec2(ga.lat_deg, ga.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::GroundActivity(ga.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.biodiversity {
+            for bs in &tele.bio_sightings {
+                let g = geodetic_to_world_vec3(bs.lat_deg, bs.lon_deg, 4_200.0);
+                let f = geodetic_to_flat_vec2(bs.lat_deg, bs.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::BioSighting(bs.id.clone()));
                     }
                 }
             }
