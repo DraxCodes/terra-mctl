@@ -22,7 +22,7 @@ struct Cli {
     #[arg(long)]
     camera_view: Option<String>,
 
-    /// Layer preset: all | weather | storms | aviation | maritime | defense | orbital | energy | finance | infra | seismic | clean
+    /// Layer preset: all | weather | storms | aviation | maritime | defense | orbital | energy | finance | infra | seismic | clean | news
     #[arg(long)]
     preset: Option<String>,
 

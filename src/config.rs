@@ -209,10 +209,11 @@ pub enum LayerPreset {
     Infrastructure,
     Seismic,
     MinimalGeo,
+    News,
 }
 
 impl LayerPreset {
-    pub const ALL: [LayerPreset; 12] = [
+    pub const ALL: [LayerPreset; 13] = [
         LayerPreset::AllLive,
         LayerPreset::Weather,
         LayerPreset::StormWatch,
@@ -225,6 +226,7 @@ impl LayerPreset {
         LayerPreset::Infrastructure,
         LayerPreset::Seismic,
         LayerPreset::MinimalGeo,
+        LayerPreset::News,
     ];
 
     pub fn label(self) -> &'static str {
@@ -241,6 +243,7 @@ impl LayerPreset {
             Self::Infrastructure => "INFRA",
             Self::Seismic => "SEISMIC",
             Self::MinimalGeo => "CLEAN",
+            Self::News => "WORLD NEWS",
         }
     }
 
@@ -265,6 +268,7 @@ impl LayerPreset {
             "11" | "clean" | "minimal" | "minimal-geo" | "minimal_geo" | "minimalgeo" => {
                 Some(Self::MinimalGeo)
             }
+            "12" | "news" | "world-news" | "world_news" | "briefing" | "press" => Some(Self::News),
             _ => None,
         }
     }
@@ -308,6 +312,9 @@ pub struct LayerConfig {
     pub ocean_gliders: bool,
     // Weather & Seismic
     pub earthquakes: bool,
+    /// Minimum earthquake magnitude filter (0.0 = all quakes; News preset uses 4.5 for major events)
+    #[serde(default)]
+    pub quake_min_mag: f32,
     pub lightning: bool,
     pub severe_weather: bool,
     pub weather_stations: bool,
@@ -371,6 +378,7 @@ impl Default for LayerConfig {
             argo_floats: true,
             ocean_gliders: true,
             earthquakes: true,
+            quake_min_mag: 0.0,
             lightning: true,
             severe_weather: true,
             weather_stations: true,
@@ -435,6 +443,7 @@ impl LayerConfig {
             argo_floats: false,
             ocean_gliders: false,
             earthquakes: false,
+            quake_min_mag: 0.0,
             lightning: false,
             severe_weather: false,
             weather_stations: false,
@@ -572,6 +581,15 @@ impl LayerConfig {
                 self.map_labels = true;
             }
             LayerPreset::MinimalGeo => {}
+            LayerPreset::News => {
+                self.news_events = true;
+                self.disasters = true;
+                self.earthquakes = true;
+                self.quake_min_mag = 4.5;
+                self.conflicts = true;
+                self.internet_outages = true;
+                self.map_labels = true;
+            }
         }
     }
 
@@ -1146,8 +1164,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_twelve_presets_apply_cleanly_and_parse_from_names() {
-        assert_eq!(LayerPreset::ALL.len(), 12);
+    fn all_thirteen_presets_apply_cleanly_and_parse_from_names() {
+        assert_eq!(LayerPreset::ALL.len(), 13);
         for preset in LayerPreset::ALL {
             let mut cfg = LayerConfig::default();
             cfg.apply_preset(preset);
@@ -1155,14 +1173,17 @@ mod tests {
             match preset {
                 LayerPreset::AllLive => {
                     assert!(cfg.satellites && cfg.aircraft && cfg.ships && cfg.weather_radar && cfg.nuclear_reactors && cfg.financial_hubs);
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::Energy => {
                     assert!(cfg.nuclear_reactors && cfg.power_plants && cfg.radiation_monitors && cfg.weather_wind);
                     assert!(!cfg.aircraft && !cfg.ships);
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::Finance => {
                     assert!(cfg.financial_hubs && cfg.shipping_lanes && cfg.submarine_cables && cfg.datacenters);
                     assert!(!cfg.aircraft && !cfg.satellites);
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::Weather => {
                     assert!(
@@ -1182,6 +1203,7 @@ mod tests {
                             && !cfg.satellites
                             && !cfg.submarine_cables
                     );
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::StormWatch => {
                     assert!(
@@ -1193,6 +1215,7 @@ mod tests {
                             && cfg.dart_tsunami
                             && cfg.earthquakes
                     );
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::Aviation => {
                     assert!(
@@ -1204,6 +1227,7 @@ mod tests {
                             && cfg.gps_jamming
                     );
                     assert!(!cfg.ships && !cfg.satellites);
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::Maritime => {
                     assert!(
@@ -1219,6 +1243,7 @@ mod tests {
                             && cfg.weather_radar
                     );
                     assert!(!cfg.aircraft && !cfg.satellites);
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::Defense => {
                     assert!(
@@ -1234,10 +1259,12 @@ mod tests {
                             && cfg.internet_outages
                             && cfg.submarine_cables
                     );
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::Orbital => {
                     assert!(cfg.satellites && cfg.orbits && cfg.aurora && cfg.dsn_beams && cfg.launches);
                     assert!(!cfg.aircraft && !cfg.ships);
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::Infrastructure => {
                     assert!(
@@ -1248,13 +1275,63 @@ mod tests {
                             && cfg.shipping_lanes
                     );
                     assert!(!cfg.satellites && !cfg.aircraft);
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::Seismic => {
                     assert!(cfg.earthquakes && cfg.disasters && cfg.dart_tsunami && cfg.thermal_firms);
                     assert!(!cfg.aircraft && !cfg.ships);
+                    assert_eq!(cfg.quake_min_mag, 0.0);
                 }
                 LayerPreset::MinimalGeo => {
                     assert!(!cfg.satellites && !cfg.aircraft && !cfg.ships && !cfg.weather_radar);
+                    assert_eq!(cfg.quake_min_mag, 0.0);
+                }
+                LayerPreset::News => {
+                    assert!(
+                        cfg.news_events
+                            && cfg.disasters
+                            && cfg.earthquakes
+                            && cfg.conflicts
+                            && cfg.internet_outages
+                            && cfg.map_labels
+                    );
+                    assert!((cfg.quake_min_mag - 4.5).abs() < 1e-6);
+                    assert!(
+                        !cfg.severe_weather
+                            && !cfg.gps_jamming
+                            && !cfg.thermal_firms
+                            && !cfg.aircraft
+                            && !cfg.military_aircraft
+                            && !cfg.ships
+                            && !cfg.military_ships
+                            && !cfg.fishing_ships
+                            && !cfg.shipping_lanes
+                            && !cfg.satellites
+                            && !cfg.orbits
+                            && !cfg.aurora
+                            && !cfg.dsn_beams
+                            && !cfg.launches
+                            && !cfg.near_earth_objects
+                            && !cfg.weather_radar
+                            && !cfg.weather_clouds
+                            && !cfg.weather_fog
+                            && !cfg.weather_wind
+                            && !cfg.weather_badges
+                            && !cfg.weather_stations
+                            && !cfg.lightning
+                            && !cfg.ocean_buoys
+                            && !cfg.dart_tsunami
+                            && !cfg.argo_floats
+                            && !cfg.ocean_gliders
+                            && !cfg.submarine_cables
+                            && !cfg.landing_points
+                            && !cfg.datacenters
+                            && !cfg.nuclear_reactors
+                            && !cfg.power_plants
+                            && !cfg.radiation_monitors
+                            && !cfg.financial_hubs
+                            && !cfg.air_quality_stations
+                    );
                 }
             }
         }
@@ -1268,6 +1345,13 @@ mod tests {
         assert_eq!(LayerPreset::from_name("energy"), Some(LayerPreset::Energy));
         assert_eq!(LayerPreset::from_name("finance"), Some(LayerPreset::Finance));
         assert_eq!(LayerPreset::from_name("clean"), Some(LayerPreset::MinimalGeo));
+        assert_eq!(LayerPreset::from_name("news"), Some(LayerPreset::News));
+        assert_eq!(LayerPreset::from_name("12"), Some(LayerPreset::News));
+        assert_eq!(LayerPreset::from_name("world-news"), Some(LayerPreset::News));
+        assert_eq!(LayerPreset::from_name("world_news"), Some(LayerPreset::News));
+        assert_eq!(LayerPreset::from_name("briefing"), Some(LayerPreset::News));
+        assert_eq!(LayerPreset::from_name("press"), Some(LayerPreset::News));
+        assert_eq!(LayerPreset::News.label(), "WORLD NEWS");
     }
 
     #[test]
