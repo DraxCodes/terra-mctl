@@ -9,7 +9,6 @@
 //!   skyscrapers, AWOS, radiation sensors, NOAA ocean buoys & Argo profiling floats!
 
 mod aircraft;
-#[allow(dead_code)]
 mod airframe_def;
 mod buildings;
 pub mod geometry;
@@ -32,7 +31,6 @@ use crate::feeds::satellites::{SatelliteCategory, HUBBLE_NORAD_ID, ISS_NORAD_ID,
 use crate::feeds::ships::ShipCategory;
 use crate::hud::HudPalette;
 
-use self::mesh::MeshBuilder;
 pub use self::ships::get_ship_wireframe_for_vessel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -744,8 +742,9 @@ pub fn get_wireframe(kind: WireframeKind) -> Arc<WireframeModel> {
 }
 
 pub fn build_wireframe(kind: WireframeKind) -> WireframeModel {
-    // 1. Prefer closed-surface metre-scale `ModelGeometry` for ships, space, ocean science, buildings & nuclear
-    if let Some(geo) = ships::build_ship_geometry(kind)
+    // 1. Prefer closed-surface metre-scale `ModelGeometry` for aircraft, ships, space, ocean science, buildings & nuclear
+    if let Some(geo) = aircraft::build_aircraft_geometry(kind)
+        .or_else(|| ships::build_ship_geometry(kind))
         .or_else(|| space::build_space_geometry(kind))
         .or_else(|| buildings::build_building_geometry(kind))
     {
@@ -782,66 +781,21 @@ pub fn build_wireframe(kind: WireframeKind) -> WireframeModel {
         return Arc::new(buildings::build_power_plant_geometry(&dummy)).to_wireframe_model(true);
     }
 
-    // 3. Aircraft remain on MeshBuilder (Phase 3 owns aircraft upgrades)
-    let mut b = MeshBuilder::new();
-    let mut spin_axis: Option<(Vec3, Vec3)> = None;
-    let mut spin_vert_start = usize::MAX;
-    let mut spin_speed_rad = 0.0_f32;
-
-    let (designation, subtitle, dimensioned, scale_meters) =
-        if let Some((d, s, dim, sc, sp)) = aircraft::build_aircraft_model(kind, &mut b) {
-            if let Some(sp) = sp {
-                spin_axis = Some(sp.axis);
-                spin_vert_start = sp.vert_start;
-                spin_speed_rad = sp.speed_rad;
-            }
-            (d, s, dim, sc)
-        } else {
-            ("UNKNOWN", "GENERIC MODEL", false, 10.0)
-        };
-
-    // Precompute exact 3D bounding box center & half-extents for optimal aspect-aware CAD framing
-    let mut mn = [f32::INFINITY; 3];
-    let mut mx = [f32::NEG_INFINITY; 3];
-    for v in &b.verts {
-        for k in 0..3 {
-            mn[k] = mn[k].min(v[k]);
-            mx[k] = mx[k].max(v[k]);
-        }
-    }
-    let bounds_center = if mn[0].is_finite() {
-        [
-            (mn[0] + mx[0]) * 0.5,
-            (mn[1] + mx[1]) * 0.5,
-            (mn[2] + mx[2]) * 0.5,
-        ]
-    } else {
-        [0.0; 3]
-    };
-    let bounds_half = if mn[0].is_finite() {
-        [
-            ((mx[0] - mn[0]) * 0.5).max(0.05),
-            ((mx[1] - mn[1]) * 0.5).max(0.05),
-            ((mx[2] - mn[2]) * 0.5).max(0.05),
-        ]
-    } else {
-        [0.5; 3]
-    };
-
+    // 3. Fallback for any unrecognized kind
     WireframeModel {
-        designation: designation.to_string(),
-        subtitle: subtitle.to_string(),
-        dimensioned,
-        scale_meters,
-        verts: b.verts,
-        edges: b.edges,
-        bounds_center,
-        bounds_half,
-        spin_axis,
-        spin_vert_start,
-        spin_speed_rad,
+        designation: "UNKNOWN".to_string(),
+        subtitle: "GENERIC MODEL".to_string(),
+        dimensioned: false,
+        scale_meters: 10.0,
+        verts: Vec::new(),
+        edges: Vec::new(),
+        bounds_center: [0.0; 3],
+        bounds_half: [0.5; 3],
+        spin_axis: None,
+        spin_vert_start: usize::MAX,
+        spin_speed_rad: 0.0,
         surface_geo: None,
-        provenance_label: if dimensioned { "DIMENSIONED" } else { "TYPE REP" },
+        provenance_label: "TYPE REP",
     }
 }
 
@@ -1353,28 +1307,36 @@ mod tests {
     #[test]
     fn all_real_world_wireframe_models_generate_valid_geometry() {
         let all_kinds = [
-            // 24 Aircraft
+            // 32 Aircraft
             WireframeKind::Boeing737,
             WireframeKind::AirbusA320,
             WireframeKind::Boeing747,
             WireframeKind::Boeing757,
+            WireframeKind::Boeing767,
             WireframeKind::Boeing777,
             WireframeKind::Boeing787,
             WireframeKind::AirbusA330,
+            WireframeKind::AirbusA340,
             WireframeKind::AirbusA350,
             WireframeKind::AirbusA380,
             WireframeKind::RegionalJet,
+            WireframeKind::RegionalJetAft,
             WireframeKind::BusinessJet,
             WireframeKind::TurbopropRegional,
             WireframeKind::GeneralAviationProp,
             WireframeKind::FighterF35,
+            WireframeKind::FighterF22,
             WireframeKind::FighterF16,
             WireframeKind::FighterF15,
+            WireframeKind::FighterF18,
             WireframeKind::FighterTyphoon,
             WireframeKind::MilitaryAwacs,
+            WireframeKind::MilitaryAwacsWedgetail,
             WireframeKind::MilitaryBomberB2,
             WireframeKind::MilitaryUavReaper,
+            WireframeKind::MilitaryUavGlobalHawk,
             WireframeKind::MilitaryTransportC17,
+            WireframeKind::MilitaryTransportA400M,
             WireframeKind::MilitaryTransportC130,
             WireframeKind::HeliUtility,
             WireframeKind::HeliChinook,
@@ -1505,6 +1467,72 @@ mod tests {
 
         let palo_verde = nukes.iter().find(|p| p.id == "npp_us_palo_verde").expect("Palo Verde missing");
         assert_eq!(palo_verde.cooling_system.natural_draft_tower_count(), 0);
+    }
+
+    #[test]
+    fn all_32_aircraft_have_closed_model_geometry_and_outward_normals() {
+        let aircraft = [
+            WireframeKind::Boeing737,
+            WireframeKind::AirbusA320,
+            WireframeKind::Boeing747,
+            WireframeKind::Boeing757,
+            WireframeKind::Boeing767,
+            WireframeKind::Boeing777,
+            WireframeKind::Boeing787,
+            WireframeKind::AirbusA330,
+            WireframeKind::AirbusA340,
+            WireframeKind::AirbusA350,
+            WireframeKind::AirbusA380,
+            WireframeKind::RegionalJet,
+            WireframeKind::RegionalJetAft,
+            WireframeKind::BusinessJet,
+            WireframeKind::TurbopropRegional,
+            WireframeKind::GeneralAviationProp,
+            WireframeKind::FighterF35,
+            WireframeKind::FighterF22,
+            WireframeKind::FighterF16,
+            WireframeKind::FighterF15,
+            WireframeKind::FighterF18,
+            WireframeKind::FighterTyphoon,
+            WireframeKind::MilitaryAwacs,
+            WireframeKind::MilitaryAwacsWedgetail,
+            WireframeKind::MilitaryBomberB2,
+            WireframeKind::MilitaryUavReaper,
+            WireframeKind::MilitaryUavGlobalHawk,
+            WireframeKind::MilitaryTransportC17,
+            WireframeKind::MilitaryTransportA400M,
+            WireframeKind::MilitaryTransportC130,
+            WireframeKind::HeliUtility,
+            WireframeKind::HeliChinook,
+        ];
+        assert_eq!(aircraft.len(), 32);
+        for kind in aircraft {
+            let wf = get_wireframe(kind);
+            let geo = wf
+                .surface_geo
+                .as_ref()
+                .unwrap_or_else(|| panic!("{kind:?} missing surface_geo"));
+            assert!(geo.triangles.len() >= 200, "{kind:?} too few tris: {}", geo.triangles.len());
+            assert!(
+                geo.edges.iter().any(|e| e.kind == EdgeKind::Silhouette && e.face_a.is_some()),
+                "{kind:?} missing face-linked silhouette edges"
+            );
+            // Signed volume check confirms CCW outward winding on the closed airframe shell
+            let mut signed_vol6 = 0.0_f64;
+            for (ti, &[ia, ib, ic]) in geo.triangles.iter().enumerate() {
+                let a = Vec3::from_array(geo.positions[ia as usize]);
+                let b = Vec3::from_array(geo.positions[ib as usize]);
+                let c = Vec3::from_array(geo.positions[ic as usize]);
+                assert!(a.is_finite() && b.is_finite() && c.is_finite(), "{kind:?} non-finite vert");
+                let n = Vec3::from_array(geo.normals[ti]);
+                assert!(n.is_finite() && n.length() > 0.9, "{kind:?} bad normal at tri {ti}");
+                signed_vol6 += a.as_dvec3().dot(b.as_dvec3().cross(c.as_dvec3()));
+            }
+            assert!(
+                signed_vol6 > 0.0,
+                "{kind:?} expected positive outward signed volume, got {signed_vol6}"
+            );
+        }
     }
 
     #[test]

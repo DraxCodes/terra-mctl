@@ -94,7 +94,7 @@ fn camera_and_animation_anchors() {
             "{k:?}: eye to glass {glass_distance}"
         );
         let expected = match k {
-            MilitaryTransportC130 => 4,
+            MilitaryTransportC130 | MilitaryTransportA400M => 4,
             HeliUtility | HeliChinook | TurbopropRegional => 2,
             GeneralAviationProp | MilitaryAwacs | MilitaryUavReaper => 1,
             _ => 0,

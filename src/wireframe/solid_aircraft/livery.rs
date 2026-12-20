@@ -133,7 +133,7 @@ pub fn resolve_aircraft_livery(
     if service("POL", "police") || service("NPAS", "law enforcement") {
         return paint(0xfbe335, BLUE, BLUE, BLUE, WHITE);
     }
-    if kind == MilitaryAwacs || service("NATO", "AWACS") {
+    if matches!(kind, MilitaryAwacs | MilitaryAwacsWedgetail) || service("NATO", "AWACS") {
         return paint(0xbfc6cc, 0x9ca6ae, 0x9ca6ae, 0x888f98, BLUE);
     }
     if service("TEXACO", "tanker")
@@ -153,11 +153,15 @@ pub fn resolve_aircraft_livery(
         || matches!(
             kind,
             FighterF35
+                | FighterF22
                 | FighterF16
                 | FighterF15
+                | FighterF18
                 | FighterTyphoon
                 | MilitaryUavReaper
+                | MilitaryUavGlobalHawk
                 | MilitaryTransportC17
+                | MilitaryTransportA400M
                 | MilitaryTransportC130
         )
     {

@@ -131,28 +131,36 @@ const fn spec(kind: WireframeKind, length: f32, span: f32, radius: f32) -> Spec 
     }
 }
 
-const AIRFRAMES: [Spec; 24] = [
+const AIRFRAMES: [Spec; 32] = [
     spec(Boeing737, 39.5, 35.8, 1.88),
     spec(AirbusA320, 37.6, 35.8, 1.98),
     spec(Boeing747, 70.7, 64.4, 3.25),
     spec(Boeing757, 47.3, 38.1, 1.88),
+    spec(Boeing767, 54.9, 47.6, 2.51),
     spec(Boeing777, 73.9, 64.8, 3.10),
     spec(Boeing787, 62.8, 60.1, 2.89),
     spec(AirbusA330, 63.7, 64.0, 2.82),
+    spec(AirbusA340, 75.4, 63.5, 2.82),
     spec(AirbusA350, 66.8, 64.8, 2.98),
     spec(AirbusA380, 72.7, 79.8, 3.57),
     spec(RegionalJet, 36.2, 28.7, 1.50),
+    spec(RegionalJetAft, 36.2, 24.9, 1.35),
     spec(BusinessJet, 30.4, 30.4, 1.28),
     spec(TurbopropRegional, 27.2, 27.1, 1.43),
     spec(GeneralAviationProp, 8.3, 11.0, 0.56),
     spec(FighterF35, 15.7, 10.7, 1.12),
+    spec(FighterF22, 18.9, 13.6, 1.36),
     spec(FighterF16, 15.0, 9.5, 0.81),
     spec(FighterF15, 19.4, 13.1, 1.28),
+    spec(FighterF18, 18.3, 13.6, 1.24),
     spec(FighterTyphoon, 16.0, 11.0, 0.96),
     spec(MilitaryAwacs, 46.6, 44.4, 1.88),
+    spec(MilitaryAwacsWedgetail, 33.6, 35.8, 1.88),
     spec(MilitaryBomberB2, 21.0, 52.4, 2.4),
     spec(MilitaryUavReaper, 11.0, 20.1, 0.58),
+    spec(MilitaryUavGlobalHawk, 14.5, 39.9, 0.72),
     spec(MilitaryTransportC17, 53.0, 51.7, 3.43),
+    spec(MilitaryTransportA400M, 45.1, 42.4, 2.82),
     spec(MilitaryTransportC130, 29.8, 40.4, 1.90),
     spec(HeliUtility, 19.8, 16.36, 1.24),
     spec(HeliChinook, 30.1, 18.3, 1.90),
@@ -378,9 +386,12 @@ fn build(s: &Spec) -> AircraftMesh {
     let mut b = Builder::default();
     let eye = match s.kind {
         HeliUtility | HeliChinook => helicopter(&mut b, s),
-        FighterF35 | FighterF16 | FighterF15 | FighterTyphoon => fighter(&mut b, s),
+        FighterF35 | FighterF22 | FighterF16 | FighterF15 | FighterF18 | FighterTyphoon => {
+            fighter(&mut b, s)
+        }
         MilitaryBomberB2 => flying_wing(&mut b, s),
         MilitaryUavReaper => reaper(&mut b),
+        MilitaryUavGlobalHawk => global_hawk(&mut b, s),
         _ => transport(&mut b, s),
     };
     let distance = (s.length * 1.45).max(s.span * 1.12);
@@ -428,11 +439,25 @@ fn nacelle(b: &mut Builder, front: Vec3, len: f32, r: f32) {
 
 fn transport(b: &mut Builder, s: &Spec) -> Vec3 {
     let (k, l, r, half) = (s.kind, s.length, s.radius, s.span * 0.5);
-    let cargo = matches!(k, MilitaryTransportC17 | MilitaryTransportC130);
+    let cargo = matches!(
+        k,
+        MilitaryTransportC17 | MilitaryTransportA400M | MilitaryTransportC130
+    );
     let ga = k == GeneralAviationProp;
-    let turboprop = matches!(k, MilitaryTransportC130 | TurbopropRegional);
+    let turboprop = matches!(
+        k,
+        MilitaryTransportA400M | MilitaryTransportC130 | TurbopropRegional
+    );
     let high = cargo || ga || turboprop;
-    let t_tail = matches!(k, BusinessJet | TurbopropRegional | MilitaryTransportC17);
+    let t_tail = matches!(
+        k,
+        RegionalJetAft
+            | BusinessJet
+            | TurbopropRegional
+            | MilitaryTransportC17
+            | MilitaryTransportA400M
+    );
+    let aft_mounted = matches!(k, RegionalJetAft | BusinessJet);
     let jumbo = k == Boeing747;
     let nose = if ga { 0.465 * l } else { 0.5 * l };
     let h = r * match k {
@@ -463,7 +488,8 @@ fn transport(b: &mut Builder, s: &Spec) -> Vec3 {
         (-0.46 * l, ramp, 0.24 * h, 0.28 * r),
         (-0.50 * l, ramp, 0.055 * h, 0.06 * r),
     ];
-    b.loft(&stations, 0., 20, |i, y| {
+    let fus_sides = if k == MilitaryTransportA400M { 16 } else { 20 };
+    b.loft(&stations, 0., fus_sides, |i, y| {
         if i == 2 && y > 0.18 {
             Glass
         } else {
@@ -479,17 +505,22 @@ fn transport(b: &mut Builder, s: &Spec) -> Vec3 {
         AirbusA320 => (0.22, 0.20, 0.054, 1.75, 2.4, 1.21),
         Boeing747 => (0.34, 0.28, 0.062, 3.2, 2.0, 1.50),
         Boeing757 => (0.21, 0.18, 0.052, 1.9, 2.45, 1.19),
+        Boeing767 => (0.26, 0.21, 0.052, 2.4, 2.95, 1.46),
         Boeing777 => (0.29, 0.23, 0.05, 3.65, 0., 1.95),
         Boeing787 => (0.29, 0.226, 0.044, 4.55, 0., 1.78),
         AirbusA330 => (0.28, 0.225, 0.055, 3.05, 2.7, 1.62),
+        AirbusA340 => (0.28, 0.22, 0.052, 3.05, 2.75, 1.35),
         AirbusA350 => (0.28, 0.221, 0.052, 3.65, 3.45, 1.81),
         AirbusA380 => (0.32, 0.29, 0.078, 3.6, 2.45, 1.76),
         RegionalJet => (0.19, 0.17, 0.05, 1.42, 1.65, 0.91),
+        RegionalJetAft => (0.20, 0.16, 0.048, 1.28, 1.45, 0.76),
         BusinessJet => (0.27, 0.205, 0.062, 1.21, 1.65, 0.77),
         TurbopropRegional => (0.04, 0.13, 0.063, 0.1, 0., 0.55),
         GeneralAviationProp => (0.02, 0.195, 0.13, 0.18, 0., 0.),
         MilitaryAwacs => (0.30, 0.22, 0.07, 2.1, 0., 1.01),
+        MilitaryAwacsWedgetail => (0.213, 0.195, 0.052, 1.85, 2.35, 1.06),
         MilitaryTransportC17 => (0.24, 0.23, 0.078, -1., 2.8, 1.37),
+        MilitaryTransportA400M => (0.18, 0.19, 0.065, -0.7, 0., 0.88),
         MilitaryTransportC130 => (0.026, 0.165, 0.09, 0.25, 0., 0.76),
         _ => unreachable!(),
     };
@@ -560,14 +591,21 @@ fn transport(b: &mut Builder, s: &Spec) -> Vec3 {
             let wheel = vec3(-0.24, -1.36, side * 1.15);
             b.beam(-Vec3::Y * 0.52, wheel, 0.048, Wing);
             b.pod(wheel, vec3(0.26, 0.17, 0.09), Metal);
-        } else if k == BusinessJet {
-            let p = vec3(-4.3, 0.67, side * 2.31);
-            b.beam(p - Vec3::X * 1.9, vec3(-6., 0.55, side), 0.25, Wing);
-            nacelle(b, p, 4.4, engine);
+        } else if aft_mounted {
+            let p = vec3(-0.18 * l, 0.48 * r, side * (r + engine * 1.15));
+            b.beam(
+                p - Vec3::X * (engine * 1.8),
+                vec3(-0.22 * l, 0.42 * r, side * r * 0.8),
+                engine * 0.28,
+                Wing,
+            );
+            nacelle(b, p, engine * 5.4, engine);
         } else {
             let stations: &[f32] = match k {
-                Boeing747 | AirbusA380 | MilitaryAwacs | MilitaryTransportC17 => &[0.34, 0.64],
-                MilitaryTransportC130 => &[0.305, 0.59],
+                Boeing747 | AirbusA340 | AirbusA380 | MilitaryAwacs | MilitaryTransportC17 => {
+                    &[0.34, 0.64]
+                }
+                MilitaryTransportA400M | MilitaryTransportC130 => &[0.305, 0.59],
                 _ => &[0.337],
             };
             for &f in stations {
@@ -608,6 +646,14 @@ fn transport(b: &mut Builder, s: &Spec) -> Vec3 {
         b.pod(vec3(3.88, -0.12, 0.), vec3(0.27, 0.17, 0.17), Cowl);
         b.rotor(vec3(3.98, -0.12, 0.), Vec3::X, 0.965, 2, 195.);
     }
+    if k == MilitaryAwacsWedgetail {
+        // Fixed dorsal MESA phased-array radar plank
+        b.pod(vec3(-2.6, 4.15, 0.), vec3(5.2, 0.82, 0.52), Upper);
+        b.pod(vec3(-2.6, 4.92, 0.), vec3(4.5, 0.22, 1.22), Metal);
+        for sx in [-4.5_f32, -0.8] {
+            b.beam(vec3(sx, 1.6, 0.), vec3(sx, 4.0, 0.), 0.34, Wing);
+        }
+    }
     if k == MilitaryAwacs {
         let center = vec3(-6.5, 6.1, 0.);
         for side in [-1., 1.] {
@@ -632,8 +678,8 @@ fn transport(b: &mut Builder, s: &Spec) -> Vec3 {
 
 fn fighter(b: &mut Builder, s: &Spec) -> Vec3 {
     let (k, l, r) = (s.kind, s.length, s.radius);
-    let twin = matches!(k, FighterF15 | FighterTyphoon);
-    let side_intake = matches!(k, FighterF15 | FighterF35);
+    let twin = matches!(k, FighterF22 | FighterF15 | FighterF18 | FighterTyphoon);
+    let side_intake = matches!(k, FighterF22 | FighterF15 | FighterF18 | FighterF35);
     let stations = [
         (0.5, -0.11, 0.045, 0.05),
         (0.43, -0.04, 0.34, 0.33),
@@ -687,7 +733,9 @@ fn fighter(b: &mut Builder, s: &Spec) -> Vec3 {
         let (tip_x, root, tip) = match k {
             FighterTyphoon => (-0.337, 0.47, 0.056),
             FighterF16 => (-0.17, 0.32, 0.07),
+            FighterF18 => (-0.14, 0.28, 0.085),
             FighterF15 => (-0.15, 0.33, 0.10),
+            FighterF22 => (-0.20, 0.35, 0.08),
             _ => (-0.14, 0.32, 0.11),
         };
         let end = vec3(tip_x * l, 0., side * s.span * 0.5);
@@ -712,10 +760,10 @@ fn fighter(b: &mut Builder, s: &Spec) -> Vec3 {
                 Wing,
             );
         }
-        if k == FighterF16 {
+        if matches!(k, FighterF16 | FighterF18) {
             b.foil(
                 vec3(0.25 * l, 0., side * 0.43),
-                vec3(-0.07 * l, 0., side * 2.06),
+                vec3(-0.07 * l, 0., side * if k == FighterF18 { 2.3 } else { 2.06 }),
                 0.32 * l,
                 0.2,
                 0.069,
@@ -727,6 +775,8 @@ fn fighter(b: &mut Builder, s: &Spec) -> Vec3 {
             let base = vec3(-0.232 * l, 0., 0.) + z * if side_intake { r * 0.79 } else { 0. };
             let cant = match k {
                 FighterF35 => 1.38,
+                FighterF22 => 1.56,
+                FighterF18 => 1.42,
                 FighterF15 => 0.18,
                 _ => 0.,
             };
@@ -815,6 +865,43 @@ fn reaper(b: &mut Builder) -> Vec3 {
     b.rotor(vec3(-5.43, 0.11, 0.), Vec3::X, 1.35, 3, 150.);
     // Remote pilot: virtual forward view through the chin sensor.
     vec3(4.49, -0.55, 0.)
+}
+
+fn global_hawk(b: &mut Builder, s: &Spec) -> Vec3 {
+    let hl = s.length * 0.5;
+    b.loft(
+        &[
+            (hl, 0.08, 0.08, 0.08),
+            (hl * 0.85, 0.28, 0.92, 0.76),
+            (hl * 0.62, 0.34, 1.04, 0.86),
+            (hl * 0.32, 0.12, 0.76, 0.74),
+            (-hl * 0.25, 0.0, 0.66, 0.68),
+            (-hl * 0.76, 0.12, 0.46, 0.44),
+            (-hl, 0.18, 0.15, 0.15),
+        ],
+        0.,
+        14,
+        |_, y| skin(y),
+    );
+    b.pod(vec3(hl * 0.62, -0.62, 0.), vec3(0.95, 0.32, 0.34), Glass);
+    // Dorsal jet engine pod (no propeller!)
+    nacelle(b, vec3(-1.4, 1.08, 0.), 4.2, 0.56);
+    b.beam(vec3(-3.2, 0.35, 0.), vec3(-3.2, 0.95, 0.), 0.25, Wing);
+    for side in [-1., 1.] {
+        let tip = vec3(-1.1, 1.35, side * s.span * 0.5);
+        b.foil(vec3(1.0, -0.15, 0.), tip, 2.25, 0.72, 0.14, Wing);
+        b.light(tip, 0.055, if side < 0. { Red } else { Green });
+        b.foil(
+            vec3(-4.6, 0.32, side * 0.30),
+            vec3(-6.45, 3.1, side * 3.35),
+            2.15,
+            0.95,
+            0.09,
+            Tail,
+        );
+    }
+    b.light(vec3(-5.1, 0.62, 0.), 0.05, Strobe);
+    vec3(hl * 0.66, -0.58, 0.)
 }
 
 fn helicopter(b: &mut Builder, s: &Spec) -> Vec3 {
