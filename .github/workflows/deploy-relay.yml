@@ -8,6 +8,7 @@ on:
       - "src/worldcam.rs"
       - "src/cam_agencies.rs"
       - "src/cam_extra.rs"
+      - "src/cam_pacific.rs"
       - "src/relay_cams.rs"
       - "Cargo.toml"
       - "Cargo.lock"

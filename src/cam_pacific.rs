@@ -96,7 +96,7 @@ fn drivebc_camera(row: &Value) -> Option<Camera> {
         id: format!("{DRIVEBC_SLUG}-{id}"),
         name: name.to_owned(),
         provider: "DriveBC".to_owned(),
-        country: "CA".to_owned(),
+        country: "Canada".to_owned(),
         category: "traffic".to_owned(),
         lat,
         lon,

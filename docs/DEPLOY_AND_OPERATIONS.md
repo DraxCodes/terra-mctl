@@ -58,7 +58,7 @@ Run from `C:\Users\joelp\code\terra-mctl` in PowerShell:
 ```powershell
 # 1. Create a binary-safe source tarball and upload via scp (PowerShell 5.1 pipes corrupt binary streams!)
 $pkg = "$env:TEMP\terra-relay-src.tar.gz"
-tar -czf $pkg Cargo.toml Cargo.lock src/bin/terra_relay.rs deploy .dockerignore
+git archive --format=tar.gz --output=$pkg HEAD Cargo.toml Cargo.lock src/bin/terra_relay.rs src/worldcam.rs src/cam_agencies.rs src/cam_extra.rs src/cam_pacific.rs src/relay_cams.rs deploy .dockerignore
 scp $pkg antax:~/terra-relay-src.tar.gz
 Remove-Item $pkg -ErrorAction SilentlyContinue
 
@@ -93,7 +93,7 @@ NASA_API_KEY=DEMO_KEY
 
 ## 4. Automated GitHub Actions CI/CD Deploy (`.github/workflows/deploy-relay.yml`)
 
-Every push to `main` touching `src/bin/terra_relay.rs`, `Cargo.toml`, `Cargo.lock`, or `deploy/**`:
+Pushes to `main` that change relay code, camera adapters, the shared camera schema, Cargo files, deployment workflow or `deploy/**` trigger this workflow.
 1. Runs `cargo test --bin terra-relay`.
 2. Builds and pushes `ghcr.io/<owner>/terra-relay:latest` (and `:<git-sha>`) with Docker Buildx GHA caching.
 3. Automatically deploys to `antax` if the repository variable `ANTAX_DEPLOY_ENABLED` is set to `true`.

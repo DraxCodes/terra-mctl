@@ -13,7 +13,7 @@ RUN mkdir -p src/bin \
 
 # Build standalone terra-relay binary (fast ~5s rebuild; never needs desktop GUI/assets)
 COPY src/bin/terra_relay.rs ./src/bin/terra_relay.rs
-COPY src/worldcam.rs src/cam_agencies.rs src/cam_extra.rs src/relay_cams.rs ./src/
+COPY src/worldcam.rs src/cam_agencies.rs src/cam_extra.rs src/cam_pacific.rs src/relay_cams.rs ./src/
 RUN touch src/bin/terra_relay.rs \
     && cargo build --release --bin terra-relay
 

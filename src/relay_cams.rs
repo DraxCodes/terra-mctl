@@ -58,6 +58,10 @@ impl Cameras {
         let providers = [
             (cam_agencies::sources(), cam_agencies::parse as Parse),
             (cam_extra::sources(), cam_extra::parse as Parse),
+            (
+                crate::cam_pacific::sources(),
+                crate::cam_pacific::parse as Parse,
+            ),
         ]
         .into_iter()
         .flat_map(|(sources, parse)| {
@@ -120,7 +124,7 @@ impl Cameras {
                             let Ok(_slot) = self.provider_slots.acquire().await else {
                                 return;
                             };
-                            let mut request = client.get(&url).timeout(Duration::from_secs(12));
+                            let mut request = client.get(&url).timeout(Duration::from_secs(25));
                             if Url::parse(&url).ok().and_then(|url| {
                                 url.host_str().map(|host| host == "tie.digitraffic.fi")
                             }) == Some(true)
@@ -151,6 +155,7 @@ impl Cameras {
                                 provider.cameras = cameras;
                                 provider.ttl
                             } else {
+                                eprintln!("[cameras] {} refresh failed, retaining last successful records", provider.slug);
                                 PROVIDER_RETRY.min(provider.ttl)
                             };
                             provider.next_attempt = Instant::now() + ttl;
@@ -275,6 +280,7 @@ fn snapshot_url(value: &str) -> Option<Url> {
         "cctv.austinmobility.io" => "/image/",
         "atmsqf.iowadot.gov" => "/SNAPSHOTS/PUBLIC/",
         "images.geonet.org.nz" => "/volcano/cameras/latest/",
+        "www.drivebc.ca" => "/images/",
         "images.data.gov.sg" => "/api/traffic-images/",
         _ => return None,
     };

@@ -39,6 +39,8 @@ use tokio_tungstenite::tungstenite::Message;
 mod cam_agencies;
 #[path = "../cam_extra.rs"]
 mod cam_extra;
+#[path = "../cam_pacific.rs"]
+mod cam_pacific;
 #[path = "../relay_cams.rs"]
 mod relay_cams;
 #[path = "../worldcam.rs"]
