@@ -9,11 +9,10 @@ RUN mkdir -p src/bin \
     && echo "fn main() {}" > src/main.rs \
     && echo "pub fn _stub() {}" > src/lib.rs \
     && echo "fn main() {}" > src/bin/terra_relay.rs \
-    && cargo build --release --bin terra-relay \
-    && rm -rf src
+    && cargo build --release --bin terra-relay
 
-# Build actual terra-relay binary
-COPY src ./src
+# Build standalone terra-relay binary (fast ~5s rebuild; never needs desktop GUI/assets)
+COPY src/bin/terra_relay.rs ./src/bin/terra_relay.rs
 RUN touch src/bin/terra_relay.rs \
     && cargo build --release --bin terra-relay
 

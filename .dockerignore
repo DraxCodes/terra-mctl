@@ -3,6 +3,7 @@ target
 previews
 tiles
 cache
+data
 deploy/.env
 *.pmtiles
 *.part

@@ -58,7 +58,7 @@ Run from `C:\Users\joelp\code\terra-mctl` in PowerShell:
 ```powershell
 # 1. Create a binary-safe source tarball and upload via scp (PowerShell 5.1 pipes corrupt binary streams!)
 $pkg = "$env:TEMP\terra-relay-src.tar.gz"
-tar -czf $pkg Cargo.toml Cargo.lock src deploy
+tar -czf $pkg Cargo.toml Cargo.lock src/bin/terra_relay.rs deploy .dockerignore
 scp $pkg antax:~/terra-relay-src.tar.gz
 Remove-Item $pkg -ErrorAction SilentlyContinue
 
