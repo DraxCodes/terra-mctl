@@ -8,6 +8,8 @@
 
 #[path = "hud_labels.rs"]
 mod hud_labels;
+#[path = "hud_status.rs"]
+mod hud_status;
 
 use chrono::{DateTime, Utc};
 use egui::{
@@ -553,6 +555,10 @@ pub fn draw_hud(
         return action;
     }
 
+    // Handle F8 hotkey for System & Endpoint Health Monitor drawer
+    hud_status::handle_health_drawer_hotkeys(ctx);
+    let health_view = hud_status::HealthViewData::from_telemetry(telemetry, config, now, fps);
+
     // Compute unified per-frame HudLayout once so label engine, legend, and banners stay conflict-free.
     let layout = HudLayout::compute(
         hud_w,
@@ -580,8 +586,19 @@ pub fn draw_hud(
         hud_h,
     );
 
-    // 3. Top Mission-Control Header Bar
-    draw_top_bar(ctx, config, camera, telemetry, &pal, now, fps, hud_w, &mut action);
+    // 3. Top Mission-Control Header Bar (with [SYS] health pill & [GFX] settings popover trigger)
+    draw_top_bar(
+        ctx,
+        config,
+        camera,
+        telemetry,
+        &health_view,
+        &pal,
+        now,
+        fps,
+        hud_w,
+        &mut action,
+    );
 
     // 4. Bottom Function-Key Bar (outermost bottom edge)
     draw_bottom_fkey_bar(ctx, config, telemetry, &pal, &mut action);
@@ -683,6 +700,9 @@ pub fn draw_hud(
 
     // 10b. Compact Graphics & Quality Settings Popover (toggled via [GFX] in Top Bar or 44pt Rail)
     draw_graphics_settings_popover(ctx, config, &pal);
+
+    // 10c. System & Endpoint Health Monitor Drawer (toggled via [SYS] pill or [F8])
+    hud_status::draw_health_monitor_drawer(ctx, config, &health_view, &pal, hud_w, hud_h);
 
     // 11. Native Styled Full-Article Reader & Engineering Technical Dossier Modal (when opened via CTA)
     if telemetry.dossier_open {
@@ -939,6 +959,7 @@ fn draw_top_bar(
     config: &mut AppConfig,
     camera: &PlanetCamera,
     telemetry: &TelemetryState,
+    health: &hud_status::HealthViewData,
     pal: &HudPalette,
     now: DateTime<Utc>,
     fps: f32,
@@ -975,6 +996,9 @@ fn draw_top_bar(
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0_f32;
+
+                    // System & Endpoint Health Monitor status pill ([SYS OK n/n | SYS N WARN | SYS N DOWN], F8)
+                    hud_status::draw_top_bar_health_pill(ctx, ui, health, pal);
 
                     // Graphics & Quality Settings Popover toggle ([GFX])
                     let gfx_open_id = Id::new("terra_gfx_popover_open");
@@ -4850,6 +4874,16 @@ fn draw_bottom_fkey_bar(
                     let next = config.map_style.next();
                     config.map_style = next;
                     action.map_style_changed = Some(next);
+                }
+
+                if fkey_pill(
+                    ui,
+                    "[F8]",
+                    "SYS",
+                    hud_status::is_health_drawer_open(ctx),
+                    pal,
+                ) {
+                    hud_status::toggle_health_drawer(ctx);
                 }
             });
         });
