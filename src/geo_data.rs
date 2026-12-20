@@ -106,7 +106,7 @@ pub struct GeoDataset {
 
 impl GeoDataset {
     pub fn build_embedded() -> Self {
-        let (ocean_vertices, ocean_indices) = build_wgs84_ocean_sphere(128, 64);
+        let (ocean_vertices, ocean_indices) = build_wgs84_ocean_sphere(256, 128);
         let (land_vertices, land_indices) = build_land_mesh(LAND_GEOJSON);
         let coastline_vertices = build_geojson_lines(COASTLINE_GEOJSON, 3, 4_200.0);
         let border_vertices = build_geojson_lines(BORDERS_GEOJSON, 2, 3_800.0);

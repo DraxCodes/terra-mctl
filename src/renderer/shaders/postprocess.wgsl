@@ -150,7 +150,44 @@ fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let bg = starfield(uv, theme);
+    var bg = starfield(uv, theme);
+
+    // Atmospheric horizon sky dome for Cockpit / Chase / low-altitude 3D views (< ~160 km):
+    // Transitions cleanly from a warm/atmospheric horizon band -> deep stratosphere navy -> dark starry zenith
+    // so overhead satellites & ISS remain 100% crisp and legible!
+    let atmo_blend = (1.0 - smoothstep(1.004, 1.028, u.camera_pos.w)) * (1.0 - u.camera_right.w);
+    if (atmo_blend > 0.005) {
+        let up_local = normalize(u.camera_pos.xyz);
+        let cam_r = normalize(u.camera_right.xyz);
+        let cam_u = normalize(u.camera_up.xyz);
+        let cam_f = normalize(cross(cam_u, cam_r));
+        let aspect = u.viewport.x / max(u.viewport.y, 1.0);
+        let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let tan_half = 0.56;
+        let ray = normalize(cam_f + cam_r * (ndc.x * aspect * tan_half) + cam_u * (ndc.y * tan_half));
+        let elev = dot(ray, up_local);
+
+        let sun_dot = dot(up_local, normalize(u.sun_dir.xyz));
+        let day = select(0.75, smoothstep(-0.18, 0.20, sun_dot), u.sun_dir.w > 0.5);
+
+        let zenith_col = hex_rgb(6.0, 12.0, 24.0);
+        let mid_sky = mix(hex_rgb(14.0, 24.0, 44.0), hex_rgb(24.0, 48.0, 82.0), day * 0.65);
+        var horizon_glow = mix(hex_rgb(96.0, 56.0, 42.0), hex_rgb(168.0, 108.0, 74.0), day);
+        if (theme == 0) {
+            horizon_glow = mix(horizon_glow, hex_rgb(48.0, 118.0, 86.0), 0.25);
+        } else if (theme == 1) {
+            horizon_glow = mix(horizon_glow, hex_rgb(185.0, 112.0, 44.0), 0.45);
+        }
+
+        // Smooth vertical sky gradient: glowing horizon band around elev = -0.05..+0.08 -> mid-sky -> dark zenith
+        let band = exp(-pow((elev + 0.015) / 0.085, 2.0));
+        let sky_grad = mix(mid_sky, zenith_col, smoothstep(0.02, 0.36, elev));
+        let sky_col = sky_grad + horizon_glow * band * 0.62;
+        // Preserve subtle stars high in the zenith while smoothly replacing space near the horizon
+        let star_keep = smoothstep(0.14, 0.42, elev);
+        bg = mix(bg, sky_col + bg * star_keep * 0.55, atmo_blend);
+    }
+
     var col = mix(bg, scene.rgb, clamp(scene.a, 0.0, 1.0)) + bloom * (0.28 * bloom_amt);
 
     // Authentic calibrated CRT mask (zero chromatic aberration, 6% max scanline, 2.5% aperture grille)

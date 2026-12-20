@@ -90,6 +90,41 @@ pub enum ProjectionMode {
     FlatMctl,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MapStyle {
+    /// Crisp theme-harmonized vector cartography
+    #[default]
+    Vector,
+    /// Photorealistic satellite imagery (NASA GIBS Blue Marble + EOX Sentinel-2 Cloudless + open ortho)
+    Satellite,
+    /// Photorealistic satellite imagery + glowing vector runways, roads, borders & labels
+    Hybrid,
+}
+
+impl MapStyle {
+    pub const ALL: [MapStyle; 3] = [Self::Vector, Self::Satellite, Self::Hybrid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vector => "VECTOR",
+            Self::Satellite => "SATELLITE",
+            Self::Hybrid => "HYBRID",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Vector => Self::Hybrid,
+            Self::Hybrid => Self::Satellite,
+            Self::Satellite => Self::Vector,
+        }
+    }
+
+    pub fn uses_satellite(self) -> bool {
+        matches!(self, Self::Satellite | Self::Hybrid)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WeatherHeatmapMode {
     Off = 0,
@@ -586,6 +621,11 @@ impl LayerConfig {
 pub struct AppConfig {
     pub theme: StyleTheme,
     pub projection: ProjectionMode,
+    #[serde(default)]
+    pub map_style: MapStyle,
+    /// Optional client-direct high-res Esri World Imagery at z14..z17 (bypassing server disk cache)
+    #[serde(default)]
+    pub satellite_highres_esri: bool,
     pub weather_heatmap: WeatherHeatmapMode,
     pub weather_metric: WeatherBadgeMetric,
     pub layers: LayerConfig,
@@ -646,6 +686,9 @@ pub struct AppConfig {
     /// Optional headless target pre-selection (`nuclear`, `aircraft`, `datacenter`, `weather`, `news`, `ship`)
     #[serde(skip)]
     pub screenshot_select_target: Option<String>,
+    /// Optional headless camera view (`orbital`, `cockpit`, `chase`)
+    #[serde(skip)]
+    pub screenshot_camera_view: Option<String>,
     /// When true, open the full Dossier / Article Reader modal in headless screenshots
     #[serde(skip)]
     pub screenshot_open_dossier: bool,
@@ -663,6 +706,8 @@ impl Default for AppConfig {
         Self {
             theme: StyleTheme::MctlGreen,
             projection: ProjectionMode::Globe3D,
+            map_style: MapStyle::Vector,
+            satellite_highres_esri: false,
             weather_heatmap: WeatherHeatmapMode::Off,
             weather_metric: WeatherBadgeMetric::Temp,
             layers: LayerConfig::default(),
@@ -692,6 +737,7 @@ impl Default for AppConfig {
             screenshot_height: 1080,
             render_hud_in_screenshot: false,
             screenshot_select_target: None,
+            screenshot_camera_view: None,
             screenshot_open_dossier: false,
             active_preset: Some(LayerPreset::AllLive),
             initial_lat_deg: 24.0,
@@ -710,6 +756,73 @@ pub struct ApiKeySpec {
     pub cost_badge: &'static str,
     pub is_paid: bool,
     pub unlocks: &'static str,
+}
+
+/// Identifies an editable API key / relay input field in the HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiKeyField {
+    OpenWeather,
+    OpenWaters,
+    NasaApi,
+    NasaFirms,
+    OpenAq,
+    CloudflareRadar,
+    Fred,
+    AcledKey,
+    AcledEmail,
+    Argovis,
+    RelayUrl,
+}
+
+impl ApiKeyField {
+    pub fn id_salt(self) -> &'static str {
+        match self {
+            Self::OpenWeather => "key_openweather",
+            Self::OpenWaters => "key_openwaters",
+            Self::NasaApi => "key_nasa_api",
+            Self::NasaFirms => "key_nasa_firms",
+            Self::OpenAq => "key_openaq",
+            Self::CloudflareRadar => "key_cloudflare_radar",
+            Self::Fred => "key_fred",
+            Self::AcledKey => "key_acled",
+            Self::AcledEmail => "key_acled_email",
+            Self::Argovis => "key_argovis",
+            Self::RelayUrl => "key_relay_url",
+        }
+    }
+}
+
+/// Clean clipboard text pasted into a single-line API key or URL input.
+pub fn sanitize_pasted_key(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
+    let trimmed = cleaned.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+impl AppConfig {
+    pub fn api_key_slot_mut(&mut self, field: ApiKeyField) -> &mut Option<String> {
+        match field {
+            ApiKeyField::OpenWeather => &mut self.openweather_api_key,
+            ApiKeyField::OpenWaters => &mut self.openwaters_api_key,
+            ApiKeyField::NasaApi => &mut self.nasa_api_key,
+            ApiKeyField::NasaFirms => &mut self.nasa_firms_key,
+            ApiKeyField::OpenAq => &mut self.openaq_api_key,
+            ApiKeyField::CloudflareRadar => &mut self.cloudflare_radar_token,
+            ApiKeyField::Fred => &mut self.fred_api_key,
+            ApiKeyField::AcledKey => &mut self.acled_api_key,
+            ApiKeyField::AcledEmail => &mut self.acled_email,
+            ApiKeyField::Argovis => &mut self.argovis_api_key,
+            ApiKeyField::RelayUrl => &mut self.relay_url,
+        }
+    }
 }
 
 pub const API_KEY_SPECS: &[ApiKeySpec] = &[
@@ -805,6 +918,10 @@ struct PersistedConfig {
     relay_url: Option<String>,
     theme: Option<StyleTheme>,
     projection: Option<ProjectionMode>,
+    #[serde(default)]
+    map_style: Option<MapStyle>,
+    #[serde(default)]
+    satellite_highres_esri: Option<bool>,
     weather_heatmap: Option<WeatherHeatmapMode>,
     weather_metric: Option<WeatherBadgeMetric>,
 }
@@ -911,6 +1028,12 @@ impl AppConfig {
         if let Some(p) = saved.projection {
             self.projection = p;
         }
+        if let Some(ms) = saved.map_style {
+            self.map_style = ms;
+        }
+        if let Some(hr) = saved.satellite_highres_esri {
+            self.satellite_highres_esri = hr;
+        }
         if let Some(hm) = saved.weather_heatmap {
             self.weather_heatmap = hm;
         }
@@ -952,6 +1075,8 @@ impl AppConfig {
             relay_url: clean(&self.relay_url),
             theme: Some(self.theme),
             projection: Some(self.projection),
+            map_style: Some(self.map_style),
+            satellite_highres_esri: Some(self.satellite_highres_esri),
             weather_heatmap: Some(self.weather_heatmap),
             weather_metric: Some(self.weather_metric),
         };
@@ -1097,5 +1222,29 @@ mod tests {
         assert_eq!(LayerPreset::from_name("energy"), Some(LayerPreset::Energy));
         assert_eq!(LayerPreset::from_name("finance"), Some(LayerPreset::Finance));
         assert_eq!(LayerPreset::from_name("clean"), Some(LayerPreset::MinimalGeo));
+    }
+
+    #[test]
+    fn sanitize_pasted_key_trims_and_strips_newlines() {
+        assert_eq!(
+            sanitize_pasted_key("  abc123-XYZ\r\n"),
+            Some("abc123-XYZ".to_string())
+        );
+        assert_eq!(
+            sanitize_pasted_key("part1\npart2\r\n"),
+            Some("part1part2".to_string())
+        );
+        assert_eq!(sanitize_pasted_key("   \r\n\t "), None);
+    }
+
+    #[test]
+    fn api_key_slot_mut_updates_matching_field() {
+        let mut cfg = AppConfig::default();
+        *cfg.api_key_slot_mut(ApiKeyField::OpenWeather) = Some("owm-test".into());
+        *cfg.api_key_slot_mut(ApiKeyField::AcledEmail) = Some("user@example.com".into());
+        *cfg.api_key_slot_mut(ApiKeyField::RelayUrl) = Some("http://127.0.0.1:8787".into());
+        assert_eq!(cfg.openweather_api_key.as_deref(), Some("owm-test"));
+        assert_eq!(cfg.acled_email.as_deref(), Some("user@example.com"));
+        assert_eq!(cfg.relay_url.as_deref(), Some("http://127.0.0.1:8787"));
     }
 }

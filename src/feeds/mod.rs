@@ -16,6 +16,7 @@ pub mod satellites;
 pub mod ships;
 pub mod space_weather;
 pub mod streets;
+pub mod satellite_tiles;
 pub mod vector_tiles;
 pub mod weather;
 
@@ -270,6 +271,8 @@ pub struct TelemetryState {
     pub vector_scene_key: Option<(u32, i32, i32, u16)>,
     pub vector_scene_gen: u64,
     pub openfreemap_tile_template: Option<String>,
+    // Multi-zoom satellite imagery tile queue (NASA GIBS Blue Marble + EOX Sentinel-2 + open ortho)
+    pub sat_tiles: satellite_tiles::SatelliteTileQueue,
     // Cached alert ticker (rebuilt only when feeds update!)
     pub ticker_alerts: Vec<TickerAlert>,
     pub ticker_dirty: bool,
@@ -359,7 +362,7 @@ impl TelemetryState {
         let (init_sat_wx, init_sat_wx_meta) = (GlobalSatWeatherGrid::empty(), FeedMeta::default());
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (init_air_enrich, init_airports) = {
+        let (init_air_enrich, init_airports, init_aircraft, init_air_meta) = {
             let enrich: HashMap<String, AircraftEnrichment> =
                 crate::config::read_cache_file("aircraft_enrichment.json", 30 * 24 * 3600)
                     .and_then(|(b, _)| serde_json::from_slice(&b).ok())
@@ -368,10 +371,36 @@ impl TelemetryState {
                 crate::config::read_cache_file("airport_cache.json", 90 * 24 * 3600)
                     .and_then(|(b, _)| serde_json::from_slice(&b).ok())
                     .unwrap_or_default();
-            (enrich, airports)
+            let mut acs = Vec::new();
+            let mut meta = FeedMeta::default();
+            if let Some((bytes, age)) =
+                crate::config::read_cache_file("aircraft_snapshot.json", 180)
+            {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if let Some((src, parsed)) = aircraft::parse_relay_global_aircraft(text) {
+                        if !parsed.is_empty() {
+                            acs = parsed;
+                            meta = FeedMeta {
+                                status: FeedStatus::Cached,
+                                source: format!("CACHE/{src}"),
+                                last_updated: Some(
+                                    Utc::now() - chrono::Duration::seconds(age as i64),
+                                ),
+                                last_error: None,
+                            };
+                        }
+                    }
+                }
+            }
+            (enrich, airports, acs, meta)
         };
         #[cfg(target_arch = "wasm32")]
-        let (init_air_enrich, init_airports) = (HashMap::new(), HashMap::new());
+        let (init_air_enrich, init_airports, init_aircraft, init_air_meta) = (
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            FeedMeta::default(),
+        );
 
         Self {
             satellites: init_sats,
@@ -390,10 +419,10 @@ impl TelemetryState {
             dsn_meta: FeedMeta::default(),
             launches: Vec::new(),
             launch_meta: FeedMeta::default(),
-            aircraft: Vec::new(),
+            aircraft: init_aircraft,
             aircraft_enrichment: init_air_enrich,
             airport_cache: init_airports,
-            air_meta: FeedMeta::default(),
+            air_meta: init_air_meta,
             ships: HashMap::new(),
             ship_meta_cache: HashMap::new(),
             ship_meta: FeedMeta::default(),
@@ -479,6 +508,7 @@ impl TelemetryState {
             vector_scene_key: None,
             vector_scene_gen: 0,
             openfreemap_tile_template: None,
+            sat_tiles: satellite_tiles::SatelliteTileQueue::default(),
             ticker_alerts: Vec::new(),
             ticker_dirty: true,
             selected: Some(SelectedTarget::Satellite(ISS_NORAD_ID)),
@@ -1353,24 +1383,40 @@ async fn native_feed_supervisor(
                                     aircraft::parse_relay_global_aircraft(&body)
                                 {
                                     if !parsed.is_empty() {
+                                        let mut cache_bytes: Option<Vec<u8>> = None;
                                         if let Ok(mut g) = state.lock() {
+                                            let now_utc = Utc::now();
                                             let cutoff =
-                                                Utc::now() - chrono::Duration::seconds(240);
-                                            let mut by_id: HashMap<String, Aircraft> = parsed
-                                                .into_iter()
+                                                now_utc - chrono::Duration::seconds(240);
+                                            let gnd_cutoff =
+                                                now_utc - chrono::Duration::seconds(75);
+                                            let mut by_id: HashMap<String, Aircraft> = g
+                                                .aircraft
+                                                .drain(..)
+                                                .filter(|old| {
+                                                    let min_ts = if old.on_ground || old.alt_m < 600.0 {
+                                                        gnd_cutoff
+                                                    } else {
+                                                        cutoff
+                                                    };
+                                                    old.updated_utc > min_ts
+                                                })
                                                 .map(|a| (a.icao24.clone(), a))
                                                 .collect();
-                                            for old in g.aircraft.drain(..) {
-                                                if let Some(new_ac) = by_id.get_mut(&old.icao24) {
-                                                    new_ac.carry_trail_from(&old);
-                                                } else if old.updated_utc > cutoff {
-                                                    by_id.insert(old.icao24.clone(), old);
-                                                }
+                                            for ac in parsed {
+                                                aircraft::merge_aircraft_into(&mut by_id, ac);
                                             }
                                             g.aircraft = by_id.into_values().collect();
                                             g.air_meta.mark_live(format!("RELAY/{src}"));
+                                            cache_bytes = Some(body.into_bytes());
                                         }
-                                        tokio::time::sleep(std::time::Duration::from_secs(20))
+                                        if let Some(b) = cache_bytes {
+                                            crate::config::write_cache_file(
+                                                "aircraft_snapshot.json",
+                                                &b,
+                                            );
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_secs(15))
                                             .await;
                                         continue;
                                     }
@@ -1420,13 +1466,18 @@ async fn native_feed_supervisor(
                 let mut adsb_reqs: Vec<(String, &'static str, Option<(f64, f64)>)> = vec![
                     (aircraft::adsblol_mil_url(relay.as_deref()), "ADSB.LOL-MIL", None),
                     (aircraft::adsblol_ladd_url(relay.as_deref()), "ADSB.LOL", None),
+                    (aircraft::adsblol_pia_url(relay.as_deref()), "ADSB.LOL", None),
                 ];
-                for &(hlat, hlon) in &batch_hubs {
-                    adsb_reqs.push((
-                        aircraft::adsblol_point_url(hlat, hlon, 250, relay.as_deref()),
-                        "ADSB.LOL",
-                        Some((hlat, hlon)),
-                    ));
+                // Distribute the 4 rotating hubs across airplanes.live, adsb.fi v3, adsb.one, and adsb.lol
+                // so every provider stays well under 1 req/s while we merge all 4 volunteer meshes!
+                for (i, &(hlat, hlon)) in batch_hubs.iter().enumerate() {
+                    let (url, tag) = match (hub_idx + i) % 4 {
+                        0 => (aircraft::airplanes_live_point_url(hlat, hlon, 250), "AIRPLANES.LIVE"),
+                        1 => (aircraft::adsbfi_point_url(hlat, hlon, 250), "ADSB.FI"),
+                        2 => (aircraft::adsbone_point_url(hlat, hlon, 250), "ADSB.ONE"),
+                        _ => (aircraft::adsblol_point_url(hlat, hlon, 250, relay.as_deref()), "ADSB.LOL"),
+                    };
+                    adsb_reqs.push((url, tag, Some((hlat, hlon))));
                 }
                 let adsb_fut = futures_util::future::join_all(adsb_reqs.into_iter().map(
                     |(u, tag, hub_coord)| {
@@ -1453,7 +1504,7 @@ async fn native_feed_supervisor(
                     opensky_cooldown_until = now_inst + std::time::Duration::from_secs(300);
                     if let Ok(mut g) = state.lock() {
                         g.air_meta.last_error =
-                            Some("OpenSky HTTP 429; using global ADSB.lol+ADSB.fi hubs for 5m".to_string());
+                            Some("OpenSky HTTP 429; using airplanes.live+ADSB.fi+ADSB.one+ADSB.lol hubs for 5m".to_string());
                     }
                 }
                 if let Some(body) = opensky_body {
@@ -1461,7 +1512,7 @@ async fn native_feed_supervisor(
                     if !parsed.is_empty() {
                         source_label = "OPENSKY".to_string();
                         for ac in parsed {
-                            combined.insert(ac.icao24.clone(), ac);
+                            aircraft::merge_aircraft_into(&mut combined, ac);
                         }
                     }
                 }
@@ -1473,31 +1524,15 @@ async fn native_feed_supervisor(
                         let parsed = aircraft::parse_adsblol_v2(&body, tag);
                         parsed_any = !parsed.is_empty();
                         for ac in parsed {
-                            // Always prefer richer ADSB.lol military/type metadata over bare OpenSky entry
-                            if let Some(existing) = combined.get_mut(&ac.icao24) {
-                                if ac.is_military {
-                                    existing.is_military = true;
-                                }
-                                if existing.aircraft_type.is_empty() && !ac.aircraft_type.is_empty() {
-                                    existing.aircraft_type = ac.aircraft_type.clone();
-                                }
-                                if existing.registration.is_empty() && !ac.registration.is_empty() {
-                                    existing.registration = ac.registration.clone();
-                                }
-                                if existing.emitter_category.is_empty()
-                                    && !ac.emitter_category.is_empty()
-                                {
-                                    existing.emitter_category = ac.emitter_category.clone();
-                                }
-                            } else {
-                                combined.insert(ac.icao24.clone(), ac);
-                            }
+                            aircraft::merge_aircraft_into(&mut combined, ac);
                         }
                         if parsed_any {
+                            let short_tag = tag.strip_suffix("-MIL").unwrap_or(tag);
                             if source_label.is_empty() {
-                                source_label = "ADSB.LOL".to_string();
-                            } else if !source_label.contains("ADSB.LOL") {
-                                source_label.push_str("+ADSB.LOL");
+                                source_label = short_tag.to_string();
+                            } else if !source_label.contains(short_tag) {
+                                source_label.push('+');
+                                source_label.push_str(short_tag);
                             }
                         }
                     }
@@ -1508,13 +1543,17 @@ async fn native_feed_supervisor(
                     }
                 }
 
-                // Per-hub polite fallback to opendata.adsb.fi (1.05s spacing) for EVERY hub that ADSB.lol 429'd/missed!
+                // Per-hub polite fallback to opendata.adsb.fi v3 / airplanes.live (1.05s spacing) for ANY missed hub!
                 if !missed_hubs.is_empty() {
                     for (fi_idx, (hlat, hlon)) in missed_hubs.into_iter().take(4).enumerate() {
                         if fi_idx > 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(1080)).await;
                         }
-                        let u = aircraft::adsbfi_point_url(hlat, hlon, 250);
+                        let (u, tag) = if fi_idx % 2 == 0 {
+                            (aircraft::adsbfi_point_url(hlat, hlon, 250), "ADSB.FI")
+                        } else {
+                            (aircraft::airplanes_live_point_url(hlat, hlon, 250), "AIRPLANES.LIVE")
+                        };
                         if let Ok(resp) = client
                             .get(&u)
                             .timeout(std::time::Duration::from_secs(6))
@@ -1523,25 +1562,14 @@ async fn native_feed_supervisor(
                         {
                             if resp.status().is_success() {
                                 if let Ok(body) = resp.text().await {
-                                    for ac in aircraft::parse_adsblol_v2(&body, "ADSB.FI") {
-                                        if let Some(existing) = combined.get_mut(&ac.icao24) {
-                                            if ac.is_military {
-                                                existing.is_military = true;
-                                            }
-                                            if existing.aircraft_type.is_empty() && !ac.aircraft_type.is_empty() {
-                                                existing.aircraft_type = ac.aircraft_type.clone();
-                                            }
-                                            if existing.registration.is_empty() && !ac.registration.is_empty() {
-                                                existing.registration = ac.registration.clone();
-                                            }
-                                        } else {
-                                            combined.insert(ac.icao24.clone(), ac);
-                                        }
+                                    for ac in aircraft::parse_adsblol_v2(&body, tag) {
+                                        aircraft::merge_aircraft_into(&mut combined, ac);
                                     }
                                     if source_label.is_empty() {
-                                        source_label = "ADSB.FI".to_string();
-                                    } else if !source_label.contains("ADSB.FI") {
-                                        source_label.push_str("+ADSB.FI");
+                                        source_label = tag.to_string();
+                                    } else if !source_label.contains(tag) {
+                                        source_label.push('+');
+                                        source_label.push_str(tag);
                                     }
                                 }
                             }
@@ -1549,23 +1577,44 @@ async fn native_feed_supervisor(
                     }
                 }
 
+                let mut snap_cache_bytes: Option<Vec<u8>> = None;
                 if let Ok(mut g) = state.lock() {
                     if !combined.is_empty() {
-                        // 240s retention ALWAYS preserves fresh regional/viewport tracks across full 20-hub rotation
-                        // even when OpenSky returns a sparse snapshot!
-                        let cutoff = Utc::now() - chrono::Duration::seconds(240);
-                        for old in g.aircraft.drain(..) {
-                            if let Some(new_ac) = combined.get_mut(&old.icao24) {
-                                new_ac.carry_trail_from(&old);
-                            } else if old.updated_utc > cutoff {
-                                combined.insert(old.icao24.clone(), old);
-                            }
+                        // 240s retention preserves cruise tracks across 20-hub rotation,
+                        // while landed/low-altitude tracks expire after 75s so shut-down transponders clear cleanly.
+                        let now_utc = Utc::now();
+                        let cutoff = now_utc - chrono::Duration::seconds(240);
+                        let gnd_cutoff = now_utc - chrono::Duration::seconds(75);
+                        let mut merged: HashMap<String, Aircraft> = g
+                            .aircraft
+                            .drain(..)
+                            .filter(|old| {
+                                let min_ts = if old.on_ground || old.alt_m < 600.0 {
+                                    gnd_cutoff
+                                } else {
+                                    cutoff
+                                };
+                                old.updated_utc > min_ts
+                            })
+                            .map(|a| (a.icao24.clone(), a))
+                            .collect();
+                        for (_, ac) in combined.drain() {
+                            aircraft::merge_aircraft_into(&mut merged, ac);
                         }
-                        g.aircraft = combined.into_values().collect();
-                        g.air_meta.mark_live(source_label);
+                        g.aircraft = merged.into_values().collect();
+                        g.air_meta.mark_live(source_label.clone());
+                        let snap = aircraft::RelayGlobalAircraftResponse {
+                            updated_unix: now_utc.timestamp(),
+                            source: source_label,
+                            aircraft: g.aircraft.iter().map(Aircraft::to_wire).collect(),
+                        };
+                        snap_cache_bytes = serde_json::to_vec(&snap).ok();
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(18)).await;
+                if let Some(b) = snap_cache_bytes {
+                    crate::config::write_cache_file("aircraft_snapshot.json", &b);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(16)).await;
             }
         });
     }
@@ -4149,7 +4198,52 @@ pub fn request_aircraft_enrichment(
                 }
             }
 
-            if !relay_satisfied && need_airframe {
+            if !relay_satisfied && (need_airframe || (need_route && cs_norm.len() >= 3)) {
+                // Fast combined aircraft + route lookup from adsbdb.com (single HTTP call, keyless <512 req/min!)
+                if let Ok(resp) = client
+                    .get(aircraft::adsbdb_aircraft_url(&key, &cs_norm))
+                    .timeout(std::time::Duration::from_secs(6))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            if aircraft::parse_adsbdb_enrichment(&body, &mut base_enr) {
+                                let now_u = Utc::now().timestamp();
+                                if !base_enr.registration.is_empty() || !base_enr.model.is_empty() {
+                                    base_enr.airframe_fetched_unix = now_u;
+                                }
+                                if !base_enr.origin_icao.is_empty() {
+                                    base_enr.route_callsign = cs_norm.clone();
+                                    base_enr.route_fetched_unix = now_u;
+                                    if let Some((la, lo)) = base_enr.origin_lat_lon {
+                                        new_airports.push((
+                                            base_enr.origin_icao.clone(),
+                                            aircraft::CachedAirport {
+                                                label: base_enr.origin_name.clone(),
+                                                lat_deg: la,
+                                                lon_deg: lo,
+                                            },
+                                        ));
+                                    }
+                                    if let Some((la, lo)) = base_enr.dest_lat_lon {
+                                        new_airports.push((
+                                            base_enr.dest_icao.clone(),
+                                            aircraft::CachedAirport {
+                                                label: base_enr.dest_name.clone(),
+                                                lat_deg: la,
+                                                lon_deg: lo,
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !relay_satisfied && need_airframe && base_enr.model.is_empty() {
                 if let Ok(resp) = client
                     .get(aircraft::hexdb_aircraft_url(&key))
                     .timeout(std::time::Duration::from_secs(7))
@@ -4165,7 +4259,7 @@ pub fn request_aircraft_enrichment(
                 base_enr.airframe_fetched_unix = Utc::now().timestamp();
             }
 
-            if !relay_satisfied && need_route && cs_norm.len() >= 3 {
+            if !relay_satisfied && need_route && cs_norm.len() >= 3 && base_enr.origin_icao.is_empty() {
                 if let Ok(resp) = client
                     .get(aircraft::hexdb_route_url(&cs_norm))
                     .timeout(std::time::Duration::from_secs(7))
@@ -5483,11 +5577,18 @@ pub fn request_viewport_aircraft(
         (lon_deg * 0.5).round() as i32,
     );
     let now_utc = Utc::now();
+    // Tighter radius & faster refresh when zoomed into airports/cockpit/chase view (< 80 km)!
+    let dist_nm: u32 = if alt_km < 80.0 { 80 } else { 250 };
+    let ttl_secs = if alt_km < 80.0 {
+        if relay_url.is_some() { 6 } else { 8 }
+    } else {
+        20
+    };
     {
         let Ok(mut g) = state.lock() else { return };
         if g.viewport_aircraft_key == Some(key)
             && g.viewport_aircraft_ts
-                .is_some_and(|ts| (now_utc - ts).num_seconds() < 25)
+                .is_some_and(|ts| (now_utc - ts).num_seconds() < ttl_secs)
         {
             return;
         }
@@ -5499,13 +5600,13 @@ pub fn request_viewport_aircraft(
     {
         shared_bg_runtime().spawn(async move {
             let client = shared_http_client();
-            let mut parsed = Vec::new();
+            let mut parsed: Vec<Aircraft> = Vec::new();
             let mut src_tag = "RELAY";
 
-            // When self-hosted relay is active, ALWAYS query relay's cached `/api/aircraft/point`
+            // When self-hosted relay is active, ALWAYS query relay's multi-source cached `/api/aircraft/point`
             // first so the client never directly hammers upstream ADS-B APIs!
             if let Some(ref rbase) = relay_url {
-                let relay_pt = aircraft::adsblol_point_url(lat_deg, lon_deg, 250, Some(rbase));
+                let relay_pt = aircraft::adsblol_point_url(lat_deg, lon_deg, dist_nm, Some(rbase));
                 if let Ok(resp) = client
                     .get(&relay_pt)
                     .timeout(std::time::Duration::from_secs(7))
@@ -5514,7 +5615,11 @@ pub fn request_viewport_aircraft(
                 {
                     if resp.status().is_success() {
                         if let Ok(body) = resp.text().await {
-                            parsed = aircraft::parse_adsblol_v2(&body, "TERRA-RELAY");
+                            if let Some((_, list)) = aircraft::parse_relay_global_aircraft(&body) {
+                                parsed = list;
+                            } else {
+                                parsed = aircraft::parse_adsblol_v2(&body, "TERRA-RELAY");
+                            }
                             src_tag = "RELAY";
                         }
                     }
@@ -5522,32 +5627,55 @@ pub fn request_viewport_aircraft(
             }
 
             if parsed.is_empty() && relay_url.is_none() {
-                let fi_url = aircraft::adsbfi_point_url(lat_deg, lon_deg, 250);
-                if let Ok(resp) = client
-                    .get(&fi_url)
-                    .timeout(std::time::Duration::from_secs(7))
-                    .send()
-                    .await
-                {
+                // Aggregate two complementary community networks in parallel (airplanes.live + adsb.fi v3)
+                // with adsb.one fallback for maximum airport & regional accuracy!
+                let al_url = aircraft::airplanes_live_point_url(lat_deg, lon_deg, dist_nm);
+                let fi_url = aircraft::adsbfi_point_url(lat_deg, lon_deg, dist_nm);
+                let (al_res, fi_res) = tokio::join!(
+                    client.get(&al_url).timeout(std::time::Duration::from_secs(6)).send(),
+                    client.get(&fi_url).timeout(std::time::Duration::from_secs(6)).send(),
+                );
+                let mut got_al = false;
+                let mut got_fi = false;
+                if let Ok(resp) = al_res {
                     if resp.status().is_success() {
                         if let Ok(body) = resp.text().await {
-                            parsed = aircraft::parse_adsblol_v2(&body, "ADSB.FI");
-                            src_tag = "ADSB.FI";
+                            let list = aircraft::parse_adsblol_v2(&body, "AIRPLANES.LIVE");
+                            if !list.is_empty() {
+                                got_al = true;
+                                parsed.extend(list);
+                            }
                         }
                     }
                 }
+                if let Ok(resp) = fi_res {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            let list = aircraft::parse_adsblol_v2(&body, "ADSB.FI");
+                            if !list.is_empty() {
+                                got_fi = true;
+                                parsed.extend(list);
+                            }
+                        }
+                    }
+                }
+                src_tag = match (got_al, got_fi) {
+                    (true, true) => "AIRPLANES.LIVE+ADSB.FI",
+                    (true, false) => "AIRPLANES.LIVE",
+                    (false, true) => "ADSB.FI",
+                    (false, false) => "ADSB.ONE",
+                };
                 if parsed.is_empty() {
-                    let lol_url = aircraft::adsblol_point_url(lat_deg, lon_deg, 250, None);
+                    let one_url = aircraft::adsbone_point_url(lat_deg, lon_deg, dist_nm);
                     if let Ok(resp) = client
-                        .get(&lol_url)
+                        .get(&one_url)
                         .timeout(std::time::Duration::from_secs(6))
                         .send()
                         .await
                     {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
-                                parsed = aircraft::parse_adsblol_v2(&body, "ADSB.LOL");
-                                src_tag = "ADSB.LOL";
+                                parsed = aircraft::parse_adsblol_v2(&body, "ADSB.ONE");
                             }
                         }
                     }
@@ -5560,11 +5688,8 @@ pub fn request_viewport_aircraft(
                         .drain(..)
                         .map(|a| (a.icao24.clone(), a))
                         .collect();
-                    for mut ac in parsed {
-                        if let Some(old) = by_id.get(&ac.icao24) {
-                            ac.carry_trail_from(old);
-                        }
-                        by_id.insert(ac.icao24.clone(), ac);
+                    for ac in parsed {
+                        aircraft::merge_aircraft_into(&mut by_id, ac);
                     }
                     g.aircraft = by_id.into_values().collect();
                     g.air_meta.mark_live(format!("{src_tag}+VIEWPORT"));

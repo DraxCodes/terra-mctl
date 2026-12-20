@@ -90,7 +90,7 @@ fn spherical_ground_half_km(alt_km: f64, half_angle_rad: f64) -> f64 {
 }
 
 /// Computes the viewport bounding box in continuous tile coordinates `(z, tx0, tx1, ty0, ty1, cx, cy)`.
-fn viewport_tile_bounds(
+pub(crate) fn viewport_tile_bounds(
     lat_deg: f64,
     lon_deg: f64,
     alt_km: f64,

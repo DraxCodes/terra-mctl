@@ -17,6 +17,37 @@ struct FrameUniforms {
 @group(0) @binding(0)
 var<uniform> u: FrameUniforms;
 
+struct SatTileUniforms {
+    // [sat_blend (0..1), max_zoom_loaded, is_hybrid (0/1), is_flight_view (0/1)]
+    params: vec4<f32>,
+    // Open-addressing hash table: [x, y, z, layer_plus_1] (layer_plus_1 == 0 -> empty)
+    table: array<vec4<u32>, 512>,
+};
+
+@group(1) @binding(0)
+var<uniform> sat: SatTileUniforms;
+@group(1) @binding(1)
+var sat_tex: texture_2d_array<f32>;
+@group(1) @binding(2)
+var sat_sampler: sampler;
+
+const PI_F: f32 = 3.14159265359;
+
+fn lookup_sat_tile(z: u32, x: u32, y: u32) -> i32 {
+    let start = ((z * 73856093u) ^ (x * 19349663u) ^ (y * 83492791u)) & 511u;
+    for (var probe: u32 = 0u; probe < 24u; probe = probe + 1u) {
+        let idx = (start + probe) & 511u;
+        let entry = sat.table[idx];
+        if (entry.w == 0u) {
+            return -1;
+        }
+        if (entry.x == x && entry.y == y && entry.z == z) {
+            return i32(entry.w - 1u);
+        }
+    }
+    return -1;
+}
+
 struct SurfaceIn {
     @location(0) pos_globe: vec3<f32>,
     @location(1) normal_globe: vec3<f32>,
@@ -92,12 +123,18 @@ fn vs_surface(in: SurfaceIn) -> SurfaceOut {
     let morph = u.camera_right.w;
     let z_flat = select(0.0, 0.0008, in.surface_kind > 0.5);
     let flat_pos = vec3<f32>(in.pos_flat.x, in.pos_flat.y, z_flat);
-    let world = mix(in.pos_globe, flat_pos, morph);
+    let n_globe = normalize(in.normal_globe);
+    // In Satellite / Hybrid mode (once global tiles load), raise the seamless continuous WGS-84
+    // surface sphere to the 3,430m datum (25m beneath hybrid roads/runways & 55m beneath landed planes)
+    // so satellite coastlines & runways align with zero parallax and zero 110m land-mesh cliff edges!
+    let sat_lift = select(0.0, 0.0005378, sat.params.x > 0.5 && sat.params.y >= 2.0 && in.surface_kind < 0.5);
+    let globe_pos = in.pos_globe + n_globe * sat_lift;
+    let world = mix(globe_pos, flat_pos, morph);
 
     var out: SurfaceOut;
     out.clip_pos = u.view_proj * vec4<f32>(world, 1.0);
     out.world_pos = world;
-    out.normal_globe = normalize(in.normal_globe);
+    out.normal_globe = n_globe;
     out.lon_lat = in.lon_lat;
     out.surface_kind = in.surface_kind;
     return out;
@@ -127,6 +164,26 @@ fn fs_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
     let subtle_var = 0.95 + 0.10 * topo; // restrained ±5% land/ocean texture
     let grain = 0.97 + 0.06 * value_noise(in.lon_lat * 1.9);
     let polar_ice = smoothstep(66.0, 82.0, abs(in.lon_lat.y) + (topo - 0.5) * 8.0);
+    let is_flight = sat.params.w > 0.5;
+    let sat_blend = clamp(sat.params.x, 0.0, 1.0);
+
+    // Precompute exact WGS-84 geodetic lon/lat per pixel in 3D mode (eliminates chord interpolation warp!)
+    var sample_lon = in.lon_lat.x;
+    var sample_lat = in.lon_lat.y;
+    if (morph < 0.01) {
+        let wp = in.world_pos;
+        let horiz = max(length(vec2<f32>(wp.x, wp.z)), 1e-6);
+        sample_lon = atan2(-wp.z, wp.x) * (180.0 / PI_F);
+        sample_lat = atan2(wp.y / 0.99330562, horiz) * (180.0 / PI_F);
+    }
+    let lon_m = clamp(sample_lon, -180.0, 180.0);
+    let lat_m = clamp(sample_lat, -85.0511, 85.0511);
+    let lat_rad = lat_m * (PI_F / 180.0);
+    let merc_u = (lon_m + 180.0) / 360.0;
+    let merc_v = (1.0 - log(tan(lat_rad) + 1.0 / cos(lat_rad)) / PI_F) * 0.5;
+    let merc_uv = vec2<f32>(merc_u, merc_v);
+    let dux = dpdx(merc_uv);
+    let duy = dpdy(merc_uv);
 
     var col = vec3<f32>(0.0);
 
@@ -263,6 +320,76 @@ fn fs_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
         col = select(ocean, land, is_land);
     }
 
+    // In Vector cockpit/chase view, deepen flat land contrast & add subtle multi-scale relief
+    // so distant ground ahead of the aircraft reads like sleek dark tactical terrain instead of flat green!
+    if (is_flight && sat_blend < 0.05) {
+        let fine_topo = fbm(in.lon_lat * vec2<f32>(4.2, 4.2));
+        let micro_grid = 0.92 + 0.16 * fine_topo;
+        if (is_land) {
+            col *= (0.48 * micro_grid);
+        } else {
+            col *= (0.58 * (0.94 + 0.12 * fine_topo));
+        }
+    }
+
+    // Photorealistic Satellite / Hybrid Surface Sampling (O(1) multi-zoom atlas with parent-chain fallback!)
+    if (sat_blend > 0.01 && sat.params.y >= 1.5) {
+        let max_z = min(i32(sat.params.y + 0.5), 16);
+        var best_layer: i32 = -1;
+        var best_uv = vec2<f32>(0.5, 0.5);
+        var best_scale: f32 = 4.0;
+        for (var z: i32 = max_z; z >= 2; z = z - 1) {
+            let n_u = 1u << u32(z);
+            let n_f = f32(n_u);
+            let tx = min(u32(floor(merc_u * n_f)), n_u - 1u);
+            let ty = min(u32(floor(merc_v * n_f)), n_u - 1u);
+            let layer = lookup_sat_tile(u32(z), tx, ty);
+            if (layer >= 0) {
+                best_layer = layer;
+                let lu = merc_u * n_f - f32(tx);
+                let lv = merc_v * n_f - f32(ty);
+                best_uv = clamp(vec2<f32>(lu, lv), vec2<f32>(0.002), vec2<f32>(0.998));
+                best_scale = n_f;
+                break;
+            }
+        }
+        if (best_layer >= 0) {
+            let sat_rgb = textureSampleGrad(
+                sat_tex,
+                sat_sampler,
+                best_uv,
+                best_layer,
+                dux * best_scale,
+                duy * best_scale,
+            ).rgb;
+            // Restrained physically-balanced solar lighting keeping bright clouds/deserts below HDR bloom,
+            // while preserving rich terrain legibility during twilight/night in cockpit & chase views!
+            let night_floor = select(0.32, 0.62, is_flight);
+            let sat_light = select(0.92, mix(night_floor, 1.04, day), day_night_on);
+            var sat_col = sat_rgb * sat_light;
+            // Subtle warm golden sunset cast near the terminator
+            sat_col += hex_rgb(255.0, 146.0, 78.0) * sunset * 0.035;
+            col = mix(col, sat_col, sat_blend);
+        }
+    }
+
+    // Physical Beer-Lambert distance-based aerial perspective haze in Cockpit / Chase / low-alt 3D views:
+    // keeps foreground 0..40 km razor-sharp & photorealistic while blending far 180..400 km horizon into sky!
+    if ((is_flight || u.camera_pos.w < 1.04) && morph < 0.1) {
+        let low_alt_w = select(1.0 - smoothstep(1.006, 1.04, u.camera_pos.w), 1.0, is_flight);
+        let dist_km = length(u.camera_pos.xyz - in.world_pos) * 6378.137;
+        let haze = (1.0 - exp(-max(dist_km - 36.0, 0.0) / 220.0)) * low_alt_w;
+        let haze_warm = hex_rgb(138.0, 92.0, 66.0) * mix(0.38, 0.85, day);
+        let haze_cool = hex_rgb(48.0, 78.0, 114.0) * mix(0.34, 0.76, day);
+        let sat_haze = mix(haze_cool, haze_warm, 0.45 + 0.40 * sunset);
+        var vec_haze = hex_rgb(82.0, 62.0, 48.0) * 0.65;
+        if (theme == 0) { vec_haze = mix(hex_rgb(24.0, 62.0, 48.0), hex_rgb(112.0, 74.0, 52.0), 0.55) * 0.62; }
+        else if (theme == 1) { vec_haze = hex_rgb(122.0, 74.0, 36.0) * 0.62; }
+        else if (theme == 3) { vec_haze = mix(hex_rgb(42.0, 64.0, 96.0), hex_rgb(122.0, 82.0, 58.0), 0.48) * 0.65; }
+        let final_haze = mix(vec_haze, sat_haze, sat_blend);
+        col = mix(col, final_haze, clamp(haze * 0.78, 0.0, 0.78));
+    }
+
     return vec4<f32>(col, 1.0);
 }
 
@@ -292,7 +419,7 @@ fn vs_atmosphere(in: SurfaceIn) -> AtmoOut {
 fn fs_atmosphere(in: AtmoOut) -> @location(0) vec4<f32> {
     let morph = u.camera_right.w;
     let theme = i32(u.viewport.z + 0.5);
-    let fade = 1.0 - smoothstep(0.0, 0.35, morph);
+    let fade = (1.0 - smoothstep(0.0, 0.35, morph)) * smoothstep(1.012, 1.028, u.camera_pos.w);
     if (fade <= 0.005 || theme == 5) {
         discard;
     }

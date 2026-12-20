@@ -266,6 +266,16 @@ pub fn sample_geodesic_circle(
     pts
 }
 
+/// Great-circle surface distance in kilometers between two WGS-84 coordinates.
+pub fn haversine_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f64 {
+    let dlat = (lat2_deg - lat1_deg).to_radians();
+    let dlon = (lon2_deg - lon1_deg).to_radians();
+    let lat1 = lat1_deg.to_radians();
+    let lat2 = lat2_deg.to_radians();
+    let a = (dlat * 0.5).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon * 0.5).sin().powi(2);
+    2.0 * WGS84_A_KM * a.sqrt().min(1.0).asin()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
