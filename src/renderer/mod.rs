@@ -25,7 +25,7 @@ use crate::feeds::satellite_tiles::{
 };
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
-use crate::feeds::vector_tiles::{VecPolyVertex, VecSegInstance};
+use crate::feeds::vector_tiles::{VecBuildingVertex, VecPolyVertex, VecSegInstance};
 use crate::feeds::weather::{
     ATMOS_TEX_H, ATMOS_TEX_W, GLOBAL_RADAR_H, GLOBAL_RADAR_W, GLOBAL_SAT_H, GLOBAL_SAT_W,
     LOCAL_RADAR_H, LOCAL_RADAR_W,
@@ -89,6 +89,7 @@ struct WindParticle {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct VectorMapUniforms {
     params: [f32; 4],
+    building_params: [f32; 4],
     water_col: [f32; 4],
     park_col: [f32; 4],
     apron_col: [f32; 4],
@@ -103,6 +104,7 @@ struct VectorMapUniforms {
 
 const MAX_VEC_POLY_VERTS: usize = crate::feeds::vector_tiles::MAX_SCENE_POLY_VERTS;
 const MAX_VEC_SEG_INSTS: usize = crate::feeds::vector_tiles::MAX_SCENE_ROAD_SEGS;
+const MAX_VEC_BUILDING_VERTS: usize = crate::feeds::vector_tiles::MAX_SCENE_BUILDING_VERTS;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -259,6 +261,7 @@ struct ScenePipelines {
     surface_pipeline: wgpu::RenderPipeline,
     vec_poly_pipeline: wgpu::RenderPipeline,
     vec_seg_pipeline: wgpu::RenderPipeline,
+    vec_building_pipeline: wgpu::RenderPipeline,
     atmosphere_pipeline: wgpu::RenderPipeline,
     aurora_pipeline: wgpu::RenderPipeline,
     weather_pipeline: wgpu::RenderPipeline,
@@ -338,13 +341,17 @@ pub struct PlanetRenderer {
     draw_weather_shell: bool,
     uploaded_global_sat_version: u64,
 
-    // Native GPU Vector Map (MVT / PMTiles) polygon + screen-space AA road/runway ribbon resources
+    // Native GPU Vector Map (MVT / PMTiles) polygon + screen-space AA road/runway + 3D extruded buildings
     vec_uniform_buf: wgpu::Buffer,
     vec_bind_group: wgpu::BindGroup,
     vec_poly_vb: wgpu::Buffer,
     vec_poly_count: u32,
     vec_seg_vb: wgpu::Buffer,
     vec_seg_count: u32,
+    vec_building_vb: wgpu::Buffer,
+    vec_building_count: u32,
+    buildings_3d_enabled: bool,
+    draw_buildings_3d: bool,
     uploaded_vector_version: u64,
 
     // Render pipelines (rebuilt cleanly when MSAA sample_count changes)
@@ -827,11 +834,12 @@ impl PlanetRenderer {
             push_constant_ranges: &[],
         });
 
-        // Native GPU Vector Map (MVT / PMTiles) polygons + screen-space AA roads/runways/CAD buildings
+        // Native GPU Vector Map (MVT / PMTiles) polygons + screen-space AA roads/runways/CAD + 3D buildings
         let vec_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("VectorMapUniforms"),
             contents: bytemuck::bytes_of(&VectorMapUniforms {
                 params: [0.0; 4],
+                building_params: [0.0; 4],
                 water_col: [0.02, 0.08, 0.12, 0.92],
                 park_col: [0.04, 0.11, 0.07, 0.52],
                 apron_col: [0.08, 0.14, 0.12, 0.85],
@@ -875,6 +883,12 @@ impl PlanetRenderer {
         let vec_seg_vb = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("VectorSegVB"),
             size: (MAX_VEC_SEG_INSTS * std::mem::size_of::<VecSegInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vec_building_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VectorBuilding3DVB"),
+            size: (MAX_VEC_BUILDING_VERTS * std::mem::size_of::<VecBuildingVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1178,6 +1192,10 @@ impl PlanetRenderer {
             vec_poly_count: 0,
             vec_seg_vb,
             vec_seg_count: 0,
+            vec_building_vb,
+            vec_building_count: 0,
+            buildings_3d_enabled: true,
+            draw_buildings_3d: false,
             uploaded_vector_version: 0,
             pipeline_resources,
             scene_pipelines,
@@ -1259,9 +1277,10 @@ impl PlanetRenderer {
     }
 
     /// Apply hardware-probed `RenderQuality` budgets (4x MSAA on capable desktop GPUs,
-    /// multiresolution Kawase bloom toggle, etc.) cleanly at startup or on preset change.
+    /// multiresolution Kawase bloom toggle, 3D extruded buildings toggle) cleanly at startup or on preset change.
     pub fn apply_quality(&mut self, device: &wgpu::Device, quality: &crate::quality::RenderQuality) {
         self.multires_bloom = quality.multires_bloom;
+        self.buildings_3d_enabled = quality.buildings_3d;
         self.set_sample_count(device, quality.scene_sample_count);
     }
 
@@ -1597,6 +1616,16 @@ impl PlanetRenderer {
                 );
             }
             self.vec_seg_count = scount as u32;
+
+            let bcount = telemetry.vector_scene.building_verts.len().min(MAX_VEC_BUILDING_VERTS);
+            if bcount > 0 {
+                queue.write_buffer(
+                    &self.vec_building_vb,
+                    0,
+                    bytemuck::cast_slice(&telemetry.vector_scene.building_verts[..bcount]),
+                );
+            }
+            self.vec_building_count = bcount as u32;
             self.uploaded_vector_version = telemetry.vector_scene.version;
         }
 
@@ -1656,11 +1685,29 @@ impl PlanetRenderer {
         // Fade minor streets & building outlines smoothly above 45 km so regional maps never turn noisy!
         let minor_zoom_fade = ((65.0 - eff_alt_vec) / 48.0).clamp(0.20, 1.0) as f32;
         let outline_zoom_fade = ((38.0 - eff_alt_vec) / 28.0).clamp(0.14, 1.0) as f32;
+        // Smoothly fade 3D extruded buildings in from flat footprints (>25 km or 2D flat) to full
+        // shaded sun-lit 3D architecture (<18 km in 3D mode), while fading out CAD outlines to prevent moire!
+        let bldg_3d_alpha = if self.buildings_3d_enabled
+            && config.layers.street_detail
+            && telemetry.vector_scene.valid
+            && config.map_style != MapStyle::Satellite
+            && self.vec_building_count > 0
+        {
+            let alt_fade = ((25.0 - eff_alt_vec) / 7.0).clamp(0.0, 1.0) as f32;
+            let morph_fade = 1.0 - (camera.morph / 0.25).clamp(0.0, 1.0);
+            alt_fade * morph_fade
+        } else {
+            0.0
+        };
+        self.draw_buildings_3d = bldg_3d_alpha > 0.01;
+        let building_params = [bldg_3d_alpha, if is_hybrid { 1.0 } else { 0.0 }, 0.0, 0.0];
+
         // Calibrated LINEAR HDR cartographic palettes (strictly below the Y > 0.58 bloom threshold so
         // roads & street grids are refined, hierarchical, and NEVER blinding white!).
         let mut vec_uniforms = match config.theme {
             crate::config::StyleTheme::MctlGreen => VectorMapUniforms {
                 params: [vec_opacity, 0.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                building_params,
                 water_col: [0.006, 0.028, 0.036, 0.94],
                 park_col: [0.014, 0.062, 0.034, 0.55],
                 apron_col: [0.028, 0.072, 0.056, 0.85],
@@ -1674,6 +1721,7 @@ impl PlanetRenderer {
             },
             crate::config::StyleTheme::MctlAmber => VectorMapUniforms {
                 params: [vec_opacity, 1.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                building_params,
                 water_col: [0.016, 0.012, 0.008, 0.94],
                 park_col: [0.045, 0.032, 0.012, 0.48],
                 apron_col: [0.068, 0.045, 0.018, 0.84],
@@ -1687,6 +1735,7 @@ impl PlanetRenderer {
             },
             crate::config::StyleTheme::Matrix => VectorMapUniforms {
                 params: [vec_opacity, 2.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                building_params,
                 water_col: [0.004, 0.016, 0.010, 0.94],
                 park_col: [0.008, 0.044, 0.018, 0.46],
                 apron_col: [0.016, 0.062, 0.028, 0.82],
@@ -1700,6 +1749,7 @@ impl PlanetRenderer {
             },
             crate::config::StyleTheme::CrispModern => VectorMapUniforms {
                 params: [vec_opacity, 3.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                building_params,
                 water_col: [0.014, 0.034, 0.068, 0.95],
                 park_col: [0.022, 0.058, 0.052, 0.52],
                 apron_col: [0.046, 0.068, 0.102, 0.86],
@@ -1713,6 +1763,7 @@ impl PlanetRenderer {
             },
             crate::config::StyleTheme::UltraOrbital => VectorMapUniforms {
                 params: [vec_opacity, 4.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                building_params,
                 water_col: [0.010, 0.026, 0.058, 0.95],
                 park_col: [0.018, 0.048, 0.044, 0.48],
                 apron_col: [0.036, 0.064, 0.098, 0.85],
@@ -1726,6 +1777,7 @@ impl PlanetRenderer {
             },
             crate::config::StyleTheme::NostromoBlueprint => VectorMapUniforms {
                 params: [vec_opacity, 5.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                building_params,
                 water_col: [0.012, 0.022, 0.024, 0.94],
                 park_col: [0.026, 0.036, 0.024, 0.46],
                 apron_col: [0.044, 0.056, 0.038, 0.84],
@@ -1738,6 +1790,10 @@ impl PlanetRenderer {
                 outline_col: [0.105, 0.135, 0.085, 0.32 * outline_zoom_fade],
             },
         };
+        // Smoothly suppress 2D building CAD wireframe outlines as 3D buildings fade in (zero moire!)
+        if bldg_3d_alpha > 0.01 {
+            vec_uniforms.outline_col[3] *= 1.0 - bldg_3d_alpha;
+        }
         // In Hybrid mode, let real satellite imagery show through by zeroing opaque polygon fills
         // and keeping roads refined so terrain remains the hero!
         if is_hybrid {
@@ -3259,6 +3315,13 @@ impl PlanetRenderer {
                     rpass.set_vertex_buffer(0, self.vec_seg_vb.slice(..));
                     rpass.draw(0..6, 0..self.vec_seg_count);
                 }
+                // Pass C: Depth-tested 3D Extruded Buildings (<25 km altitude in 3D mode)
+                if self.draw_buildings_3d && self.vec_building_count > 0 {
+                    rpass.set_pipeline(&self.scene_pipelines.vec_building_pipeline);
+                    rpass.set_bind_group(1, &self.vec_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, self.vec_building_vb.slice(..));
+                    rpass.draw(0..self.vec_building_count, 0..1);
+                }
             }
 
             // 1c. Skinned 3D Aircraft / Helicopter Exterior (Chase Camera View)
@@ -3975,6 +4038,72 @@ fn build_scene_pipelines(
         cache: None,
     });
 
+    let vec_building_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<VecBuildingVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32,
+            },
+        ],
+    };
+    let vec_building_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("VectorBuilding3DPipeline"),
+        layout: Some(&res.vec_pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &res.vec_shader,
+            entry_point: Some("vs_vec_building"),
+            buffers: &[vec_building_layout],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &res.vec_shader,
+            entry_point: Some("fs_vec_building"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: HDR_FORMAT,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: Default::default(),
+            bias: wgpu::DepthBiasState {
+                constant: -1,
+                slope_scale: -1.0,
+                clamp: 0.0,
+            },
+        }),
+        multisample,
+        multiview: None,
+        cache: None,
+    });
+
     let line_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<LineVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -4160,6 +4289,7 @@ fn build_scene_pipelines(
         surface_pipeline,
         vec_poly_pipeline,
         vec_seg_pipeline,
+        vec_building_pipeline,
         atmosphere_pipeline,
         aurora_pipeline,
         weather_pipeline,
@@ -4424,5 +4554,63 @@ mod tests {
         };
         let (d_n_nose, _) = distance_to_aircraft_silhouette(glam::Vec2::new(500.0, 292.0), &hit_n);
         assert!(d_n_nose < 0.25, "north nose should hit silhouette cleanly: {d_n_nose}");
+    }
+
+    #[test]
+    fn gpu_smoke_validates_all_shaders_msaa4_kawase_bloom_and_3d_buildings() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        })) else {
+            return; // Headless CI without GPU adapter: skip gracefully
+        };
+        let caps = crate::quality::AdapterCaps::probe(&adapter);
+        let desc = crate::quality::negotiate_device_descriptor(crate::quality::RuntimeHost::Headless, &adapter);
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc, None)) else {
+            return;
+        };
+
+        let geo = GeoDataset::build_embedded();
+        let mut tele = TelemetryState::new();
+        let cfg = AppConfig::default();
+        let cam = PlanetCamera::new(51.5074, -0.1278, 8.0, 16.0 / 9.0);
+
+        // 1) Test linear target (fs_post_srgb) + 4x MSAA switch + Kawase bloom + 3D buildings render pass
+        let mut r_unorm = PlanetRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, 128, 72, &geo);
+        assert_eq!(r_unorm.sample_count(), 1);
+        if caps.hdr_msaa4 && caps.depth_msaa4 {
+            r_unorm.set_sample_count(&device, 4);
+            assert_eq!(r_unorm.sample_count(), 4);
+        }
+        // Populate a valid 3D building vertex triangle so Pass C exercises the GPU pipeline
+        tele.vector_scene.valid = true;
+        tele.vector_scene.version = 1;
+        tele.vector_scene.building_verts = vec![
+            VecBuildingVertex { pos_globe: [0.0, 1.0, 0.0], normal: [0.0, 1.0, 0.0], pos_flat: [0.0, 0.0], shade: 1.15 },
+            VecBuildingVertex { pos_globe: [0.001, 1.0, 0.0], normal: [0.0, 1.0, 0.0], pos_flat: [0.01, 0.0], shade: 1.15 },
+            VecBuildingVertex { pos_globe: [0.0, 1.0, 0.001], normal: [0.0, 1.0, 0.0], pos_flat: [0.0, 0.01], shade: 1.15 },
+        ];
+        r_unorm.prepare_frame(&device, &queue, &cam, &cfg, &tele, &geo, 1.0);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("TestTargetUnorm"),
+            size: wgpu::Extent3d { width: 128, height: 72, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        r_unorm.render(&mut enc, &view, &cfg);
+        queue.submit(Some(enc.finish()));
+        device.poll(wgpu::Maintain::Wait);
+
+        // 2) Test sRGB target (fs_post_linear) to validate zero double-encode entry point too
+        let r_srgb = PlanetRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb, 128, 72, &geo);
+        assert_eq!(r_srgb.sample_count(), 1);
     }
 }

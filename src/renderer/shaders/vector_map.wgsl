@@ -17,6 +17,8 @@ struct FrameUniforms {
 struct VectorMapUniforms {
     // [opacity, theme_id, pixel_scale, valid]
     params: vec4<f32>,
+    // [bldg_3d_alpha (0..1), is_hybrid (0/1), 0.0, 0.0]
+    building_params: vec4<f32>,
     water_col: vec4<f32>,
     park_col: vec4<f32>,
     apron_col: vec4<f32>,
@@ -221,4 +223,88 @@ fn fs_vec_seg(in: SegOut) -> @location(0) vec4<f32> {
     }
 
     return vec4<f32>(col.rgb, col.a * aa * vm.params.x);
+}
+
+// ----------------------------------------------------------------------------
+// PASS C: Depth-Tested 3D Extruded Buildings (Sun-Lit Massing + Base AO + Roof Rim)
+// ----------------------------------------------------------------------------
+
+struct BuildingIn {
+    @location(0) pos_globe: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) pos_flat: vec2<f32>,
+    @location(3) shade: f32,
+};
+
+struct BuildingOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) shade: f32,
+};
+
+@vertex
+fn vs_vec_building(in: BuildingIn) -> BuildingOut {
+    var out: BuildingOut;
+    let morph = frame.camera_right.w;
+    let flat_pos = vec3<f32>(in.pos_flat.x, in.pos_flat.y, 0.00097);
+    let world = mix(in.pos_globe, flat_pos, morph);
+    out.clip_pos = frame.view_proj * vec4<f32>(world, 1.0);
+    out.world_pos = world;
+    out.normal = in.normal;
+    out.shade = in.shade;
+    return out;
+}
+
+@fragment
+fn fs_vec_building(in: BuildingOut) -> @location(0) vec4<f32> {
+    let b_alpha = vm.building_params.x * (1.0 - smoothstep(0.0, 0.25, frame.camera_right.w));
+    if (vm.params.w < 0.5 || b_alpha < 0.01) {
+        discard;
+    }
+
+    let n = normalize(in.normal);
+    let up = normalize(in.world_pos);
+    let v_dir = normalize(frame.camera_pos.xyz - in.world_pos);
+
+    // Compute reliable directional architectural key light:
+    // uses real solar direction during day, blending smoothly to a cool high-angle key at night/off
+    // so 3D city skylines always exhibit clean sunlit vs shadowed facade separation!
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(up.y) > 0.985);
+    let east = normalize(cross(up_ref, up));
+    let north = normalize(cross(up, east));
+    let fallback_key = normalize(up * 0.72 + east * 0.52 + north * 0.46);
+
+    let sun_raw = normalize(frame.sun_dir.xyz);
+    let sun_elev = dot(up, sun_raw);
+    let use_sun = select(0.0, smoothstep(-0.08, 0.22, sun_elev), frame.sun_dir.w > 0.5);
+    let key_dir = normalize(mix(fallback_key, sun_raw, use_sun));
+    let ndotl = max(dot(n, key_dir), 0.0);
+    let back_fill = max(dot(n, -key_dir), 0.0) * 0.14;
+
+    let is_hybrid = vm.building_params.y > 0.5;
+    // Theme-harmonized architectural base albedo (strictly below Y > 0.54 bloom threshold!)
+    let theme_base = vm.building_col.rgb * 1.45 + vm.outline_col.rgb * 0.18;
+    let hybrid_base = vec3<f32>(0.045, 0.056, 0.072);
+    let base_albedo = select(theme_base, mix(hybrid_base, theme_base, 0.35), is_hybrid);
+    let rim_tint = vm.primary_col.rgb * 0.45 + vec3<f32>(0.05, 0.07, 0.09);
+
+    var rgb: vec3<f32>;
+    if (in.shade > 1.0) {
+        // Architectural roof: crisp sky-lit surface with subtle Fresnel roof rim highlight (zero wireframe moire!)
+        let fresnel = pow(1.0 - clamp(dot(n, v_dir), 0.0, 1.0), 3.0);
+        let roof_lit = 0.88 + 0.56 * ndotl;
+        rgb = base_albedo * roof_lit * 1.18 + rim_tint * (fresnel * 0.14);
+    } else {
+        // Extruded exterior facade: vertical street-to-eave AO + strong sunlit/shadowed facade contrast
+        let ao = clamp(in.shade, 0.35, 0.92);
+        let wall_lit = (0.42 + 0.84 * ndotl + back_fill) * ao;
+        let eave_accent = smoothstep(0.80, 0.88, in.shade) * 0.07;
+        rgb = base_albedo * wall_lit + rim_tint * eave_accent;
+    }
+
+    // Clamp peak linear brightness safely below selective bloom threshold
+    rgb = min(rgb, vec3<f32>(0.46));
+    let final_alpha = clamp(select(b_alpha, b_alpha * 0.78, is_hybrid), 0.0, 1.0);
+    return vec4<f32>(rgb, final_alpha);
 }

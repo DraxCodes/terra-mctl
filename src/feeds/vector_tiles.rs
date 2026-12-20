@@ -19,9 +19,12 @@ pub const DEFAULT_DISK_VCACHE_TRIM_BYTES: u64 = 420 * 1024 * 1024;
 /// Default decoded RAM LRU cache capacity (640 tiles ≈ 50–85 MiB RAM).
 /// Keeps visible tiles + 1-ring pan preload + parent/child zoom layers hot for 0 ms pan/zoom!
 pub const DEFAULT_RAM_VTILE_CAPACITY: usize = 640;
-/// Maximum GPU vector polygon vertices & road segments composed into a single viewport scene.
+/// Maximum GPU vector polygon vertices, road segments & 3D building extrusion vertices composed into a single viewport scene.
 pub const MAX_SCENE_POLY_VERTS: usize = 650_000;
 pub const MAX_SCENE_ROAD_SEGS: usize = 450_000;
+pub const MAX_SCENE_BUILDING_VERTS: usize = 480_000;
+/// Base elevation datum (meters above WGS-84 ellipsoid) for 3D extruded buildings (flush with satellite 3,430m datum).
+pub const BUILDING_BASE_ALT_M: f64 = 3_435.0;
 /// Number of back-to-front segment draw-order buckets.
 pub const SEG_BUCKET_COUNT: usize = 9;
 
@@ -269,6 +272,24 @@ pub struct VecSegInstance {
     pub half_width_px: f32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct VecBuildingVertex {
+    pub pos_globe: [f32; 3],
+    pub normal: [f32; 3],
+    pub pos_flat: [f32; 2],
+    /// Wall vertices: 0.38 (street-level base AO) .. 0.88 (eave); Roof vertices: 1.15 (> 1.0 flags roof)
+    pub shade: f32,
+}
+
+/// Lightweight 3D building extrusion mesh (roof + exterior walls with outward normals & AO gradient)
+/// stored directly inside each z13/z14 `DecodedVectorTile`.
+#[derive(Debug, Clone, Default)]
+pub struct BuildingExtrusionMesh {
+    pub vertices: Vec<VecBuildingVertex>,
+    pub building_count: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorLabelKind {
     HighwayShield,
@@ -296,6 +317,8 @@ pub struct DecodedVectorTile {
     pub road_segs: Vec<VecSegInstance>,
     /// Slice `(start, end)` inside `road_segs` for each of the 9 priority buckets -> O(N) zero-sort compose!
     pub seg_buckets: [(usize, usize); SEG_BUCKET_COUNT],
+    /// 3D extruded architectural building geometry (populated at z13/z14).
+    pub buildings: BuildingExtrusionMesh,
     pub labels: Vec<VectorLabel>,
 }
 
@@ -434,6 +457,7 @@ pub struct VectorMapScene {
     pub tile_count: usize,
     pub poly_verts: Vec<VecPolyVertex>,
     pub road_segs: Vec<VecSegInstance>,
+    pub building_verts: Vec<VecBuildingVertex>,
     pub labels: Vec<VectorLabel>,
     pub version: u64,
 }
@@ -446,6 +470,7 @@ impl VectorMapScene {
             tile_count: 0,
             poly_verts: Vec::new(),
             road_segs: Vec::new(),
+            building_verts: Vec::new(),
             labels: Vec::new(),
             version: 0,
         }
@@ -469,15 +494,28 @@ pub fn compose_vector_scene_from_tiles(
         .map(|t| t.road_segs.len())
         .sum::<usize>()
         .min(MAX_SCENE_ROAD_SEGS);
+    let est_bldg: usize = tiles
+        .iter()
+        .map(|t| t.buildings.vertices.len())
+        .sum::<usize>()
+        .min(MAX_SCENE_BUILDING_VERTS);
 
     let mut poly_verts = Vec::with_capacity(est_poly);
     let mut road_segs = Vec::with_capacity(est_segs);
+    let mut building_verts = Vec::with_capacity(est_bldg);
     let mut labels = Vec::with_capacity(320);
 
     for tile in tiles {
         let avail_poly = MAX_SCENE_POLY_VERTS.saturating_sub(poly_verts.len());
         if avail_poly >= tile.poly_verts.len() {
             poly_verts.extend_from_slice(&tile.poly_verts);
+        }
+        let avail_bldg = MAX_SCENE_BUILDING_VERTS.saturating_sub(building_verts.len());
+        if avail_bldg >= tile.buildings.vertices.len() {
+            building_verts.extend_from_slice(&tile.buildings.vertices);
+        } else if avail_bldg >= 3 {
+            let take = (avail_bldg / 3) * 3;
+            building_verts.extend_from_slice(&tile.buildings.vertices[..take]);
         }
         if labels.len() < 560 {
             labels.extend(tile.labels.iter().cloned());
@@ -553,6 +591,7 @@ pub fn compose_vector_scene_from_tiles(
         tile_count: tiles.len(),
         poly_verts,
         road_segs,
+        building_verts,
         labels: deduped,
         version,
     }
@@ -573,10 +612,40 @@ pub fn compose_vector_scene(
 // PURE-RUST MVT v2 PROTOBUF DECODER (ZERO HEAVY DEPENDENCIES)
 // ============================================================================
 
-#[derive(Debug, Clone)]
-enum MvtVal {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MvtVal {
     Str(String),
-    Other,
+    Float(f32),
+    Double(f64),
+    Int(i64),
+    UInt(u64),
+    SInt(i64),
+    Bool(bool),
+}
+
+impl MvtVal {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            MvtVal::Float(v) => v.is_finite().then_some(*v as f64),
+            MvtVal::Double(v) => v.is_finite().then_some(*v),
+            MvtVal::Int(v) => Some(*v as f64),
+            MvtVal::UInt(v) => Some(*v as f64),
+            MvtVal::SInt(v) => Some(*v as f64),
+            MvtVal::Str(s) => s
+                .trim()
+                .trim_end_matches('m')
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite()),
+            MvtVal::Bool(_) => None,
+        }
+    }
+}
+
+#[inline]
+fn zigzag64(n: u64) -> i64 {
+    ((n >> 1) as i64) ^ (-((n & 1) as i64))
 }
 
 struct ProtoReader<'a> {
@@ -675,17 +744,33 @@ fn parse_mvt_value(bytes: &[u8]) -> Option<MvtVal> {
             }
             (2, 5) => {
                 if r.pos + 4 <= r.buf.len() {
-                    return Some(MvtVal::Other);
+                    let v = f32::from_le_bytes(r.buf[r.pos..r.pos + 4].try_into().ok()?);
+                    return Some(MvtVal::Float(v));
                 }
+                return None;
             }
             (3, 1) => {
                 if r.pos + 8 <= r.buf.len() {
-                    return Some(MvtVal::Other);
+                    let v = f64::from_le_bytes(r.buf[r.pos..r.pos + 8].try_into().ok()?);
+                    return Some(MvtVal::Double(v));
                 }
+                return None;
             }
-            (4, 0) | (5, 0) | (6, 0) | (7, 0) => {
-                let _ = r.read_varint()?;
-                return Some(MvtVal::Other);
+            (4, 0) => {
+                let v = r.read_varint()?;
+                return Some(MvtVal::Int(v as i64));
+            }
+            (5, 0) => {
+                let v = r.read_varint()?;
+                return Some(MvtVal::UInt(v));
+            }
+            (6, 0) => {
+                let v = r.read_varint()?;
+                return Some(MvtVal::SInt(zigzag64(v)));
+            }
+            (7, 0) => {
+                let v = r.read_varint()?;
+                return Some(MvtVal::Bool(v != 0));
             }
             _ => r.skip(wt)?,
         }
@@ -836,7 +921,50 @@ fn clean_road_shield(raw: &str) -> Option<&str> {
     Some(tok)
 }
 
-/// Decodes a raw or gzip-compressed Mapbox Vector Tile (`.pbf`) into GPU-ready triangles, lines & labels!
+/// Returns `true` when an edge lies directly on one of the 4 tile clip borders (`0` or `extent`),
+/// so 3D building extrusion suppresses artificial vertical seam walls between adjacent tiles.
+#[inline]
+fn is_tile_border_edge(a: (f64, f64), b: (f64, f64), extent: f64) -> bool {
+    const EPS: f64 = 0.5;
+    (a.0 <= EPS && b.0 <= EPS)
+        || (a.0 >= extent - EPS && b.0 >= extent - EPS)
+        || (a.1 <= EPS && b.1 <= EPS)
+        || (a.1 >= extent - EPS && b.1 >= extent - EPS)
+}
+
+/// Resolves `(min_height_m, top_height_m)` for a building from MVT metadata:
+/// `render_height` -> `height` -> `building:levels * 3.5m` -> deterministic low-rise `7..14 m` by footprint area.
+pub fn resolve_building_heights(
+    render_height: Option<f64>,
+    height: Option<f64>,
+    levels: Option<f64>,
+    render_min_height: Option<f64>,
+    min_height: Option<f64>,
+    area_m2: f64,
+    feature_id: Option<u64>,
+) -> (f64, f64) {
+    let raw_top = render_height
+        .filter(|&h| h > 0.5)
+        .or_else(|| height.filter(|&h| h > 0.5))
+        .or_else(|| levels.filter(|&l| l > 0.0).map(|l| l * 3.5))
+        .unwrap_or_else(|| {
+            let area_t = ((area_m2 - 80.0) / 1_400.0).clamp(0.0, 1.0);
+            let h_seed = feature_id
+                .unwrap_or_else(|| (area_m2.max(0.0) * 13.7) as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let jitter = ((h_seed >> 48) as f64) / 65535.0; // 0..1
+            (7.0 + area_t * 5.5 + jitter * 1.5).clamp(7.0, 14.0)
+        });
+    let top_h = raw_top.clamp(3.0, 850.0);
+    let raw_min = render_min_height
+        .or(min_height)
+        .filter(|&h| h >= 0.0)
+        .unwrap_or(0.0);
+    let min_h = raw_min.clamp(0.0, (top_h - 2.0).max(0.0));
+    (min_h, top_h)
+}
+
+/// Decodes a raw or gzip-compressed Mapbox Vector Tile (`.pbf`) into GPU-ready triangles, lines, 3D buildings & labels!
 pub fn decode_mvt_tile(z: u32, tx: u32, ty: u32, raw_bytes: &[u8]) -> Option<DecodedVectorTile> {
     let owned_uncompressed: Vec<u8>;
     let data: &[u8] = if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1F && raw_bytes[1] == 0x8B {
@@ -851,6 +979,7 @@ pub fn decode_mvt_tile(z: u32, tx: u32, ty: u32, raw_bytes: &[u8]) -> Option<Dec
 
     let mut poly_verts: Vec<VecPolyVertex> = Vec::with_capacity(2048);
     let mut road_segs: Vec<VecSegInstance> = Vec::with_capacity(2048);
+    let mut buildings = BuildingExtrusionMesh::default();
     let mut labels: Vec<VectorLabel> = Vec::with_capacity(32);
 
     let mut r = ProtoReader::new(data);
@@ -867,6 +996,7 @@ pub fn decode_mvt_tile(z: u32, tx: u32, ty: u32, raw_bytes: &[u8]) -> Option<Dec
                     layer_bytes,
                     &mut poly_verts,
                     &mut road_segs,
+                    &mut buildings,
                     &mut labels,
                 );
             }
@@ -895,10 +1025,12 @@ pub fn decode_mvt_tile(z: u32, tx: u32, ty: u32, raw_bytes: &[u8]) -> Option<Dec
         poly_verts,
         road_segs,
         seg_buckets,
+        buildings,
         labels,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_mvt_layer(
     z: u32,
     tx: u32,
@@ -906,6 +1038,7 @@ fn decode_mvt_layer(
     bytes: &[u8],
     poly_verts: &mut Vec<VecPolyVertex>,
     road_segs: &mut Vec<VecSegInstance>,
+    buildings: &mut BuildingExtrusionMesh,
     labels: &mut Vec<VectorLabel>,
 ) {
     let mut name = String::new();
@@ -982,8 +1115,13 @@ fn decode_mvt_layer(
         (lat, lon)
     };
 
+    let tile_mid_lat = tile_y_to_lat(ty as f64 + 0.5, z);
+    let tile_meters = 40_075_016.686 * tile_mid_lat.to_radians().cos().abs().max(0.1) / ((1u64 << z) as f64);
+    let meters_per_extent = tile_meters / extent;
+
     for fbytes in feature_slices {
         let mut fr = ProtoReader::new(fbytes);
+        let mut feature_id: Option<u64> = None;
         let mut geom_type = 0u64;
         let mut tags: Vec<u32> = Vec::new();
         let mut geom_cmds: Vec<u32> = Vec::new();
@@ -992,6 +1130,9 @@ fn decode_mvt_layer(
             let field = tag >> 3;
             let wt = tag & 7;
             match (field, wt) {
+                (1, 0) => {
+                    feature_id = fr.read_varint();
+                }
                 (2, 2) => {
                     if let Some(b) = fr.read_bytes() {
                         tags = read_packed_u32(b);
@@ -1016,7 +1157,7 @@ fn decode_mvt_layer(
             continue;
         }
 
-        // Fast property lookup helper
+        // Fast string & numeric property lookup helpers
         let get_str = |wanted_key: &str| -> Option<&str> {
             for pair in tags.chunks_exact(2) {
                 let ki = pair[0] as usize;
@@ -1024,6 +1165,18 @@ fn decode_mvt_layer(
                 if keys.get(ki).is_some_and(|k| k == wanted_key) {
                     if let Some(Some(MvtVal::Str(s))) = values.get(vi) {
                         return Some(s.as_str());
+                    }
+                }
+            }
+            None
+        };
+        let get_num = |wanted_key: &str| -> Option<f64> {
+            for pair in tags.chunks_exact(2) {
+                let ki = pair[0] as usize;
+                let vi = pair[1] as usize;
+                if keys.get(ki).is_some_and(|k| k == wanted_key) {
+                    if let Some(Some(val)) = values.get(vi) {
+                        return val.as_f64();
                     }
                 }
             }
@@ -1058,12 +1211,23 @@ fn decode_mvt_layer(
                         Some(1u32)
                     }
                     "aeroway" => Some(2u32),
-                    "building" | "buildings" if z >= 14 => Some(3u32),
+                    "building" | "buildings" if z >= 13 => Some(3u32),
                     _ => None,
                 };
                 let Some(pkind) = poly_kind_opt else {
                     continue;
                 };
+                // Pre-extract numeric building height metadata once per building feature
+                let bldg_render_h = if pkind == 3 { get_num("render_height") } else { None };
+                let bldg_h = if pkind == 3 { get_num("height") } else { None };
+                let bldg_levels = if pkind == 3 {
+                    get_num("building:levels").or_else(|| get_num("levels"))
+                } else {
+                    None
+                };
+                let bldg_render_min_h = if pkind == 3 { get_num("render_min_height") } else { None };
+                let bldg_min_h = if pkind == 3 { get_num("min_height") } else { None };
+
                 // Elevation layers (3D meters above WGS-84 sea level, safely above land_vb 3200m & below borders 3800m)
                 let alt_m = match pkind {
                     0 => 3_320.0, // Water
@@ -1072,7 +1236,7 @@ fn decode_mvt_layer(
                     _ => 3_390.0, // Architectural buildings
                 };
 
-                // Group outer rings (CCW in MVT screen coords -> positive signed area) with holes
+                // Group outer rings (CW in MVT screen coords -> positive signed area) with holes
                 let mut cur_outer: Option<Vec<(f64, f64)>> = None;
                 let mut cur_holes: Vec<Vec<(f64, f64)>> = Vec::new();
 
@@ -1080,7 +1244,8 @@ fn decode_mvt_layer(
                     |outer: &[(f64, f64)],
                      holes: &[Vec<(f64, f64)>],
                      pverts: &mut Vec<VecPolyVertex>,
-                     rsegs: &mut Vec<VecSegInstance>| {
+                     rsegs: &mut Vec<VecSegInstance>,
+                     bmesh: &mut BuildingExtrusionMesh| {
                         if outer.len() < 3 {
                             return;
                         }
@@ -1090,6 +1255,7 @@ fn decode_mvt_layer(
                         }
                         let mut flat_xy: Vec<f64> = Vec::with_capacity(clipped_outer.len() * 2);
                         let mut hole_indices: Vec<usize> = Vec::new();
+                        let mut clipped_holes: Vec<Vec<(f64, f64)>> = Vec::with_capacity(holes.len());
                         for &(gx, gy) in &clipped_outer {
                             flat_xy.push(gx);
                             flat_xy.push(gy);
@@ -1102,13 +1268,16 @@ fn decode_mvt_layer(
                                     flat_xy.push(gx);
                                     flat_xy.push(gy);
                                 }
+                                clipped_holes.push(ch);
                             }
                         }
                         if let Ok(tris) = earcutr::earcut(&flat_xy, &hole_indices, 2) {
                             let n_pts = flat_xy.len() / 2;
+                            let mut geo_ll = Vec::with_capacity(n_pts);
                             let mut geo_pts = Vec::with_capacity(n_pts);
                             for idx in 0..n_pts {
                                 let (la, lo) = to_geo(flat_xy[idx * 2], flat_xy[idx * 2 + 1]);
+                                geo_ll.push((la, lo));
                                 let pg = geodetic_to_world_vec3(la, lo, alt_m).to_array();
                                 let pf = geodetic_to_flat_vec2(la, lo).to_array();
                                 geo_pts.push(VecPolyVertex {
@@ -1122,8 +1291,142 @@ fn decode_mvt_layer(
                                 pverts.push(geo_pts[tri[1]]);
                                 pverts.push(geo_pts[tri[2]]);
                             }
-                            // Crisp architectural CAD hairline outline for buildings & airport aprons!
-                            if (pkind == 3 || pkind == 2) && outer.len() <= 24 {
+
+                            // Extrude 3D architectural building mesh (roof + outward-normal walls with base AO,
+                            // suppressing artificial walls along tile clip borders!)
+                            if pkind == 3 && (z == 13 || z == 14) {
+                                let area_px2 = signed_area(&clipped_outer).abs();
+                                let area_m2 = area_px2 * meters_per_extent * meters_per_extent;
+                                if area_m2 >= 18.0 {
+                                    let (min_h, top_h) = resolve_building_heights(
+                                        bldg_render_h,
+                                        bldg_h,
+                                        bldg_levels,
+                                        bldg_render_min_h,
+                                        bldg_min_h,
+                                        area_m2,
+                                        feature_id,
+                                    );
+                                    let base_alt = BUILDING_BASE_ALT_M + min_h;
+                                    let roof_alt = BUILDING_BASE_ALT_M + top_h;
+
+                                    // 1) Roof triangles (outward normal = local geodetic up, shade = 1.15)
+                                    let mut roof_verts = Vec::with_capacity(n_pts);
+                                    for idx in 0..n_pts {
+                                        let (la, lo) = geo_ll[idx];
+                                        let pg = geodetic_to_world_vec3(la, lo, roof_alt);
+                                        let nrm = pg.normalize_or_zero();
+                                        roof_verts.push(VecBuildingVertex {
+                                            pos_globe: pg.to_array(),
+                                            normal: nrm.to_array(),
+                                            pos_flat: geo_pts[idx].pos_flat,
+                                            shade: 1.15,
+                                        });
+                                    }
+                                    for tri in tris.chunks_exact(3) {
+                                        let v0 = roof_verts[tri[0]];
+                                        let mut v1 = roof_verts[tri[1]];
+                                        let mut v2 = roof_verts[tri[2]];
+                                        let p0 = glam::Vec3::from_array(v0.pos_globe);
+                                        let p1 = glam::Vec3::from_array(v1.pos_globe);
+                                        let p2 = glam::Vec3::from_array(v2.pos_globe);
+                                        let up = glam::Vec3::from_array(v0.normal);
+                                        if (p1 - p0).cross(p2 - p0).dot(up) < 0.0 {
+                                            std::mem::swap(&mut v1, &mut v2);
+                                        }
+                                        bmesh.vertices.push(v0);
+                                        bmesh.vertices.push(v1);
+                                        bmesh.vertices.push(v2);
+                                    }
+
+                                    // 2) Extruded exterior walls (outer ring + any courtyard holes),
+                                    // strictly skipping edges along tile clip borders (0 or extent)!
+                                    let mut emit_ring_walls = |ring: &[(f64, f64)], is_outer: bool| {
+                                        let rlen = ring.len();
+                                        if rlen < 3 {
+                                            return;
+                                        }
+                                        // Ensure expected sign: outer ring positive, hole negative
+                                        let area = signed_area(ring);
+                                        let flip_nrm = if is_outer { area < 0.0 } else { area > 0.0 };
+                                        for i in 0..rlen {
+                                            let a = ring[i];
+                                            let b = ring[(i + 1) % rlen];
+                                            if (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4 {
+                                                continue;
+                                            }
+                                            if is_tile_border_edge(a, b, extent) {
+                                                continue;
+                                            }
+                                            let (la_a, lo_a) = to_geo(a.0, a.1);
+                                            let (la_b, lo_b) = to_geo(b.0, b.1);
+                                            let a_bot = geodetic_to_world_vec3(la_a, lo_a, base_alt);
+                                            let b_bot = geodetic_to_world_vec3(la_b, lo_b, base_alt);
+                                            let a_top = geodetic_to_world_vec3(la_a, lo_a, roof_alt);
+                                            let b_top = geodetic_to_world_vec3(la_b, lo_b, roof_alt);
+                                            let up = (a_bot + b_bot).normalize_or_zero();
+                                            let edge = b_bot - a_bot;
+                                            let mut nrm = up.cross(edge);
+                                            if flip_nrm {
+                                                nrm = -nrm;
+                                            }
+                                            let nrm_len = nrm.length();
+                                            if nrm_len < 1e-10 {
+                                                continue;
+                                            }
+                                            let nrm_arr = (nrm / nrm_len).to_array();
+                                            let pf_a = geodetic_to_flat_vec2(la_a, lo_a).to_array();
+                                            let pf_b = geodetic_to_flat_vec2(la_b, lo_b).to_array();
+
+                                            let va_bot = VecBuildingVertex {
+                                                pos_globe: a_bot.to_array(),
+                                                normal: nrm_arr,
+                                                pos_flat: pf_a,
+                                                shade: 0.38, // base street-level AO
+                                            };
+                                            let vb_bot = VecBuildingVertex {
+                                                pos_globe: b_bot.to_array(),
+                                                normal: nrm_arr,
+                                                pos_flat: pf_b,
+                                                shade: 0.38,
+                                            };
+                                            let va_top = VecBuildingVertex {
+                                                pos_globe: a_top.to_array(),
+                                                normal: nrm_arr,
+                                                pos_flat: pf_a,
+                                                shade: 0.88, // upper eave
+                                            };
+                                            let vb_top = VecBuildingVertex {
+                                                pos_globe: b_top.to_array(),
+                                                normal: nrm_arr,
+                                                pos_flat: pf_b,
+                                                shade: 0.88,
+                                            };
+                                            // Two outward-facing CCW wall triangles
+                                            if flip_nrm {
+                                                bmesh.vertices.extend_from_slice(&[
+                                                    va_bot, vb_bot, vb_top,
+                                                    va_bot, vb_top, va_top,
+                                                ]);
+                                            } else {
+                                                bmesh.vertices.extend_from_slice(&[
+                                                    vb_bot, va_bot, va_top,
+                                                    vb_bot, va_top, vb_top,
+                                                ]);
+                                            }
+                                        }
+                                    };
+
+                                    emit_ring_walls(&clipped_outer, true);
+                                    for ch in &clipped_holes {
+                                        emit_ring_walls(ch, false);
+                                    }
+                                    bmesh.building_count = bmesh.building_count.saturating_add(1);
+                                }
+                            }
+
+                            // Crisp architectural CAD hairline outline for buildings (z>=14) & airport aprons!
+                            if ((pkind == 3 && z >= 14) || pkind == 2) && outer.len() <= 24 {
                                 let ol_kind = if pkind == 2 { 6u32 } else { 8u32 };
                                 let ol_alt = alt_m + 18.0;
                                 for i in 0..outer.len() {
@@ -1149,7 +1452,7 @@ fn decode_mvt_layer(
                     }
                     if signed_area(&ring) > 0.0 {
                         if let Some(prev) = cur_outer.take() {
-                            flush_poly(&prev, &cur_holes, poly_verts, road_segs);
+                            flush_poly(&prev, &cur_holes, poly_verts, road_segs, buildings);
                             cur_holes.clear();
                         }
                         cur_outer = Some(ring);
@@ -1158,7 +1461,7 @@ fn decode_mvt_layer(
                     }
                 }
                 if let Some(prev) = cur_outer {
-                    flush_poly(&prev, &cur_holes, poly_verts, road_segs);
+                    flush_poly(&prev, &cur_holes, poly_verts, road_segs, buildings);
                 }
             }
             "transportation" | "roads" | "aeroway" | "waterway" if geom_type == 2 => {
@@ -1660,6 +1963,7 @@ mod tests {
                 poly_verts: Vec::new(),
                 road_segs: Vec::new(),
                 seg_buckets: [(0, 0); SEG_BUCKET_COUNT],
+                buildings: BuildingExtrusionMesh::default(),
                 labels: Vec::new(),
             })
         };
@@ -1717,5 +2021,225 @@ mod tests {
         let paths = decode_mvt_geometry(&cmds);
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0], vec![(10.0, 20.0), (40.0, 10.0)]);
+    }
+
+    // Minimal protobuf encoder helpers for synthetic MVT v2 building tests
+    fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_tag_bytes(out: &mut Vec<u8>, field: u64, data: &[u8]) {
+        push_varint(out, (field << 3) | 2);
+        push_varint(out, data.len() as u64);
+        out.extend_from_slice(data);
+    }
+
+    fn encode_mvt_val_float(v: f32) -> Vec<u8> {
+        let mut b = Vec::new();
+        push_varint(&mut b, (2 << 3) | 5);
+        b.extend_from_slice(&v.to_le_bytes());
+        b
+    }
+
+    fn encode_mvt_val_double(v: f64) -> Vec<u8> {
+        let mut b = Vec::new();
+        push_varint(&mut b, (3 << 3) | 1);
+        b.extend_from_slice(&v.to_le_bytes());
+        b
+    }
+
+    fn encode_mvt_val_int(v: i64) -> Vec<u8> {
+        let mut b = Vec::new();
+        push_varint(&mut b, (4 << 3) | 0);
+        push_varint(&mut b, v as u64);
+        b
+    }
+
+    fn encode_mvt_val_uint(v: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        push_varint(&mut b, (5 << 3) | 0);
+        push_varint(&mut b, v);
+        b
+    }
+
+    fn encode_mvt_val_sint(v: i64) -> Vec<u8> {
+        let mut b = Vec::new();
+        push_varint(&mut b, (6 << 3) | 0);
+        let zz = ((v << 1) ^ (v >> 63)) as u64;
+        push_varint(&mut b, zz);
+        b
+    }
+
+    fn encode_mvt_val_bool(v: bool) -> Vec<u8> {
+        let mut b = Vec::new();
+        push_varint(&mut b, (7 << 3) | 0);
+        push_varint(&mut b, u64::from(v));
+        b
+    }
+
+    fn encode_mvt_rect_cmds(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<u8> {
+        let zz = |d: i32| -> u32 { ((d << 1) ^ (d >> 31)) as u32 };
+        let cmds = [
+            (1u32 << 3) | 1,
+            zz(x0),
+            zz(y0),
+            (3u32 << 3) | 2,
+            zz(x1 - x0),
+            zz(0),
+            zz(0),
+            zz(y1 - y0),
+            zz(x0 - x1),
+            zz(0),
+            (1u32 << 3) | 7,
+        ];
+        let mut packed = Vec::new();
+        for c in cmds {
+            push_varint(&mut packed, c as u64);
+        }
+        packed
+    }
+
+    fn build_test_building_tile(
+        keys: &[&str],
+        vals: &[Vec<u8>],
+        features: &[(u64, &[(u32, u32)], (i32, i32, i32, i32))],
+    ) -> Vec<u8> {
+        let mut layer = Vec::new();
+        push_tag_bytes(&mut layer, 1, b"building");
+        for &(fid, tag_pairs, (x0, y0, x1, y1)) in features {
+            let mut feat = Vec::new();
+            push_varint(&mut feat, (1 << 3) | 0);
+            push_varint(&mut feat, fid);
+            let mut packed_tags = Vec::new();
+            for &(k, v) in tag_pairs {
+                push_varint(&mut packed_tags, k as u64);
+                push_varint(&mut packed_tags, v as u64);
+            }
+            push_tag_bytes(&mut feat, 2, &packed_tags);
+            push_varint(&mut feat, (3 << 3) | 0);
+            push_varint(&mut feat, 3); // Polygon
+            let geom = encode_mvt_rect_cmds(x0, y0, x1, y1);
+            push_tag_bytes(&mut feat, 4, &geom);
+            push_tag_bytes(&mut layer, 2, &feat);
+        }
+        for k in keys {
+            push_tag_bytes(&mut layer, 3, k.as_bytes());
+        }
+        for v in vals {
+            push_tag_bytes(&mut layer, 4, v);
+        }
+        push_varint(&mut layer, (5 << 3) | 0);
+        push_varint(&mut layer, 4096);
+
+        let mut tile = Vec::new();
+        push_tag_bytes(&mut tile, 3, &layer);
+        tile
+    }
+
+    #[test]
+    fn parses_all_mvt_numeric_value_types_and_resolves_building_heights() {
+        assert_eq!(parse_mvt_value(&encode_mvt_val_float(48.5)), Some(MvtVal::Float(48.5)));
+        assert_eq!(parse_mvt_value(&encode_mvt_val_double(124.75)), Some(MvtVal::Double(124.75)));
+        assert_eq!(parse_mvt_value(&encode_mvt_val_int(32)), Some(MvtVal::Int(32)));
+        assert_eq!(parse_mvt_value(&encode_mvt_val_uint(64)), Some(MvtVal::UInt(64)));
+        assert_eq!(parse_mvt_value(&encode_mvt_val_sint(-12)), Some(MvtVal::SInt(-12)));
+        assert_eq!(parse_mvt_value(&encode_mvt_val_bool(true)), Some(MvtVal::Bool(true)));
+
+        // Priority: render_height > height > levels*3.5 > fallback 7..14m
+        assert_eq!(
+            resolve_building_heights(Some(120.0), Some(80.0), Some(10.0), Some(10.0), None, 400.0, Some(1)),
+            (10.0, 120.0)
+        );
+        assert_eq!(
+            resolve_building_heights(None, Some(55.0), Some(10.0), None, Some(5.0), 400.0, Some(2)),
+            (5.0, 55.0)
+        );
+        assert_eq!(
+            resolve_building_heights(None, None, Some(6.0), None, None, 400.0, Some(3)),
+            (0.0, 21.0)
+        );
+        let (fb_min, fb_top) = resolve_building_heights(None, None, None, None, None, 320.0, Some(42));
+        assert_eq!(fb_min, 0.0);
+        assert!((7.0..=14.0).contains(&fb_top), "fallback height {fb_top} must lie in 7..=14 m");
+    }
+
+    #[test]
+    fn building_extrusion_generates_valid_outward_normals_and_suppresses_tile_border_walls() {
+        // 1) Fully interior building with numeric render_height=85.0 (double) and min_height=5.0 (uint)
+        let keys = ["render_height", "min_height", "building:levels"];
+        let vals = [
+            encode_mvt_val_double(85.0),
+            encode_mvt_val_uint(5),
+            encode_mvt_val_int(8),
+        ];
+        let pbf_interior = build_test_building_tile(
+            &keys,
+            &vals,
+            &[(101, &[(0, 0), (1, 1)], (1000, 1000, 1400, 1400))],
+        );
+        let tile = decode_mvt_tile(14, 8185, 5448, &pbf_interior).expect("decode interior building tile");
+        assert_eq!(tile.buildings.building_count, 1);
+        // 2 roof triangles (6 verts) + 4 interior walls * 2 tris (24 verts) = 30 vertices
+        assert_eq!(tile.buildings.vertices.len(), 30);
+
+        let roof_verts: Vec<&VecBuildingVertex> =
+            tile.buildings.vertices.iter().filter(|v| v.shade > 1.0).collect();
+        let wall_verts: Vec<&VecBuildingVertex> =
+            tile.buildings.vertices.iter().filter(|v| v.shade <= 1.0).collect();
+        assert_eq!(roof_verts.len(), 6);
+        assert_eq!(wall_verts.len(), 24);
+
+        // Compute building centroid on globe to verify every wall normal points strictly OUTWARD!
+        let mut centroid = glam::Vec3::ZERO;
+        for v in &wall_verts {
+            centroid += glam::Vec3::from_array(v.pos_globe);
+        }
+        centroid /= wall_verts.len() as f32;
+
+        for v in &roof_verts {
+            let p = glam::Vec3::from_array(v.pos_globe);
+            let n = glam::Vec3::from_array(v.normal);
+            assert!((n.length() - 1.0).abs() < 1e-4, "roof normal must be unit length");
+            assert!(n.dot(p.normalize()) > 0.999, "roof normal must point radially outward");
+        }
+        for v in &wall_verts {
+            let p = glam::Vec3::from_array(v.pos_globe);
+            let n = glam::Vec3::from_array(v.normal);
+            assert!((n.length() - 1.0).abs() < 1e-4, "wall normal must be unit length");
+            assert!(n.dot(p.normalize()).abs() < 0.02, "wall normal must be tangent to globe");
+            assert!(
+                n.dot(p - centroid) > 0.0,
+                "wall normal must point outward away from building interior"
+            );
+        }
+
+        // 2) Building crossing the East tile border (x1 = 4200 > 4096):
+        // Clipping produces a boundary edge at x == 4096; ONLY the 3 non-border walls (18 verts) may be emitted!
+        let pbf_border = build_test_building_tile(
+            &keys,
+            &vals,
+            &[(202, &[(2, 2)], (3800, 1000, 4200, 1400))],
+        );
+        let tile_b = decode_mvt_tile(14, 8185, 5448, &pbf_border).expect("decode border-clipped building");
+        assert_eq!(tile_b.buildings.building_count, 1);
+        let wall_b_count = tile_b.buildings.vertices.iter().filter(|v| v.shade <= 1.0).count();
+        assert_eq!(
+            wall_b_count, 18,
+            "tile clip boundary edge at x=extent must NOT emit an artificial seam wall (expected 3 walls = 18 verts, got {wall_b_count})"
+        );
+
+        // Verify compose_vector_scene_from_tiles forwards building_verts into VectorMapScene
+        let scene = compose_vector_scene_from_tiles(&[Arc::new(tile)], 14, 1);
+        assert_eq!(scene.building_verts.len(), 30);
     }
 }
