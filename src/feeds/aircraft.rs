@@ -3,9 +3,23 @@
 //! HexDB public aircraft/route/airport enrichment, and ICAO type capacity lookup.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::geodesy::dead_reckon;
+
+/// Smart cache TTLs for aircraft metadata (eliminates redundant HexDB/route lookups):
+/// - Airframe specs (registration/manufacturer/model/owner) are virtually immutable -> 30 days.
+/// - Flight plan/route for a given callsign lasts the full flight leg (up to 16+ hours) -> 12 hours.
+pub const AIRFRAME_CACHE_TTL_SECS: i64 = 30 * 24 * 3600;
+pub const FLIGHT_PLAN_CACHE_TTL_SECS: i64 = 12 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedAirport {
+    pub label: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+}
 
 #[derive(Debug, Clone)]
 pub struct Aircraft {
@@ -31,8 +45,10 @@ pub struct Aircraft {
     pub trail: Vec<(f64, f64, f64)>,
 }
 
-/// On-demand public enrichment for a selected aircraft (HexDB aircraft + route + airport coordinates).
-#[derive(Debug, Clone, Default)]
+/// On-demand public enrichment for a selected aircraft (HexDB aircraft + route + airports),
+/// persisted to local disk cache with smart split TTLs (30d airframe spec / 12h per-callsign route).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AircraftEnrichment {
     pub icao24: String,
     pub registration: String,
@@ -47,7 +63,36 @@ pub struct AircraftEnrichment {
     pub dest_icao: String,
     pub dest_name: String,
     pub dest_lat_lon: Option<(f64, f64)>,
+    /// Unix timestamp (UTC) when airframe registration/spec was last resolved
+    pub airframe_fetched_unix: i64,
+    /// Normalized callsign associated with the cached route / flight plan
+    pub route_callsign: String,
+    /// Unix timestamp (UTC) when the flight plan/route for `route_callsign` was last resolved
+    pub route_fetched_unix: i64,
+    #[serde(skip)]
     pub loading: bool,
+}
+
+impl AircraftEnrichment {
+    /// Airframe specs (registration, type, owner) rarely change — only refresh after 30 days.
+    pub fn needs_airframe_refresh(&self, now_unix: i64) -> bool {
+        self.airframe_fetched_unix <= 0
+            || (now_unix - self.airframe_fetched_unix) > AIRFRAME_CACHE_TTL_SECS
+    }
+
+    /// Flight plans for long-haul flights stay valid for hours — only refresh if callsign changed
+    /// (next flight leg) or cached route is older than 12 hours.
+    pub fn needs_route_refresh(&self, callsign: &str, now_unix: i64) -> bool {
+        let cs = callsign.trim().to_ascii_uppercase();
+        if cs.len() < 3 {
+            return false;
+        }
+        if self.route_callsign != cs {
+            return true;
+        }
+        self.route_fetched_unix <= 0
+            || (now_unix - self.route_fetched_unix) > FLIGHT_PLAN_CACHE_TTL_SECS
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -65,7 +110,7 @@ impl Aircraft {
             return (self.lat_deg, self.lon_deg, self.alt_m.max(50.0));
         }
         let dt = (now - self.updated_utc).num_milliseconds() as f64 / 1000.0;
-        let dt_clamped = dt.clamp(0.0, 45.0);
+        let dt_clamped = dt.clamp(0.0, 90.0);
         let (lat, lon) = dead_reckon(
             self.lat_deg,
             self.lon_deg,
@@ -496,6 +541,10 @@ pub fn adsblol_point_url(lat: f64, lon: f64, dist_nm: u32, relay_url: Option<&st
     }
 }
 
+pub fn relay_global_aircraft_url(relay_url: &str) -> String {
+    format!("{}/api/aircraft/global", relay_url.trim_end_matches('/'))
+}
+
 pub fn hexdb_aircraft_url(icao24: &str) -> String {
     format!("https://hexdb.io/api/v1/aircraft/{}", icao24.trim().to_ascii_lowercase())
 }
@@ -506,6 +555,81 @@ pub fn hexdb_route_url(callsign: &str) -> String {
 
 pub fn hexdb_airport_url(icao: &str) -> String {
     format!("https://hexdb.io/api/v1/airport/icao/{}", icao.trim().to_ascii_uppercase())
+}
+
+/// Compact wire format used by `terra-relay` `/api/aircraft/global` so clients download
+/// the entire pre-merged global airspace in one tiny gzipped JSON request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayAircraftWire {
+    pub h: String,         // icao24 hex
+    #[serde(default)]
+    pub c: String,         // callsign
+    #[serde(default)]
+    pub r: String,         // registration
+    #[serde(default)]
+    pub t: String,         // aircraft_type
+    #[serde(default)]
+    pub o: String,         // origin_country / owner
+    #[serde(default)]
+    pub cat: String,       // emitter_category
+    #[serde(default)]
+    pub em: String,        // emergency
+    #[serde(default)]
+    pub m: bool,           // is_military
+    pub la: f64,           // lat_deg
+    pub lo: f64,           // lon_deg
+    pub al: f64,           // alt_m
+    pub v: f64,            // velocity_mps
+    pub hd: f64,           // heading_deg
+    #[serde(default)]
+    pub vr: f64,           // vertical_rate_mps
+    #[serde(default)]
+    pub sq: String,        // squawk
+    #[serde(default)]
+    pub g: bool,           // on_ground
+    pub ts: i64,           // updated_utc unix timestamp
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayGlobalAircraftResponse {
+    pub updated_unix: i64,
+    pub source: String,
+    pub aircraft: Vec<RelayAircraftWire>,
+}
+
+/// Parse `terra-relay` `/api/aircraft/global` response into live `Aircraft` structs.
+pub fn parse_relay_global_aircraft(json: &str) -> Option<(String, Vec<Aircraft>)> {
+    let parsed: RelayGlobalAircraftResponse = serde_json::from_str(json).ok()?;
+    let mut out = Vec::with_capacity(parsed.aircraft.len());
+    for w in parsed.aircraft {
+        if !w.la.is_finite() || !w.lo.is_finite() || w.la.abs() > 90.0 || w.lo.abs() > 180.0 {
+            continue;
+        }
+        let updated_utc = DateTime::<Utc>::from_timestamp(w.ts, 0).unwrap_or_else(Utc::now);
+        let alt_clamped = w.al.max(50.0);
+        out.push(Aircraft {
+            icao24: w.h,
+            callsign: w.c,
+            origin_country: w.o,
+            registration: w.r,
+            aircraft_type: w.t,
+            emitter_category: w.cat,
+            emergency: w.em,
+            is_military: w.m,
+            lat_deg: w.la,
+            lon_deg: w.lo,
+            alt_m: alt_clamped,
+            velocity_mps: w.v,
+            heading_deg: w.hd,
+            vertical_rate_mps: w.vr,
+            squawk: w.sq,
+            on_ground: w.g,
+            updated_utc,
+            source: "TERRA-RELAY",
+            trail: vec![(w.la, w.lo, alt_clamped)],
+        });
+    }
+    Some((parsed.source, out))
 }
 
 #[cfg(test)]
@@ -541,5 +665,32 @@ mod tests {
         assert_eq!(fi_acs.len(), 1);
         assert!(!fi_acs[0].is_military);
         assert_eq!(fi_acs[0].aircraft_type, "B38M");
+    }
+
+    #[test]
+    fn smart_aircraft_enrichment_ttl_reuses_long_haul_flight_plan() {
+        let now = 1_760_000_000i64;
+        let enr = AircraftEnrichment {
+            icao24: "406A91".into(),
+            registration: "G-ZBKA".into(),
+            model: "Boeing 787-9 Dreamliner".into(),
+            origin_icao: "EGLL".into(),
+            dest_icao: "KJFK".into(),
+            route_str: "EGLL-KJFK".into(),
+            airframe_fetched_unix: now - 3600 * 24 * 5, // 5 days old -> still fresh!
+            route_callsign: "BAW117".into(),
+            route_fetched_unix: now - 3600 * 6,        // 6 hours into flight -> still fresh!
+            ..Default::default()
+        };
+        assert!(!enr.needs_airframe_refresh(now));
+        assert!(!enr.needs_route_refresh("BAW117", now));
+        assert!(!enr.needs_route_refresh(" baw117 ", now));
+        // Next flight leg with new callsign only refreshes route, not static airframe!
+        assert!(enr.needs_route_refresh("BAW118", now));
+        assert!(!enr.needs_airframe_refresh(now));
+        // After 13 hours same callsign refreshes route
+        assert!(enr.needs_route_refresh("BAW117", now + 3600 * 7));
+        // After 31 days airframe refreshes
+        assert!(enr.needs_airframe_refresh(now + 3600 * 24 * 26));
     }
 }

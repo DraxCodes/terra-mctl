@@ -182,6 +182,7 @@ pub struct TelemetryState {
     // Aviation & Maritime
     pub aircraft: Vec<Aircraft>,
     pub aircraft_enrichment: HashMap<String, AircraftEnrichment>,
+    pub airport_cache: HashMap<String, aircraft::CachedAirport>,
     pub air_meta: FeedMeta,
     pub ships: HashMap<u64, Ship>,
     pub ship_meta_cache: HashMap<u64, ShipStaticMeta>,
@@ -354,6 +355,21 @@ impl TelemetryState {
         #[cfg(target_arch = "wasm32")]
         let (init_sat_wx, init_sat_wx_meta) = (GlobalSatWeatherGrid::empty(), FeedMeta::default());
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let (init_air_enrich, init_airports) = {
+            let enrich: HashMap<String, AircraftEnrichment> =
+                crate::config::read_cache_file("aircraft_enrichment.json", 30 * 24 * 3600)
+                    .and_then(|(b, _)| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+            let airports: HashMap<String, aircraft::CachedAirport> =
+                crate::config::read_cache_file("airport_cache.json", 90 * 24 * 3600)
+                    .and_then(|(b, _)| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+            (enrich, airports)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (init_air_enrich, init_airports) = (HashMap::new(), HashMap::new());
+
         Self {
             satellites: init_sats,
             sat_meta: FeedMeta {
@@ -372,7 +388,8 @@ impl TelemetryState {
             launches: Vec::new(),
             launch_meta: FeedMeta::default(),
             aircraft: Vec::new(),
-            aircraft_enrichment: HashMap::new(),
+            aircraft_enrichment: init_air_enrich,
+            airport_cache: init_airports,
             air_meta: FeedMeta::default(),
             ships: HashMap::new(),
             ship_meta_cache: HashMap::new(),
@@ -827,6 +844,41 @@ async fn native_feed_supervisor(
                 let mut rate_limited = false;
 
                 if !cache_fresh {
+                    // Fast path: when self-hosted `terra-relay` is configured, grab the entire
+                    // pre-merged SGP4 orbital catalog in ONE tiny request instead of 10 upstream hits!
+                    let mut relay_ok = false;
+                    if let Some(ref rbase) = relay {
+                        let url = format!("{}/api/satellites/all", rbase.trim_end_matches('/'));
+                        if let Ok(resp) = client
+                            .get(&url)
+                            .timeout(std::time::Duration::from_secs(8))
+                            .send()
+                            .await
+                        {
+                            if resp.status().is_success() {
+                                if let Ok(body) = resp.text().await {
+                                    let parsed = satellites::parse_cached_satellites_json(&body);
+                                    if parsed.len() >= 25 {
+                                        fetched_live_count += parsed.len();
+                                        relay_ok = true;
+                                        if let Ok(mut g) = state.lock() {
+                                            merge_satellites(&mut g.satellites, parsed);
+                                            g.sat_meta.status = FeedStatus::Propagated;
+                                            g.sat_meta.source = "TERRA-RELAY+SGP4".to_string();
+                                            g.sat_meta.last_updated = Some(Utc::now());
+                                            g.sat_meta.last_error = None;
+                                        }
+                                        crate::config::write_cache_file(
+                                            "satellites_gp.json",
+                                            body.as_bytes(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !relay_ok {
                     // Fetch fast live TLE mirrors (SatNOGS DB + Ivan Stanojevic) IMMEDIATELY in parallel
                     // with CelesTrak so 500+ categorized SGP4 satellites appear within ~2 seconds even
                     // when CelesTrak is slow or rate-limiting!
@@ -946,6 +998,7 @@ async fn native_feed_supervisor(
                         if let Some(json) = cached_json {
                             crate::config::write_cache_file("satellites_gp.json", json.as_bytes());
                         }
+                    }
                     }
                 } else if let Ok(mut g) = state.lock() {
                     g.sat_meta.status = FeedStatus::Propagated;
@@ -1196,6 +1249,50 @@ async fn native_feed_supervisor(
             let mut last_opensky_fetch: Option<std::time::Instant> = None;
 
             while is_active_gen(&gen_arc, my_gen) {
+                // Fast path: when self-hosted `terra-relay` is configured, download the entire
+                // pre-merged global airspace (20 hubs + OpenSky + military) in ONE single request!
+                // Eliminates all client-side 429s and cuts bandwidth by 10x.
+                if let Some(ref rbase) = relay {
+                    let url = aircraft::relay_global_aircraft_url(rbase);
+                    if let Ok(resp) = client
+                        .get(&url)
+                        .timeout(std::time::Duration::from_secs(8))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                if let Some((src, parsed)) =
+                                    aircraft::parse_relay_global_aircraft(&body)
+                                {
+                                    if !parsed.is_empty() {
+                                        if let Ok(mut g) = state.lock() {
+                                            let cutoff =
+                                                Utc::now() - chrono::Duration::seconds(240);
+                                            let mut by_id: HashMap<String, Aircraft> = parsed
+                                                .into_iter()
+                                                .map(|a| (a.icao24.clone(), a))
+                                                .collect();
+                                            for old in g.aircraft.drain(..) {
+                                                if let Some(new_ac) = by_id.get_mut(&old.icao24) {
+                                                    new_ac.carry_trail_from(&old);
+                                                } else if old.updated_utc > cutoff {
+                                                    by_id.insert(old.icao24.clone(), old);
+                                                }
+                                            }
+                                            g.aircraft = by_id.into_values().collect();
+                                            g.air_meta.mark_live(format!("RELAY/{src}"));
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_secs(20))
+                                            .await;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let mut combined: HashMap<String, Aircraft> = HashMap::new();
                 let mut source_label = String::new();
                 let now_inst = std::time::Instant::now();
@@ -3752,97 +3849,138 @@ async fn wasm_fetch_text(url: &str, headers: &[(&str, &str)]) -> Result<String, 
         .ok_or_else(|| "non-string response".to_string())
 }
 
-/// On-demand non-blocking public enrichment for a selected aircraft (HexDB aircraft + route + airports).
+/// On-demand non-blocking public enrichment for a selected aircraft (HexDB aircraft + route + airports),
+/// backed by smart split-TTL disk caching (30d airframe spec / 12h per-callsign route / 90d airports)
+/// so multi-hour flights never re-query HexDB on repeat clicks or app restarts!
 pub fn request_aircraft_enrichment(state: SharedTelemetry, icao24: String, callsign: String) {
     let key = icao24.trim().to_ascii_uppercase();
     if key.is_empty() {
         return;
     }
-    {
+    let cs_norm = callsign.trim().to_ascii_uppercase();
+    let now_unix = Utc::now().timestamp();
+
+    let (mut base_enr, need_airframe, need_route, known_airports) = {
         let Ok(mut g) = state.lock() else { return };
-        if g.aircraft_enrichment.contains_key(&key) {
-            return;
-        }
-        g.aircraft_enrichment.insert(
-            key.clone(),
-            AircraftEnrichment {
+        if let Some(existing) = g.aircraft_enrichment.get(&key) {
+            if existing.loading {
+                return;
+            }
+            let na = existing.needs_airframe_refresh(now_unix);
+            let nr = existing.needs_route_refresh(&cs_norm, now_unix);
+            if !na && !nr {
+                // Smart cache HIT! Zero network calls needed for this flight!
+                return;
+            }
+            let mut cloned = existing.clone();
+            cloned.loading = true;
+            g.aircraft_enrichment.insert(key.clone(), cloned.clone());
+            (cloned, na, nr, g.airport_cache.clone())
+        } else {
+            let fresh = AircraftEnrichment {
                 icao24: key.clone(),
                 loading: true,
                 ..Default::default()
-            },
-        );
-    }
+            };
+            g.aircraft_enrichment.insert(key.clone(), fresh.clone());
+            (fresh, true, cs_norm.len() >= 3, g.airport_cache.clone())
+        }
+    };
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::Builder::new()
-            .name(format!("hexdb-{key}"))
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(async move {
-                    let Ok(client) = reqwest::Client::builder()
-                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
-                        .timeout(std::time::Duration::from_secs(8))
-                        .build()
-                    else {
-                        return;
-                    };
-                    let mut enr = AircraftEnrichment {
-                        icao24: key.clone(),
-                        loading: false,
-                        ..Default::default()
-                    };
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            base_enr.loading = false;
+            let mut new_airports: Vec<(String, aircraft::CachedAirport)> = Vec::new();
 
-                    if let Ok(resp) = client.get(aircraft::hexdb_aircraft_url(&key)).send().await {
-                        if resp.status().is_success() {
-                            if let Ok(body) = resp.text().await {
-                                aircraft::parse_hexdb_aircraft(&body, &mut enr);
-                            }
+            if need_airframe {
+                if let Ok(resp) = client
+                    .get(aircraft::hexdb_aircraft_url(&key))
+                    .timeout(std::time::Duration::from_secs(7))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            aircraft::parse_hexdb_aircraft(&body, &mut base_enr);
                         }
                     }
+                }
+                base_enr.airframe_fetched_unix = Utc::now().timestamp();
+            }
 
-                    let cs = callsign.trim();
-                    if cs.len() >= 3 {
-                        if let Ok(resp) = client.get(aircraft::hexdb_route_url(cs)).send().await {
-                            if resp.status().is_success() {
-                                if let Ok(body) = resp.text().await {
-                                    if let Some((orig, dest, route_str)) =
-                                        aircraft::parse_hexdb_route(&body)
-                                    {
-                                        enr.origin_icao = orig.clone();
-                                        enr.dest_icao = dest.clone();
-                                        enr.route_str = route_str;
-                                        if let Ok(r1) =
-                                            client.get(aircraft::hexdb_airport_url(&orig)).send().await
-                                        {
-                                            if r1.status().is_success() {
-                                                if let Ok(b1) = r1.text().await {
-                                                    if let Some((lbl, la, lo)) =
-                                                        aircraft::parse_hexdb_airport(&b1)
-                                                    {
-                                                        enr.origin_name = lbl;
-                                                        enr.origin_lat_lon = Some((la, lo));
-                                                    }
-                                                }
+            if need_route && cs_norm.len() >= 3 {
+                if let Ok(resp) = client
+                    .get(aircraft::hexdb_route_url(&cs_norm))
+                    .timeout(std::time::Duration::from_secs(7))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            if let Some((orig, dest, route_str)) =
+                                aircraft::parse_hexdb_route(&body)
+                            {
+                                base_enr.origin_icao = orig.clone();
+                                base_enr.dest_icao = dest.clone();
+                                base_enr.route_str = route_str;
+
+                                if let Some(cached) = known_airports.get(&orig) {
+                                    base_enr.origin_name = cached.label.clone();
+                                    base_enr.origin_lat_lon =
+                                        Some((cached.lat_deg, cached.lon_deg));
+                                } else if let Ok(r1) = client
+                                    .get(aircraft::hexdb_airport_url(&orig))
+                                    .timeout(std::time::Duration::from_secs(6))
+                                    .send()
+                                    .await
+                                {
+                                    if r1.status().is_success() {
+                                        if let Ok(b1) = r1.text().await {
+                                            if let Some((lbl, la, lo)) =
+                                                aircraft::parse_hexdb_airport(&b1)
+                                            {
+                                                base_enr.origin_name = lbl.clone();
+                                                base_enr.origin_lat_lon = Some((la, lo));
+                                                new_airports.push((
+                                                    orig,
+                                                    aircraft::CachedAirport {
+                                                        label: lbl,
+                                                        lat_deg: la,
+                                                        lon_deg: lo,
+                                                    },
+                                                ));
                                             }
                                         }
-                                        if let Ok(r2) =
-                                            client.get(aircraft::hexdb_airport_url(&dest)).send().await
-                                        {
-                                            if r2.status().is_success() {
-                                                if let Ok(b2) = r2.text().await {
-                                                    if let Some((lbl, la, lo)) =
-                                                        aircraft::parse_hexdb_airport(&b2)
-                                                    {
-                                                        enr.dest_name = lbl;
-                                                        enr.dest_lat_lon = Some((la, lo));
-                                                    }
-                                                }
+                                    }
+                                }
+
+                                if let Some(cached) = known_airports.get(&dest) {
+                                    base_enr.dest_name = cached.label.clone();
+                                    base_enr.dest_lat_lon =
+                                        Some((cached.lat_deg, cached.lon_deg));
+                                } else if let Ok(r2) = client
+                                    .get(aircraft::hexdb_airport_url(&dest))
+                                    .timeout(std::time::Duration::from_secs(6))
+                                    .send()
+                                    .await
+                                {
+                                    if r2.status().is_success() {
+                                        if let Ok(b2) = r2.text().await {
+                                            if let Some((lbl, la, lo)) =
+                                                aircraft::parse_hexdb_airport(&b2)
+                                            {
+                                                base_enr.dest_name = lbl.clone();
+                                                base_enr.dest_lat_lon = Some((la, lo));
+                                                new_airports.push((
+                                                    dest,
+                                                    aircraft::CachedAirport {
+                                                        label: lbl,
+                                                        lat_deg: la,
+                                                        lon_deg: lo,
+                                                    },
+                                                ));
                                             }
                                         }
                                     }
@@ -3850,54 +3988,90 @@ pub fn request_aircraft_enrichment(state: SharedTelemetry, icao24: String, calls
                             }
                         }
                     }
+                }
+                base_enr.route_callsign = cs_norm;
+                base_enr.route_fetched_unix = Utc::now().timestamp();
+            }
 
-                    if let Ok(mut g) = state.lock() {
-                        g.aircraft_enrichment.insert(key, enr);
+            let (enrich_bytes, airport_bytes) = if let Ok(mut g) = state.lock() {
+                g.aircraft_enrichment.insert(key, base_enr);
+                if g.aircraft_enrichment.len() > 4_000 {
+                    // Prune oldest quarter to bound disk cache cleanly
+                    let mut entries: Vec<(String, i64)> = g
+                        .aircraft_enrichment
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.airframe_fetched_unix.max(v.route_fetched_unix)))
+                        .collect();
+                    entries.sort_by_key(|(_, ts)| *ts);
+                    for (old_k, _) in entries.into_iter().take(1_000) {
+                        g.aircraft_enrichment.remove(&old_k);
                     }
-                });
-            })
-            .ok();
+                }
+                let mut airports_changed = false;
+                for (icao, ap) in new_airports {
+                    g.airport_cache.insert(icao, ap);
+                    airports_changed = true;
+                }
+                let eb = serde_json::to_vec(&g.aircraft_enrichment).ok();
+                let ab = if airports_changed {
+                    serde_json::to_vec(&g.airport_cache).ok()
+                } else {
+                    None
+                };
+                (eb, ab)
+            } else {
+                (None, None)
+            };
+
+            if let Some(b) = enrich_bytes {
+                crate::config::write_cache_file("aircraft_enrichment.json", &b);
+            }
+            if let Some(b) = airport_bytes {
+                crate::config::write_cache_file("airport_cache.json", &b);
+            }
+        });
     }
 
     #[cfg(target_arch = "wasm32")]
     {
+        let _ = known_airports;
         wasm_bindgen_futures::spawn_local(async move {
-            let mut enr = AircraftEnrichment {
-                icao24: key.clone(),
-                loading: false,
-                ..Default::default()
-            };
-            if let Ok(body) = wasm_fetch_text(&aircraft::hexdb_aircraft_url(&key), &[]).await {
-                aircraft::parse_hexdb_aircraft(&body, &mut enr);
+            base_enr.loading = false;
+            if need_airframe {
+                if let Ok(body) = wasm_fetch_text(&aircraft::hexdb_aircraft_url(&key), &[]).await {
+                    aircraft::parse_hexdb_aircraft(&body, &mut base_enr);
+                }
+                base_enr.airframe_fetched_unix = Utc::now().timestamp();
             }
-            let cs = callsign.trim();
-            if cs.len() >= 3 {
-                if let Ok(body) = wasm_fetch_text(&aircraft::hexdb_route_url(cs), &[]).await {
+            if need_route && cs_norm.len() >= 3 {
+                if let Ok(body) = wasm_fetch_text(&aircraft::hexdb_route_url(&cs_norm), &[]).await {
                     if let Some((orig, dest, route_str)) = aircraft::parse_hexdb_route(&body) {
-                        enr.origin_icao = orig.clone();
-                        enr.dest_icao = dest.clone();
-                        enr.route_str = route_str;
+                        base_enr.origin_icao = orig.clone();
+                        base_enr.dest_icao = dest.clone();
+                        base_enr.route_str = route_str;
                         if let Ok(b1) =
                             wasm_fetch_text(&aircraft::hexdb_airport_url(&orig), &[]).await
                         {
                             if let Some((lbl, la, lo)) = aircraft::parse_hexdb_airport(&b1) {
-                                enr.origin_name = lbl;
-                                enr.origin_lat_lon = Some((la, lo));
+                                base_enr.origin_name = lbl;
+                                base_enr.origin_lat_lon = Some((la, lo));
                             }
                         }
                         if let Ok(b2) =
                             wasm_fetch_text(&aircraft::hexdb_airport_url(&dest), &[]).await
                         {
                             if let Some((lbl, la, lo)) = aircraft::parse_hexdb_airport(&b2) {
-                                enr.dest_name = lbl;
-                                enr.dest_lat_lon = Some((la, lo));
+                                base_enr.dest_name = lbl;
+                                base_enr.dest_lat_lon = Some((la, lo));
                             }
                         }
                     }
                 }
+                base_enr.route_callsign = cs_norm;
+                base_enr.route_fetched_unix = Utc::now().timestamp();
             }
             if let Ok(mut g) = state.lock() {
-                g.aircraft_enrichment.insert(key, enr);
+                g.aircraft_enrichment.insert(key, base_enr);
             }
         });
     }
@@ -5062,34 +5236,56 @@ pub fn request_viewport_aircraft(
     {
         shared_bg_runtime().spawn(async move {
             let client = shared_http_client();
-            let fi_url = aircraft::adsbfi_point_url(lat_deg, lon_deg, 250);
             let mut parsed = Vec::new();
-            let mut src_tag = "ADSB.FI";
+            let mut src_tag = "RELAY";
 
-            if let Ok(resp) = client
-                .get(&fi_url)
-                .timeout(std::time::Duration::from_secs(7))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(body) = resp.text().await {
-                        parsed = aircraft::parse_adsblol_v2(&body, "ADSB.FI");
-                    }
-                }
-            }
-            if parsed.is_empty() {
-                let lol_url = aircraft::adsblol_point_url(lat_deg, lon_deg, 250, relay_url.as_deref());
+            // When self-hosted relay is active, ALWAYS query relay's cached `/api/aircraft/point`
+            // first so the client never directly hammers upstream ADS-B APIs!
+            if let Some(ref rbase) = relay_url {
+                let relay_pt = aircraft::adsblol_point_url(lat_deg, lon_deg, 250, Some(rbase));
                 if let Ok(resp) = client
-                    .get(&lol_url)
-                    .timeout(std::time::Duration::from_secs(6))
+                    .get(&relay_pt)
+                    .timeout(std::time::Duration::from_secs(7))
                     .send()
                     .await
                 {
                     if resp.status().is_success() {
                         if let Ok(body) = resp.text().await {
-                            parsed = aircraft::parse_adsblol_v2(&body, "ADSB.LOL");
-                            src_tag = "ADSB.LOL";
+                            parsed = aircraft::parse_adsblol_v2(&body, "TERRA-RELAY");
+                            src_tag = "RELAY";
+                        }
+                    }
+                }
+            }
+
+            if parsed.is_empty() && relay_url.is_none() {
+                let fi_url = aircraft::adsbfi_point_url(lat_deg, lon_deg, 250);
+                if let Ok(resp) = client
+                    .get(&fi_url)
+                    .timeout(std::time::Duration::from_secs(7))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            parsed = aircraft::parse_adsblol_v2(&body, "ADSB.FI");
+                            src_tag = "ADSB.FI";
+                        }
+                    }
+                }
+                if parsed.is_empty() {
+                    let lol_url = aircraft::adsblol_point_url(lat_deg, lon_deg, 250, None);
+                    if let Ok(resp) = client
+                        .get(&lol_url)
+                        .timeout(std::time::Duration::from_secs(6))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                parsed = aircraft::parse_adsblol_v2(&body, "ADSB.LOL");
+                                src_tag = "ADSB.LOL";
+                            }
                         }
                     }
                 }
@@ -5179,11 +5375,21 @@ pub fn request_vector_map_tiles(
             let mut to_fetch: Vec<(u32, u32, u32)> = Vec::new();
 
             // 1. Instant local SSD `.pbf` cache check (zero network wait!)
+            //    When `TERRA_TILE_SOURCE` is set (for A/B testing `pmtiles` vs `openfreemap`),
+            //    bypass local disk cache so we test the live relay source cleanly!
+            let ab_source = std::env::var("TERRA_TILE_SOURCE")
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
             for tk in missing {
-                if let Some(pbf) = vector_tiles::load_disk_vtile(tk.0, tk.1, tk.2) {
-                    if let Some(decoded) = vector_tiles::decode_mvt_tile(tk.0, tk.1, tk.2, &pbf) {
-                        from_disk.push((tk, decoded));
-                        continue;
+                if ab_source.is_none() {
+                    if let Some(pbf) = vector_tiles::load_disk_vtile(tk.0, tk.1, tk.2) {
+                        if let Some(decoded) = vector_tiles::decode_mvt_tile(tk.0, tk.1, tk.2, &pbf)
+                        {
+                            from_disk.push((tk, decoded));
+                            continue;
+                        }
                     }
                 }
                 to_fetch.push(tk);
@@ -5191,8 +5397,8 @@ pub fn request_vector_map_tiles(
 
             if !from_disk.is_empty() {
                 if let Ok(mut g) = state.lock() {
-                    if g.vector_tile_cache.len() > 160 {
-                        g.vector_tile_cache.clear();
+                    if g.vector_tile_cache.len() > 180 {
+                        g.vector_tile_cache.retain(|k, _| visible.contains(k));
                     }
                     for (tk, dec) in from_disk {
                         g.vector_tile_cache.insert(tk, dec);
@@ -5215,7 +5421,14 @@ pub fn request_vector_map_tiles(
             // 2. Resolve tile URL template: prefer user's self-hosted Hetzner `terra-relay` (`/api/tiles/{z}/{x}/{y}.pbf`),
             //    falling back cleanly to OpenFreeMap's latest raw OpenMapTiles `.pbf` template.
             let tile_template = if let Some(ref relay) = relay_url {
-                format!("{}/api/tiles/{{z}}/{{x}}/{{y}}.pbf", relay.trim_end_matches('/'))
+                let q = match ab_source.as_deref() {
+                    Some(src) => format!("?source={src}"),
+                    None => String::new(),
+                };
+                format!(
+                    "{}/api/tiles/{{z}}/{{x}}/{{y}}.pbf{q}",
+                    relay.trim_end_matches('/')
+                )
             } else if let Some(tmpl) = cached_template {
                 tmpl
             } else {
@@ -5248,6 +5461,7 @@ pub fn request_vector_map_tiles(
             };
 
             // 3. Stream missing vector tiles center-outward in batches of 6 (tiny 15-40 KB `.pbf` files!)
+            let save_disk = ab_source.is_none();
             for chunk in to_fetch.chunks(6) {
                 if let Ok(g) = state.lock() {
                     if g.vector_scene_gen != my_gen {
@@ -5272,7 +5486,9 @@ pub fn request_vector_map_tiles(
                                     if let Some(dec) =
                                         vector_tiles::decode_mvt_tile(tz, tx, ty, &bytes)
                                     {
-                                        vector_tiles::save_disk_vtile(tz, tx, ty, &bytes);
+                                        if save_disk {
+                                            vector_tiles::save_disk_vtile(tz, tx, ty, &bytes);
+                                        }
                                         return Some(((tz, tx, ty), dec));
                                     }
                                 }
@@ -5286,7 +5502,7 @@ pub fn request_vector_map_tiles(
                 let mut any_new = false;
                 if let Ok(mut g) = state.lock() {
                     if g.vector_tile_cache.len() > 180 {
-                        g.vector_tile_cache.clear();
+                        g.vector_tile_cache.retain(|k, _| visible.contains(k));
                     }
                     for item in fetched.into_iter().flatten() {
                         g.vector_tile_cache.insert(item.0, item.1);
