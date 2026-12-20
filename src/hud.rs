@@ -722,21 +722,33 @@ fn draw_screen_callouts(
         }
     }
 
-    // Priority 4: Progressive Non-Overlapping Cartographic Labels (Countries -> Cities -> Streets)
+    // Priority 4: Progressive Non-Overlapping Cartographic Labels (Countries -> Oceans -> Capitals -> Regional Cities -> Vector Streets)
     if config.layers.map_labels {
         let alt_km = camera.altitude_km();
         let mut label_rects: Vec<Rect> = placed_labels.clone();
         let country_col = Color32::from_rgba_unmultiplied(
-            pal.text_dim.r(),
-            pal.text_dim.g(),
-            pal.text_dim.b(),
-            175,
+            pal.accent_bright.r(),
+            pal.accent_bright.g(),
+            pal.accent_bright.b(),
+            215,
+        );
+        let ocean_col = Color32::from_rgba_unmultiplied(
+            pal.info.r(),
+            pal.info.g(),
+            pal.info.b(),
+            135,
+        );
+        let capital_col = Color32::from_rgba_unmultiplied(
+            pal.text.r(),
+            pal.text.g(),
+            pal.text.b(),
+            235,
         );
         let city_col = Color32::from_rgba_unmultiplied(
             pal.text.r(),
             pal.text.g(),
             pal.text.b(),
-            185,
+            205,
         );
         let street_col = Color32::from_rgba_unmultiplied(
             pal.accent_bright.r(),
@@ -756,35 +768,72 @@ fn draw_screen_callouts(
             };
             let galley = painter.layout_no_wrap(text.to_string(), FontId::monospace(font_sz), col);
             let sz = galley.size();
-            let rect = Rect::from_center_size(
-                Pos2::new(pt.x, pt.y - if draw_dot { 7.0 } else { 0.0 }),
-                sz,
-            );
-            if !bounds.contains_rect(rect) {
-                return;
+            let base_y = pt.y - if draw_dot { 8.0 } else { 0.0 };
+            // Try smart 4-way candidate nudging so nearby badges/weather pills never needlessly wipe out country/city names!
+            let candidates = if draw_dot {
+                [
+                    Pos2::new(pt.x, base_y),
+                    Pos2::new(pt.x, pt.y + 9.0),
+                    Pos2::new(pt.x + sz.x * 0.5 + 6.0, pt.y),
+                    Pos2::new(pt.x - sz.x * 0.5 - 6.0, pt.y),
+                ]
+            } else {
+                [
+                    Pos2::new(pt.x, pt.y),
+                    Pos2::new(pt.x, pt.y - 13.0),
+                    Pos2::new(pt.x, pt.y + 13.0),
+                    Pos2::new(pt.x + 18.0, pt.y),
+                ]
+            };
+
+            let mut chosen_rect: Option<Rect> = None;
+            for cand in candidates {
+                let rect = Rect::from_center_size(cand, sz);
+                if bounds.contains_rect(rect)
+                    && !label_rects.iter().any(|r| r.expand(2.5_f32).intersects(rect))
+                {
+                    chosen_rect = Some(rect);
+                    break;
+                }
             }
-            if label_rects.iter().any(|r| r.expand(4.0_f32).intersects(rect)) {
+            let Some(rect) = chosen_rect else {
                 return;
-            }
+            };
             label_rects.push(rect);
             if draw_dot {
-                painter.circle_filled(pt, 1.6_f32, col);
+                painter.circle_filled(pt, 2.2_f32, Color32::from_rgba_unmultiplied(2, 6, 10, 210));
+                painter.circle_filled(pt, 1.5_f32, col);
             }
-            painter.galley(
-                rect.min + Vec2::new(1.0_f32, 1.0_f32),
-                painter.layout_no_wrap(
-                    text.to_string(),
-                    FontId::monospace(font_sz),
-                    Color32::from_rgba_unmultiplied(2, 6, 10, 195),
-                ),
-                Color32::from_rgba_unmultiplied(2, 6, 10, 195),
-            );
+            // Crisp dark halo backdrop keeps labels razor-legible even over bright Doppler radar!
+            let shadow_col = Color32::from_rgba_unmultiplied(2, 6, 10, 220);
+            for offset in [
+                Vec2::new(-1.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(0.0, -1.0),
+                Vec2::new(0.0, 1.0),
+            ] {
+                painter.galley(
+                    rect.min + offset,
+                    painter.layout_no_wrap(
+                        text.to_string(),
+                        FontId::monospace(font_sz),
+                        shadow_col,
+                    ),
+                    shadow_col,
+                );
+            }
             painter.galley(rect.min, galley, col);
         };
 
-        // Countries (visible from orbit down to regional zoom)
-        if alt_km > 1_100.0 {
-            let country_sz = if alt_km > 10_000.0 { 9.0_f32 } else { 10.0_f32 };
+        // Tier 0: Sovereign Countries (visible from orbit down to regional zoom, crisp & prominent)
+        if alt_km > 900.0 {
+            let country_sz = if alt_km > 10_000.0 {
+                9.5_f32
+            } else if alt_km > 4_000.0 {
+                10.5_f32
+            } else {
+                11.0_f32
+            };
             for lbl in geo.map_labels.iter().filter(|l| l.tier == 0) {
                 draw_map_label(
                     glam::Vec3::from_array(lbl.pos_globe),
@@ -796,27 +845,75 @@ fn draw_screen_callouts(
                 );
             }
         }
-        // Tier-1 World Megacities / Capitals (< 12,000 km)
-        if alt_km < 12_000.0 {
-            for lbl in geo.map_labels.iter().filter(|l| l.tier == 1) {
+        // Tier 4: Major Oceans & Seas (maritime/continental orientation)
+        if alt_km > 1_300.0 {
+            let sea_sz = if alt_km > 8_000.0 { 9.0_f32 } else { 9.8_f32 };
+            for lbl in geo.map_labels.iter().filter(|l| l.tier == 4) {
                 draw_map_label(
                     glam::Vec3::from_array(lbl.pos_globe),
                     glam::Vec2::from_array(lbl.pos_flat),
                     lbl.name,
-                    8.5_f32,
+                    sea_sz,
+                    ocean_col,
+                    false,
+                );
+            }
+        }
+        // Skip redundant city text when a live Regional Weather Badge already labels that exact city on screen
+        let has_wx_badge = |city: &str| -> bool {
+            config.layers.weather_badges
+                && alt_km <= 7_500.0
+                && telemetry
+                    .regional_weather
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(city))
+        };
+
+        // Tier 1: Global Capitals & Megacities (< 12,500 km)
+        if alt_km < 12_500.0 {
+            let cap_sz = if alt_km > 5_000.0 { 9.0_f32 } else { 9.8_f32 };
+            for lbl in geo.map_labels.iter().filter(|l| l.tier == 1) {
+                if has_wx_badge(lbl.name) {
+                    continue;
+                }
+                draw_map_label(
+                    glam::Vec3::from_array(lbl.pos_globe),
+                    glam::Vec2::from_array(lbl.pos_flat),
+                    lbl.name,
+                    cap_sz,
+                    capital_col,
+                    true,
+                );
+            }
+        }
+        // Tier 2: Major Regional Cities (< 6,200 km)
+        if alt_km < 6_200.0 {
+            let reg_sz = if alt_km > 3_500.0 { 8.6_f32 } else { 9.1_f32 };
+            for lbl in geo.map_labels.iter().filter(|l| l.tier == 2) {
+                if has_wx_badge(lbl.name) {
+                    continue;
+                }
+                draw_map_label(
+                    glam::Vec3::from_array(lbl.pos_globe),
+                    glam::Vec2::from_array(lbl.pos_flat),
+                    lbl.name,
+                    reg_sz,
                     city_col,
                     true,
                 );
             }
         }
-        // Tier-2 Regional Cities (< 5,500 km)
-        if alt_km < 5_500.0 {
-            for lbl in geo.map_labels.iter().filter(|l| l.tier == 2) {
+        // Tier 3: Secondary Regional Cities (< 3,900 km — rich regional coverage right down to vector-tile handoff!)
+        if alt_km < 3_900.0 {
+            for lbl in geo.map_labels.iter().filter(|l| l.tier == 3) {
+                if has_wx_badge(lbl.name) {
+                    continue;
+                }
                 draw_map_label(
                     glam::Vec3::from_array(lbl.pos_globe),
                     glam::Vec2::from_array(lbl.pos_flat),
                     lbl.name,
-                    8.0_f32,
+                    8.4_f32,
                     city_col,
                     true,
                 );
