@@ -9,6 +9,8 @@
 //!   skyscrapers, AWOS, radiation sensors, NOAA ocean buoys & Argo profiling floats!
 
 mod aircraft;
+#[allow(dead_code)]
+mod airframe_def;
 mod buildings;
 pub mod geometry;
 mod mesh;
@@ -78,28 +80,36 @@ pub struct WireframeModel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WireframeKind {
-    // Aircraft (24 real-world airframes)
+    // Aircraft (32 real-world airframes)
     Boeing737,
     AirbusA320,
     Boeing747,
     Boeing757,
+    Boeing767,
     Boeing777,
     Boeing787,
     AirbusA330,
+    AirbusA340,
     AirbusA350,
     AirbusA380,
     RegionalJet,
+    RegionalJetAft,
     BusinessJet,
     TurbopropRegional,
     GeneralAviationProp,
     FighterF35,
+    FighterF22,
     FighterF16,
     FighterF15,
+    FighterF18,
     FighterTyphoon,
     MilitaryAwacs,
+    MilitaryAwacsWedgetail,
     MilitaryBomberB2,
     MilitaryUavReaper,
+    MilitaryUavGlobalHawk,
     MilitaryTransportC17,
+    MilitaryTransportA400M,
     MilitaryTransportC130,
     HeliUtility,
     HeliChinook,
@@ -179,24 +189,92 @@ impl Default for WireframeViewState {
 // REAL-WORLD TARGET -> WIREFRAME CLASSIFIERS
 // ============================================================================
 
-/// Matches an ICAO aircraft type code + emitter category + military flag to the best of 24 real-world airframes.
+/// Hierarchical aircraft classifier: Exact ICAO Variant -> Family -> Config Archetype -> Emitter Representative.
+/// Maps an ICAO type designator, ADS-B emitter category, and military flag to 32 distinct real-world airframes.
 pub fn classify_aircraft_wireframe(
     aircraft_type: &str,
     emitter_category: &str,
     is_military: bool,
 ) -> WireframeKind {
     let t = aircraft_type.trim().to_ascii_uppercase();
-    // Airliners
-    if t.starts_with("B73") || t == "B38M" || t == "B39M" || t == "B37M" || t == "B3XM" || t == "P8" {
+    let cat = emitter_category.trim().to_ascii_uppercase();
+
+    // Tier 1: Exact ICAO variant overrides (splits tanks/AEW/special derivatives before family prefix rules)
+    if let Some(kind) = match t.as_str() {
+        // Commercial narrowbody / derivatives
+        "B37M" | "B38M" | "B39M" | "B3XM" | "P8" | "P8A" | "C40" | "C40A" | "C40B" | "C40C" => {
+            Some(WireframeKind::Boeing737)
+        }
+        "A19N" | "A20N" | "A21N" | "A318" | "A319" | "A320" | "A321" => {
+            Some(WireframeKind::AirbusA320)
+        }
+        // B757 narrowbody vs B767 / KC-46 widebody twin
+        "B752" | "B753" | "C32" | "C32A" | "C32B" => Some(WireframeKind::Boeing757),
+        "B762" | "B763" | "B764" | "KC46" | "K46A" | "K76" => Some(WireframeKind::Boeing767),
+        // A330 twin vs A340 quad
+        "A332" | "A333" | "A337" | "A338" | "A339" | "KC30" | "MRTT" => {
+            Some(WireframeKind::AirbusA330)
+        }
+        "A342" | "A343" | "A345" | "A346" => Some(WireframeKind::AirbusA340),
+        "A359" | "A35K" => Some(WireframeKind::AirbusA350),
+        "A388" => Some(WireframeKind::AirbusA380),
+        // Regional underwing vs aft-mounted T-tail
+        "E75L" | "E75S" | "E290" | "E295" | "BCS1" | "BCS3" | "A221" | "A223" => {
+            Some(WireframeKind::RegionalJet)
+        }
+        "E135" | "E140" | "E145" | "E14X" | "B712" | "MD81" | "MD82" | "MD83" | "MD87" | "MD88"
+        | "MD90" | "DC9" | "DC93" | "DC95" | "F70" | "F100" | "CRJ1" | "CRJ2" | "CRJ7" | "CRJ9"
+        | "CRJX" | "CL65" => Some(WireframeKind::RegionalJetAft),
+        // Specialized AEW / Wedgetail vs rotating rotodome E-3
+        "E737" | "E7WW" | "E7A" | "E7" | "WEDG" => Some(WireframeKind::MilitaryAwacsWedgetail),
+        "E3" | "E3CF" | "E3TF" | "E3A" | "E3B" | "E3C" | "E767" | "E2" | "E2C" | "E2D" | "A50" => {
+            Some(WireframeKind::MilitaryAwacs)
+        }
+        // Stealth bombers
+        "B2" | "B21" | "B2S" => Some(WireframeKind::MilitaryBomberB2),
+        // UAV: jet HALE RQ-4/Triton vs prop MQ-9 Reaper
+        "Q4" | "RQ4" | "MQ4" | "MQ4C" | "TRIT" => Some(WireframeKind::MilitaryUavGlobalHawk),
+        "Q9" | "MQ9" | "MQ1" | "Q1" | "TB2" | "UAV" => Some(WireframeKind::MilitaryUavReaper),
+        // 5th/4th-gen fighters (split F-22 from F-35, F/A-18 from F-15)
+        "F22" | "F22A" | "J20" | "SU57" => Some(WireframeKind::FighterF22),
+        "F35" | "F35A" | "F35B" | "F35C" => Some(WireframeKind::FighterF35),
+        "F18" | "F18S" | "F18H" | "FA18" | "EA18" | "EF18" | "CF18" => {
+            Some(WireframeKind::FighterF18)
+        }
+        "F15" | "F15C" | "F15D" | "F15E" | "F15S" | "F15X" | "SU27" | "SU30" | "SU35" | "MIG29" => {
+            Some(WireframeKind::FighterF15)
+        }
+        "EUFI" | "RFAL" | "SB39" | "GRIP" | "MIR2" | "M2K" => Some(WireframeKind::FighterTyphoon),
+        "F16" | "F16C" | "F16D" | "HAWK" | "T38" | "T45" | "L159" | "M346" => {
+            Some(WireframeKind::FighterF16)
+        }
+        // Airlifters: 4-turboprop A400M vs 4-jet C-17 vs straight-wing C-130
+        "A400" | "A40M" => Some(WireframeKind::MilitaryTransportA400M),
+        "C17" | "C17A" | "C5" | "C5M" | "IL76" => Some(WireframeKind::MilitaryTransportC17),
+        "C130" | "C30J" | "L100" | "KC30J" | "HC30" | "MC30" | "C295" | "CN35" | "C27J" | "P3" => {
+            Some(WireframeKind::MilitaryTransportC130)
+        }
+        // Heavy tandem rotor
+        "H47" | "CH47" | "MH47" => Some(WireframeKind::HeliChinook),
+        _ => None,
+    } {
+        return kind;
+    }
+
+    // Tier 2: ICAO family prefix matching
+    if t.starts_with("B73") {
         return WireframeKind::Boeing737;
     }
-    if t.starts_with("A31") || t.starts_with("A32") || t == "A20N" || t == "A21N" || t == "A19N" {
+    if t.starts_with("A31") || t.starts_with("A32") {
         return WireframeKind::AirbusA320;
     }
     if t.starts_with("B74") {
         return WireframeKind::Boeing747;
     }
-    if t.starts_with("B75") || t.starts_with("B76") || t == "KC46" {
+    if t.starts_with("B76") || t.starts_with("K46") {
+        return WireframeKind::Boeing767;
+    }
+    if t.starts_with("B75") {
         return WireframeKind::Boeing757;
     }
     if t.starts_with("B77") {
@@ -205,7 +283,10 @@ pub fn classify_aircraft_wireframe(
     if t.starts_with("B78") {
         return WireframeKind::Boeing787;
     }
-    if t.starts_with("A33") || t.starts_with("A34") || t == "A339" || t == "A338" {
+    if t.starts_with("A34") {
+        return WireframeKind::AirbusA340;
+    }
+    if t.starts_with("A33") || t.starts_with("A30") {
         return WireframeKind::AirbusA330;
     }
     if t.starts_with("A35") {
@@ -214,19 +295,24 @@ pub fn classify_aircraft_wireframe(
     if t.starts_with("A38") {
         return WireframeKind::AirbusA380;
     }
+    // Aft-mounted regional jets before generic underwing regionals
+    if t.starts_with("CRJ")
+        || t.starts_with("E13")
+        || t.starts_with("E14")
+        || t.starts_with("MD8")
+        || t.starts_with("MD9")
+        || t.starts_with("B71")
+        || t.starts_with("DC9")
+        || t.starts_with("F70")
+        || t.starts_with("F100")
+    {
+        return WireframeKind::RegionalJetAft;
+    }
     if t.starts_with("E17")
         || t.starts_with("E19")
-        || t == "E75L"
-        || t == "E75S"
-        || t == "E290"
-        || t == "E295"
+        || t.starts_with("E29")
         || t.starts_with("BCS")
         || t.starts_with("A22")
-        || t.starts_with("CRJ")
-        || t.starts_with("E145")
-        || t.starts_with("E135")
-        || t.starts_with("MD8")
-        || t.starts_with("B71")
     {
         return WireframeKind::RegionalJet;
     }
@@ -234,6 +320,9 @@ pub fn classify_aircraft_wireframe(
     if t.starts_with("GLF")
         || t.starts_with("G65")
         || t.starts_with("G55")
+        || t.starts_with("G50")
+        || t.starts_with("G60")
+        || t.starts_with("G45")
         || t.starts_with("G28")
         || t.starts_with("GLEX")
         || t.starts_with("GL5")
@@ -245,6 +334,8 @@ pub fn classify_aircraft_wireframe(
         || t.starts_with("C70")
         || t.starts_with("C52")
         || t.starts_with("C51")
+        || t.starts_with("C25")
+        || t.starts_with("C75")
         || t.starts_with("FA7")
         || t.starts_with("FA8")
         || t.starts_with("F2TH")
@@ -252,9 +343,13 @@ pub fn classify_aircraft_wireframe(
         || t.starts_with("LJ")
         || t.starts_with("E55P")
         || t.starts_with("E50P")
+        || t.starts_with("E545")
+        || t.starts_with("E550")
         || t.starts_with("H25")
         || t.starts_with("PC24")
         || t.starts_with("HDJT")
+        || t.starts_with("PRM1")
+        || t.starts_with("BE40")
     {
         return WireframeKind::BusinessJet;
     }
@@ -266,94 +361,181 @@ pub fn classify_aircraft_wireframe(
         || t.starts_with("SF34")
         || t.starts_with("BE20")
         || t.starts_with("B350")
+        || t.starts_with("B190")
         || t.starts_with("JS41")
         || t.starts_with("SB20")
+        || t.starts_with("E120")
+        || t.starts_with("P180")
     {
         return WireframeKind::TurbopropRegional;
     }
     if t.starts_with("C172")
         || t.starts_with("C182")
         || t.starts_with("C152")
+        || t.starts_with("C206")
         || t.starts_with("C208")
+        || t.starts_with("C210")
         || t.starts_with("PA28")
+        || t.starts_with("PA32")
+        || t.starts_with("PA34")
+        || t.starts_with("PA44")
         || t.starts_with("PA46")
         || t.starts_with("SR2")
+        || t.starts_with("S22T")
+        || t.starts_with("DA2")
         || t.starts_with("DA4")
         || t.starts_with("DA6")
         || t.starts_with("PC12")
         || t.starts_with("TBM")
         || t.starts_with("BE36")
+        || t.starts_with("BE58")
+        || t.starts_with("M20")
     {
         return WireframeKind::GeneralAviationProp;
     }
-    // Rotorcraft
+    // Rotorcraft family prefixes
     if t.starts_with("H47") || t.starts_with("CH47") {
         return WireframeKind::HeliChinook;
     }
     if t.starts_with("H60")
         || t.starts_with("S70")
+        || t.starts_with("S76")
         || t.starts_with("S92")
         || t.starts_with("EC35")
         || t.starts_with("EC45")
-        || t.starts_with("H145")
+        || t.starts_with("EC55")
+        || t.starts_with("EC75")
+        || t.starts_with("H125")
+        || t.starts_with("H130")
         || t.starts_with("H135")
+        || t.starts_with("H145")
+        || t.starts_with("H160")
+        || t.starts_with("H175")
+        || t.starts_with("H225")
+        || t.starts_with("A109")
+        || t.starts_with("A119")
         || t.starts_with("A139")
         || t.starts_with("A169")
         || t.starts_with("A189")
         || t.starts_with("AS32")
+        || t.starts_with("AS50")
+        || t.starts_with("AS65")
         || t.starts_with("NH90")
+        || t.starts_with("R22")
         || t.starts_with("R44")
         || t.starts_with("R66")
         || t.starts_with("B06")
         || t.starts_with("B407")
         || t.starts_with("B412")
+        || t.starts_with("B429")
+        || t.starts_with("B505")
         || t.starts_with("AH64")
-        || emitter_category.eq_ignore_ascii_case("A7")
+        || t.starts_with("EH10")
+        || t.starts_with("V22")
     {
         return WireframeKind::HeliUtility;
     }
-    // Specialized Military: AWACS, Stealth Bomber, UAV, Fighters, Transports
-    if t.starts_with("E3") || t == "E737" || t == "E767" || t == "E2" || t == "A50" {
+    // Military family prefixes
+    if t.starts_with("E73") || t.starts_with("E7W") {
+        return WireframeKind::MilitaryAwacsWedgetail;
+    }
+    if t.starts_with("E3") || t.starts_with("E2") || t.starts_with("A50") {
         return WireframeKind::MilitaryAwacs;
     }
-    if t.starts_with("B2") || t == "B21" {
+    if t.starts_with("B2") {
         return WireframeKind::MilitaryBomberB2;
     }
-    if t.starts_with("Q4") || t.starts_with("Q9") || t == "RQ4" || t == "MQ9" || t == "MQ1" || t == "TB2" || t == "UAV" {
+    if t.starts_with("Q4") || t.starts_with("RQ4") || t.starts_with("MQ4") {
+        return WireframeKind::MilitaryUavGlobalHawk;
+    }
+    if t.starts_with("Q9") || t.starts_with("MQ9") || t.starts_with("MQ1") || t.starts_with("TB2") {
         return WireframeKind::MilitaryUavReaper;
     }
-    if t.starts_with("F35") || t.starts_with("F22") || t == "J20" || t == "SU57" {
+    if t.starts_with("F22") {
+        return WireframeKind::FighterF22;
+    }
+    if t.starts_with("F35") {
         return WireframeKind::FighterF35;
     }
-    if t.starts_with("F15") || t.starts_with("F18") || t.starts_with("FA18") || t.starts_with("SU27") || t.starts_with("SU30") || t.starts_with("SU35") || t.starts_with("MIG29") {
+    if t.starts_with("F18") || t.starts_with("FA18") || t.starts_with("EA18") {
+        return WireframeKind::FighterF18;
+    }
+    if t.starts_with("F15")
+        || t.starts_with("SU27")
+        || t.starts_with("SU30")
+        || t.starts_with("SU35")
+        || t.starts_with("MIG29")
+    {
         return WireframeKind::FighterF15;
     }
-    if t.starts_with("EUFI") || t.starts_with("RFAL") || t.starts_with("SB39") || t.starts_with("GRIP") || t == "MIR2" {
+    if t.starts_with("EUFI")
+        || t.starts_with("RFAL")
+        || t.starts_with("SB39")
+        || t.starts_with("GRIP")
+        || t.starts_with("MIR")
+    {
         return WireframeKind::FighterTyphoon;
     }
-    if t.starts_with("F16") || t.starts_with("HAWK") || t.starts_with("T38") || t.starts_with("L159") {
+    if t.starts_with("F16")
+        || t.starts_with("HAWK")
+        || t.starts_with("T38")
+        || t.starts_with("T45")
+        || t.starts_with("L159")
+        || t.starts_with("PC21")
+        || t.starts_with("TEX2")
+    {
         return WireframeKind::FighterF16;
     }
-    if t.starts_with("C17") || t.starts_with("A400") || t.starts_with("K35") || t.starts_with("KC") || t.starts_with("IL76") || t.starts_with("C5") {
+    if t.starts_with("A400") || t.starts_with("A40M") {
+        return WireframeKind::MilitaryTransportA400M;
+    }
+    if t.starts_with("C17")
+        || t.starts_with("K35")
+        || t.starts_with("KC10")
+        || t.starts_with("KC13")
+        || t.starts_with("IL76")
+        || t.starts_with("C5")
+        || t.starts_with("AN12")
+    {
         return WireframeKind::MilitaryTransportC17;
     }
-    if t.starts_with("C130") || t.starts_with("C30J") || t.starts_with("P3") || t.starts_with("CN35") || t.starts_with("C295") {
+    if t.starts_with("C130")
+        || t.starts_with("C30J")
+        || t.starts_with("P3")
+        || t.starts_with("CN35")
+        || t.starts_with("C295")
+        || t.starts_with("C27J")
+        || t.starts_with("C160")
+    {
         return WireframeKind::MilitaryTransportC130;
     }
+
+    // Tier 3: Configuration Archetype (broad trijet/widebody/tanker/rotor cues)
+    if t.starts_with("MD11") || t.starts_with("DC10") || t.starts_with("IL96") || t.starts_with("A310") {
+        return WireframeKind::AirbusA330;
+    }
+    if t.starts_with("B707") || t.starts_with("KC") {
+        return WireframeKind::MilitaryTransportC17;
+    }
+    if cat == "A7" {
+        return WireframeKind::HeliUtility;
+    }
+
+    // Tier 4: Emitter Representative (never blindly default unknown military to FighterF35)
     if is_military {
-        if emitter_category.eq_ignore_ascii_case("A5") || emitter_category.eq_ignore_ascii_case("A4") {
-            WireframeKind::MilitaryTransportC17
-        } else {
-            WireframeKind::FighterF35
+        match cat.as_str() {
+            "A3" | "A4" | "A5" => WireframeKind::MilitaryTransportC130,
+            "A2" => WireframeKind::FighterF16,
+            _ => WireframeKind::BusinessJet,
         }
-    } else if emitter_category.eq_ignore_ascii_case("A5") {
-        WireframeKind::Boeing777
-    } else if emitter_category.eq_ignore_ascii_case("A2") {
-        WireframeKind::BusinessJet
-    } else if emitter_category.eq_ignore_ascii_case("A1") {
-        WireframeKind::GeneralAviationProp
     } else {
-        WireframeKind::Boeing737
+        match cat.as_str() {
+            "A5" => WireframeKind::Boeing777,
+            "A4" => WireframeKind::Boeing757,
+            "A2" => WireframeKind::BusinessJet,
+            "A1" => WireframeKind::GeneralAviationProp,
+            _ => WireframeKind::Boeing737,
+        }
     }
 }
 
@@ -1342,6 +1524,27 @@ mod tests {
         assert_eq!(classify_aircraft_wireframe("MQ9", "A1", true), WireframeKind::MilitaryUavReaper);
         assert_eq!(classify_aircraft_wireframe("C17", "A5", true), WireframeKind::MilitaryTransportC17);
         assert_eq!(classify_aircraft_wireframe("CH47", "A7", true), WireframeKind::HeliChinook);
+        // 8 new real-world family splits
+        assert_eq!(classify_aircraft_wireframe("B763", "A4", false), WireframeKind::Boeing767);
+        assert_eq!(classify_aircraft_wireframe("KC46", "A5", true), WireframeKind::Boeing767);
+        assert_eq!(classify_aircraft_wireframe("A346", "A5", false), WireframeKind::AirbusA340);
+        assert_eq!(classify_aircraft_wireframe("CRJ9", "A3", false), WireframeKind::RegionalJetAft);
+        assert_eq!(classify_aircraft_wireframe("E145", "A3", false), WireframeKind::RegionalJetAft);
+        assert_eq!(classify_aircraft_wireframe("MD82", "A3", false), WireframeKind::RegionalJetAft);
+        assert_eq!(classify_aircraft_wireframe("B712", "A3", false), WireframeKind::RegionalJetAft);
+        assert_eq!(classify_aircraft_wireframe("F22", "A2", true), WireframeKind::FighterF22);
+        assert_eq!(classify_aircraft_wireframe("F18", "A2", true), WireframeKind::FighterF18);
+        assert_eq!(classify_aircraft_wireframe("FA18", "A2", true), WireframeKind::FighterF18);
+        assert_eq!(classify_aircraft_wireframe("E737", "A4", true), WireframeKind::MilitaryAwacsWedgetail);
+        assert_eq!(classify_aircraft_wireframe("A400", "A5", true), WireframeKind::MilitaryTransportA400M);
+        assert_eq!(classify_aircraft_wireframe("Q4", "A1", true), WireframeKind::MilitaryUavGlobalHawk);
+        assert_eq!(classify_aircraft_wireframe("RQ4", "A2", true), WireframeKind::MilitaryUavGlobalHawk);
+        // Unknown military aircraft must not blindly default to FighterF35
+        assert_eq!(classify_aircraft_wireframe("UNKN", "A5", true), WireframeKind::MilitaryTransportC130);
+        assert_eq!(classify_aircraft_wireframe("UNKN", "A3", true), WireframeKind::MilitaryTransportC130);
+        assert_eq!(classify_aircraft_wireframe("UNKN", "A7", true), WireframeKind::HeliUtility);
+        assert_eq!(classify_aircraft_wireframe("UNKN", "A2", true), WireframeKind::FighterF16);
+        assert_eq!(classify_aircraft_wireframe("UNKN", "A1", true), WireframeKind::BusinessJet);
     }
 
     #[test]
