@@ -278,7 +278,13 @@ fn snapshot_url(value: &str) -> Option<Url> {
             return Some(url)
         }
         "cctv.austinmobility.io" => "/image/",
-        "atmsqf.iowadot.gov" => "/SNAPSHOTS/PUBLIC/",
+        "atmsqf.iowadot.gov" => *[
+            "/SNAPSHOTS/PUBLIC/",
+            "/snapshots/public/",
+            "/snapshots/Public/",
+        ]
+        .iter()
+        .find(|p| url.path().starts_with(**p))?,
         "images.geonet.org.nz" => "/volcano/cameras/latest/",
         "www.drivebc.ca" => "/images/",
         "images.data.gov.sg" => "/api/traffic-images/",

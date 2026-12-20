@@ -375,11 +375,7 @@ fn parse_hk(body: &str) -> Vec<Camera> {
         let district = xml_tag_text(block, "district")
             .map(|s| clean_text(&s))
             .unwrap_or_default();
-        let name = if desc.is_empty() {
-            district
-        } else {
-            desc
-        };
+        let name = if desc.is_empty() { district } else { desc };
         if name.is_empty() {
             continue;
         }
@@ -412,8 +408,9 @@ fn parse_hk(body: &str) -> Vec<Camera> {
             image: url.to_owned(),
             hls: String::new(),
             youtube: String::new(),
-            credit: "Traffic Snapshot Images — Transport Department, HKSAR Government (DATA.GOV.HK)"
-                .into(),
+            credit:
+                "Traffic Snapshot Images — Transport Department, HKSAR Government (DATA.GOV.HK)"
+                    .into(),
             interval: 120,
             captured: None,
             bearing: None,
@@ -875,7 +872,12 @@ fn parse_austin(body: &str) -> Vec<Camera> {
             .get("screenshot_address")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if !valid_https_media(raw_img, "cctv.austinmobility.io", "/image/", &[".jpg", ".jpeg"]) {
+        if !valid_https_media(
+            raw_img,
+            "cctv.austinmobility.io",
+            "/image/",
+            &[".jpg", ".jpeg"],
+        ) {
             continue;
         }
 
@@ -937,12 +939,14 @@ fn parse_iowa(body: &str) -> Vec<Camera> {
             continue;
         }
         let raw_img = props.get("ImageURL").and_then(Value::as_str).unwrap_or("");
-        let image = if valid_https_media(
-            raw_img,
-            "atmsqf.iowadot.gov",
+        let image = if [
             "/SNAPSHOTS/PUBLIC/",
-            &[".jpeg", ".jpg"],
-        ) {
+            "/snapshots/public/",
+            "/snapshots/Public/",
+        ]
+        .iter()
+        .any(|prefix| valid_https_media(raw_img, "atmsqf.iowadot.gov", prefix, &[".jpeg", ".jpg"]))
+        {
             raw_img.to_owned()
         } else {
             String::new()
@@ -962,8 +966,19 @@ fn parse_iowa(body: &str) -> Vec<Camera> {
             props.get("UTCoffset").and_then(Value::as_i64),
         );
 
+        // Several RWIS angles share both device_id and COMMON_ID. The snapshot
+        // filename distinguishes individual views and survives FID renumbering.
+        let angle = image
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.split('.').next())
+            .and_then(clean_id);
+        let id = angle.map_or_else(
+            || format!("iowa-{stable}"),
+            |file| format!("iowa-{stable}-{file}"),
+        );
         out.push(Camera {
-            id: format!("iowa-{stable}"),
+            id,
             name,
             provider: "Iowa DOT".into(),
             country: "United States".into(),
@@ -984,7 +999,11 @@ fn parse_iowa(body: &str) -> Vec<Camera> {
 }
 
 /// Parses Iowa DOT `UpdateDate` (YYYYMMDD), `UpdateTime` (HHMMSS), and `UTCoffset` (e.g. `-600` for `-06:00`).
-fn parse_iowa_timestamp(date: Option<i64>, time: Option<i64>, utc_offset: Option<i64>) -> Option<i64> {
+fn parse_iowa_timestamp(
+    date: Option<i64>,
+    time: Option<i64>,
+    utc_offset: Option<i64>,
+) -> Option<i64> {
     let d = date?;
     let t = time?;
     if d < 19700101 || !(0..=235959).contains(&t) {
@@ -1032,9 +1051,14 @@ mod tests {
         let mut slugs = HashSet::new();
         for (slug, url, ttl) in list {
             assert!(!slug.is_empty());
-            assert!(slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+            assert!(slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
             assert!(slugs.insert(slug.clone()), "duplicate slug: {slug}");
-            assert!(url.starts_with("https://"), "non-HTTPS url for {slug}: {url}");
+            assert!(
+                url.starts_with("https://"),
+                "non-HTTPS url for {slug}: {url}"
+            );
             assert!(!url.contains(char::is_whitespace));
             assert!(ttl >= 60, "ttl too small for {slug}: {ttl}");
         }
@@ -1306,7 +1330,13 @@ mod tests {
         }"#;
         let ia = parse("iowa", iowa_body);
         assert_eq!(ia.len(), 1);
-        assert_eq!(ia[0].id, "iowa-DMTV100");
+        assert_eq!(ia[0].id, "iowa-DMTV100-dmtv100hd");
+        for prefix in ["snapshots/public", "snapshots/Public"] {
+            let body = iowa_body.replace("SNAPSHOTS/PUBLIC", prefix);
+            let other = parse("iowa", &body.replace("dmtv100hd", "dmtv100side"));
+            assert_ne!(ia[0].id, other[0].id);
+            assert!(other[0].image.contains(prefix));
+        }
         assert_eq!(ia[0].country, "United States");
         assert_eq!(
             ia[0].image,
