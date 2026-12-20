@@ -1,5 +1,5 @@
-# Multi-stage build for terra-relay (TERRA-MCTL telemetry cache & CORS relay)
-FROM rust:1.85-bookworm AS builder
+# Multi-stage build for terra-relay (TERRA-MCTL active telemetry collector & PMTiles v3 server)
+FROM rust:1.86-bookworm AS builder
 
 WORKDIR /build
 
@@ -22,17 +22,21 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -u 10001 terra
+    && useradd -m -u 10001 terra \
+    && mkdir -p /data/tiles /data/cache \
+    && chown -R terra:terra /data
 
 COPY --from=builder /build/target/release/terra-relay /usr/local/bin/terra-relay
 
 USER terra
 ENV TERRA_RELAY_HOST=0.0.0.0
 ENV TERRA_RELAY_PORT=8787
+ENV TERRA_PMTILES_PATH=/data/tiles/planet.pmtiles
+ENV TERRA_CACHE_DIR=/data/cache
 
 EXPOSE 8787
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://127.0.0.1:${TERRA_RELAY_PORT}/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/terra-relay"]

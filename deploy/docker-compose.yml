@@ -1,9 +1,11 @@
-# TERRA-MCTL Shared Telemetry & Cache Stack
-# Tuned for Hetzner Dedicated (Ryzen 7 3700X 8c/16t, 32 GB ECC, 480 GB NVMe, Ubuntu 22.04)
-# Reverse-proxied with SSL via Nginx Proxy Manager (on the 3700X or Hetzner CX32 edge VPS).
+# TERRA-MCTL Shared Telemetry Collector, Smart Cache & Native PMTiles v3 Stack
+# Deployed on Hetzner Dedicated `antax` (Ryzen 7 3700X 8c/16t, 62 GiB ECC, NVMe, Ubuntu 22.04)
+# Currently bound to Tailscale (`100.68.122.81:8787`) + localhost (`127.0.0.1:8787`).
+# To migrate to Nginx Proxy Manager on `trilux`, set TERRA_RELAY_BIND_IP=10.0.1.2 in deploy/.env.
 
 services:
   terra-relay:
+    image: "${TERRA_RELAY_IMAGE:-terra-relay:local}"
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -12,20 +14,23 @@ services:
     environment:
       TERRA_RELAY_HOST: "0.0.0.0"
       TERRA_RELAY_PORT: "8787"
+      TERRA_PMTILES_PATH: "/data/tiles/planet.pmtiles"
+      TERRA_CACHE_DIR: "/data/cache"
       NASA_API_KEY: "${NASA_API_KEY:-DEMO_KEY}"
       TZ: "UTC"
     ports:
-      # Bind to localhost (or replace 127.0.0.1 with your WireGuard IP if NPM runs on the CX32)
-      - "${TERRA_RELAY_BIND_IP:-127.0.0.1}:8787:8787"
+      - "127.0.0.1:8787:8787"
+      - "${TERRA_RELAY_BIND_IP:-100.68.122.81}:8787:8787"
+    volumes:
+      - "${TERRA_TILES_DIR:-/home/drax/terra-mctl/tiles}:/data/tiles:ro"
+      - "${TERRA_CACHE_HOST_DIR:-/home/drax/terra-mctl/cache}:/data/cache"
     networks:
       - terra-internal
-      # Uncomment below if Nginx Proxy Manager runs in Docker on this same host:
-      # - npm_default
     deploy:
       resources:
         limits:
           cpus: "4.0"
-          memory: 1G
+          memory: 2G
 
   valkey:
     image: valkey/valkey:8-alpine
@@ -34,7 +39,7 @@ services:
     command:
       - valkey-server
       - --maxmemory
-      - 1gb
+      - 2gb
       - --maxmemory-policy
       - allkeys-lfu
       - --save
@@ -55,7 +60,7 @@ services:
       resources:
         limits:
           cpus: "2.0"
-          memory: 1536M
+          memory: 2560M
 
   timescaledb:
     image: timescale/timescaledb:latest-pg16
@@ -66,7 +71,7 @@ services:
       POSTGRES_USER: "${POSTGRES_USER:-terra}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env}"
       TZ: "UTC"
-    # Tuned for Ryzen 7 3700X (16 threads), 32 GB ECC RAM (using ~4-8 GB safely alongside other Docker apps), NVMe SSD
+    # Tuned for Ryzen 7 3700X (16 threads), 62 GiB ECC RAM, NVMe SSD
     command:
       - postgres
       - -c
@@ -112,6 +117,3 @@ volumes:
 networks:
   terra-internal:
     driver: bridge
-  # If Nginx Proxy Manager runs in Docker on the 3700X, uncomment and match your NPM network name:
-  # npm_default:
-  #   external: true
