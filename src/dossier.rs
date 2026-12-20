@@ -924,6 +924,35 @@ fn draw_flightaware_card(
                     let hdg_txt = ac.true_heading_deg.map(|h| format!("{h:03.0}°")).unwrap_or_else(|| "--".into());
                     let mcp_alt = ac.nav_altitude_m.map(|m| format!("{:.0} ft", m * 3.280_84)).unwrap_or_else(|| "--".into());
                     let mcp_hdg = ac.nav_heading_deg.map(|h| format!("{h:03.0}°")).unwrap_or_else(|| "--".into());
+                    let ias_txt = ac.ias_kt.map(|v| format!("{v:.0} kt")).unwrap_or_else(|| "--".into());
+                    let tas_mach = match (ac.tas_kt, ac.mach) {
+                        (Some(t), Some(m)) => format!("{t:.0} kt · M{m:.2}"),
+                        (Some(t), None) => format!("{t:.0} kt"),
+                        (None, Some(m)) => format!("M{m:.2}"),
+                        _ => "--".into(),
+                    };
+                    let wind_txt = match (ac.wind_dir_deg, ac.wind_spd_kt) {
+                        (Some(wd), Some(ws)) => {
+                            if let Some(hw) = ac.headwind_kt() {
+                                let tag = if hw >= 0.0 { format!("HW {:.0}kt", hw) } else { format!("TW {:.0}kt", -hw) };
+                                format!("{wd:03.0}°/{ws:.0}kt ({tag})")
+                            } else {
+                                format!("{wd:03.0}°/{ws:.0} kt")
+                            }
+                        }
+                        _ => "--".into(),
+                    };
+                    let oat_qnh = match (ac.oat_c, ac.nav_qnh_hpa) {
+                        (Some(o), Some(q)) => format!("{o:.0}°C · {q:.0} hPa"),
+                        (Some(o), None) => format!("{o:.0} °C"),
+                        (None, Some(q)) => format!("{q:.1} hPa"),
+                        _ => "--".into(),
+                    };
+                    let ap_txt = if ac.nav_modes.is_empty() {
+                        "--".to_string()
+                    } else {
+                        ac.nav_modes.join(" · ").to_ascii_uppercase()
+                    };
                     let tier_lbl = match ac.source_tier {
                         4 => "T4 ADS-B",
                         3 => "T3 ADS-R",
@@ -931,18 +960,25 @@ fn draw_flightaware_card(
                         _ => "T1 OTHER",
                     };
                     let cells = [
-                        ("ALT", if ac.on_ground { "GND".into() } else { format!("{:.0} ft", alt_m * 3.280_84) }),
-                        ("GS", format!("{:.0} kt", ac.velocity_mps / 0.514_444)),
-                        ("VR", format!("{:+.0} fpm", ac.vertical_rate_mps * 196.85)),
-                        ("TRACK", format!("{:03.0}°", ac.heading_deg)),
-                        ("HDG TRUE", hdg_txt),
-                        ("ROLL", format!("{:+.1}°", ac.roll_deg)),
-                        ("TURN RATE", format!("{:+.2}°/s", ac.track_rate_dps)),
+                        ("ALT (BARO)", if ac.on_ground { "GND".into() } else { format!("{:.0} ft", alt_m * 3.280_84) }),
+                        ("GROUND SPD", format!("{:.0} kt", ac.velocity_mps / 0.514_444)),
+                        ("VERT RATE", format!("{:+.0} fpm", ac.vertical_rate_mps * 196.85)),
+                        ("TRACK / HDG", format!("{:03.0}° / {}", ac.heading_deg, hdg_txt)),
+                        ("IAS (EHS)", ias_txt),
+                        ("TAS / MACH", tas_mach),
+                        ("FL WIND", wind_txt),
+                        ("OAT / QNH", oat_qnh),
                         ("MCP ALT", mcp_alt),
                         ("MCP HDG", mcp_hdg),
-                        ("NACp", format!("{}", ac.nac_p)),
+                        ("AUTOPILOT", ap_txt),
+                        ("ROLL / TURN", format!("{:+.1}° · {:+.2}°/s", ac.roll_deg, ac.track_rate_dps)),
+                        ("NACp / RSSI", match ac.rssi_db {
+                            Some(r) => format!("NACp {} · {r:.1} dBFS", ac.nac_p),
+                            None => format!("NACp {}", ac.nac_p),
+                        }),
                         ("SOURCE", format!("{} ({})", tier_lbl, ac.source)),
                         ("SQUAWK", if ac.squawk.is_empty() { "----".into() } else { ac.squawk.clone() }),
+                        ("AIRLINE", enrich.map(|e| e.airline_name.as_str()).filter(|s| !s.is_empty()).unwrap_or("--").to_string()),
                     ];
                     for chunk in cells.chunks(4) {
                         for (k, v) in chunk {
@@ -954,6 +990,22 @@ fn draw_flightaware_card(
                         ui.end_row();
                     }
                 });
+
+            if let Some(e) = enrich {
+                if !e.photo_link.is_empty() || !e.photo_credit.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        let credit = if e.photo_credit.is_empty() {
+                            "Planespotters.net".to_string()
+                        } else {
+                            format!("© {} (Planespotters.net)", e.photo_credit)
+                        };
+                        ui.label(RichText::new(format!("AIRFRAME PHOTO: {credit}")).font(FontId::monospace(8.2_f32)).color(pal.text_dim));
+                        if e.photo_link.starts_with("https://") {
+                            ui.hyperlink_to(RichText::new("VIEW PHOTO ↗").font(FontId::monospace(8.4_f32)).color(pal.info), &e.photo_link);
+                        }
+                    });
+                }
+            }
 
             // Origin & Destination METAR lookup
             let orig_wx = find_airport_metar(orig_icao, orig_ll, &telemetry.weather_stations, 120.0);
@@ -1501,6 +1553,19 @@ fn draw_engineering_dossier_body(
                     }
                     if let SelectedTarget::PowerPlant(id) = sel {
                         if let Some(p) = telemetry.power_plants.iter().find(|p| &p.id == id) {
+                            if let Some(ref summary) = p.wiki_summary {
+                                Frame::new()
+                                    .fill(pal.bg_deep)
+                                    .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                                    .corner_radius(CornerRadius::same(2))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(RichText::new("FACILITY BRIEF // WIKIMEDIA").font(FontId::monospace(9.4_f32)).color(pal.accent_bright).strong());
+                                        ui.add_space(3.0_f32);
+                                        ui.label(RichText::new(summary).font(FontId::proportional(12.5_f32)).color(pal.text));
+                                    });
+                            }
                             if let Some((sen, dist_km)) = nearest_safecast_sensor(p.lat_deg, p.lon_deg, &telemetry.radiation_sensors) {
                                 Frame::new()
                                     .fill(pal.bg_deep)
@@ -1651,8 +1716,31 @@ fn draw_dossier_specs_column(
                             dossier_kv(ui, "TECHNOLOGY", &p.reactor_model, pal.info, pal);
                             dossier_kv(ui, "WATER / SITE CONTEXT", &p.cooling_body, pal.text, pal);
                         }
+                        if let Some(pct) = p.live_power_pct {
+                            let src = p.live_source_tag.as_deref().unwrap_or("LIVE");
+                            let mw_txt = p
+                                .live_output_mw
+                                .map(|mw| format!("{pct:.0}% ({mw:.0} MW · {src})"))
+                                .unwrap_or_else(|| format!("{pct:.0}% ({src})"));
+                            let col = if pct >= 80.0 { pal.ok } else if pct > 0.0 { pal.warn } else { pal.err };
+                            dossier_kv(ui, "LIVE REACTOR POWER", &mw_txt, col, pal);
+                        } else if let Some(mw) = p.live_output_mw {
+                            let src = p.live_source_tag.as_deref().unwrap_or("LIVE");
+                            dossier_kv(ui, "LIVE GRID OUTPUT", &format!("{mw:.0} MW ({src})"), pal.ok, pal);
+                        }
+                        if let Some(gco2) = p.live_grid_carbon_gco2 {
+                            let col = if gco2 < 120.0 { pal.ok } else if gco2 < 260.0 { pal.warn } else { pal.err };
+                            dossier_kv(ui, "GRID CARBON INTENSITY", &format!("{gco2:.0} gCO₂/kWh"), col, pal);
+                        }
                         if let Some(ren) = p.live_renewable_pct {
-                            dossier_kv(ui, "REGIONAL GRID RENEW %", &format!("{ren:.1}% (Energy-Charts)"), pal.ok, pal);
+                            let src = p.live_source_tag.as_deref().unwrap_or("Energy-Charts");
+                            dossier_kv(ui, "REGIONAL GRID RENEW %", &format!("{ren:.1}% ({src})"), pal.ok, pal);
+                        }
+                        if let Some(ws) = p.live_site_wind_mps {
+                            dossier_kv(ui, "SITE WIND SPEED", &format!("{ws:.1} m/s ({:.0} kt)", ws * 1.943_84), pal.info, pal);
+                        }
+                        if let Some(irr) = p.live_site_irradiance_wm2 {
+                            dossier_kv(ui, "SOLAR IRRADIANCE", &format!("{irr:.0} W/m²"), pal.warn, pal);
                         }
                         dossier_kv(ui, "COORDINATES", &format!("{:.4}°, {:.4}°", p.lat_deg, p.lon_deg), pal.text_dim, pal);
                     }

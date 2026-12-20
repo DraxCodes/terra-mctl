@@ -442,6 +442,9 @@ impl TerraApp {
         // Priority 2: Earthquakes, Disasters, Severe Warnings, Outages, DSN Complexes
         if self.config.layers.earthquakes {
             for q in &tele.earthquakes {
+                if q.magnitude < self.config.layers.quake_min_mag {
+                    continue;
+                }
                 let g = geodetic_to_world_vec3(q.lat_deg, q.lon_deg, 4_600.0);
                 let f = geodetic_to_flat_vec2(q.lat_deg, q.lon_deg);
                 if let Some((screen, _)) = cam.project_to_screen(g, f) {
@@ -549,6 +552,9 @@ impl TerraApp {
         }
         if self.config.layers.news_events {
             for item in &tele.news_items {
+                if !crate::feeds::news::news_visible(item, cam_alt_km, tele.active_news_filter) {
+                    continue;
+                }
                 let g = geodetic_to_world_vec3(item.lat_deg, item.lon_deg, 4_850.0);
                 let f = geodetic_to_flat_vec2(item.lat_deg, item.lon_deg);
                 if let Some((screen, _)) = cam.project_to_screen(g, f) {
@@ -1330,8 +1336,12 @@ impl TerraApp {
             });
         }
         let mut hud_action = hud::HudAction::default();
+        let prev_quality_preset = self.config.quality_preset;
+        let prev_quality_overrides = self.config.quality_overrides.clone();
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
             if let Ok(mut tele) = self.telemetry.lock() {
+                tele.news_preset_active =
+                    self.config.active_preset == Some(config::LayerPreset::News);
                 hud_action = hud::draw_hud(
                     ctx,
                     &mut self.config,
@@ -1342,8 +1352,38 @@ impl TerraApp {
                     vw,
                     vh,
                 );
+                let chip = ctx
+                    .data(|d| d.get_temp::<String>(egui::Id::new("terra_news_filter")))
+                    .unwrap_or_else(|| "ALL".to_string());
+                tele.active_news_filter = match chip.as_str() {
+                    "MIL" => feeds::news::NewsFilter::Military,
+                    "AMERICAS" => feeds::news::NewsFilter::Americas,
+                    "EUROPE" => feeds::news::NewsFilter::Europe,
+                    "MENA" => feeds::news::NewsFilter::Mena,
+                    "AFRICA" => feeds::news::NewsFilter::Africa,
+                    "ASIA-PAC" => feeds::news::NewsFilter::AsiaPac,
+                    "OCEANIA" => feeds::news::NewsFilter::Oceania,
+                    _ => feeds::news::NewsFilter::All,
+                };
             }
         });
+        if self.config.quality_preset != prev_quality_preset
+            || self.config.quality_overrides != prev_quality_overrides
+        {
+            let host = RuntimeHost::detect(self.config.wallpaper_mode, false);
+            let next_q = RenderQuality::resolve(
+                host,
+                self.config.quality_preset,
+                &gpu.adapter_caps,
+                &self.config.quality_overrides,
+                gpu.surface_config.width,
+                gpu.surface_config.height,
+            );
+            gpu.renderer.apply_quality(&gpu.device, &next_q);
+            self.diagnostics.set_adapter(&gpu.adapter_caps, &next_q);
+            gpu.quality = next_q;
+            self.config.save_persisted();
+        }
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
         if let Some(field) = hud_action.paste_key_field {
@@ -2364,6 +2404,8 @@ pub fn render_headless_screenshot(
                 };
                 full_output = egui_ctx.run(raw_input, |ctx| {
                     if let Ok(mut tele) = telemetry.lock() {
+                        tele.news_preset_active =
+                            config.active_preset == Some(config::LayerPreset::News);
                         let _ = hud::draw_hud(
                             ctx,
                             &mut config,

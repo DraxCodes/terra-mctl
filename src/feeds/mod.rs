@@ -293,6 +293,8 @@ pub struct TelemetryState {
     pub backend_status: Option<health::BackendStatusSnapshot>,
     /// True when the active preset focuses on global news (expands ticker news slots to 12)
     pub news_preset_active: bool,
+    /// Shared active News Desk filter synced across HUD ribbon, GPU pins, and picking
+    pub active_news_filter: news::NewsFilter,
 }
 
 impl TelemetryState {
@@ -528,6 +530,7 @@ impl TelemetryState {
             health: health::HealthRegistry::shared(),
             backend_status: None,
             news_preset_active: false,
+            active_news_filter: news::NewsFilter::All,
         }
     }
 
@@ -3420,12 +3423,187 @@ async fn native_feed_supervisor(
                             for p in &mut g.power_plants {
                                 if p.country.eq_ignore_ascii_case(cname) {
                                     p.live_renewable_pct = Some(pct);
+                                    if p.live_source_tag.is_none() {
+                                        p.live_source_tag = Some("Energy-Charts".to_string());
+                                    }
                                 }
                             }
                         }
                     }
                     if eu_live_any {
                         g.energy_meta.mark_live("IAEA+WRI+ENERGYCHARTS");
+                    }
+                }
+
+                // 12b2. Worldwide Free/Zero-Key Live Power Telemetry (UK Elexon + UK Carbon +
+                // Canada IESO + EU Public Power + US NRC when reachable)
+                let mut global_live_sources: Vec<&'static str> = Vec::new();
+                // UK Elexon BMRS live generation outturn by fuel
+                if let Ok(resp) = client
+                    .get(relay_or(r_opt, "/api/energy/elexon-uk", global_intel::uk_elexon_outturn_url()))
+                    .timeout(std::time::Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            if let Some(mix) = global_intel::parse_uk_elexon_outturn(&body) {
+                                global_live_sources.push("ELEXON-UK");
+                                if let Ok(mut g) = state.lock() {
+                                    for p in &mut g.power_plants {
+                                        if p.country.eq_ignore_ascii_case("United Kingdom") {
+                                            if let Some(ren) = mix.renewable_pct {
+                                                p.live_renewable_pct = Some(ren);
+                                            }
+                                            if p.kind == global_intel::PowerPlantKind::Nuclear {
+                                                if let Some(nuc_mw) = mix.nuclear_mw {
+                                                    p.live_output_mw = Some(nuc_mw);
+                                                    p.live_source_tag = Some("UK Grid Nuclear · Elexon".to_string());
+                                                }
+                                            } else if p.kind == global_intel::PowerPlantKind::Wind {
+                                                if let Some(w_mw) = mix.wind_mw {
+                                                    p.live_output_mw = Some(w_mw);
+                                                    p.live_source_tag = Some("UK Grid Wind · Elexon".to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // UK Carbon Intensity (NESO)
+                if let Ok(resp) = client
+                    .get(relay_or(r_opt, "/api/energy/carbon-uk", global_intel::uk_carbon_intensity_url()))
+                    .timeout(std::time::Duration::from_secs(7))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            if let Some((gco2, low_carbon_pct)) = global_intel::parse_uk_carbon_intensity(&body) {
+                                global_live_sources.push("NESO-CO2");
+                                if let Ok(mut g) = state.lock() {
+                                    for p in &mut g.power_plants {
+                                        if p.country.eq_ignore_ascii_case("United Kingdom") {
+                                            if gco2 > 0.0 {
+                                                p.live_grid_carbon_gco2 = Some(gco2);
+                                            }
+                                            if low_carbon_pct > 0.0 && p.live_renewable_pct.is_none() {
+                                                p.live_renewable_pct = Some(low_carbon_pct);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Canada IESO Ontario live hourly fuel mix (Bruce, Darlington, Pickering)
+                if let Ok(resp) = client
+                    .get(relay_or(r_opt, "/api/energy/ieso-ca", global_intel::ieso_fuel_hourly_xml_url()))
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            if let Some(mix) = global_intel::parse_ieso_fuel_hourly_xml(&body) {
+                                global_live_sources.push("IESO-CA");
+                                if let Ok(mut g) = state.lock() {
+                                    for p in &mut g.power_plants {
+                                        if p.country.eq_ignore_ascii_case("Canada") {
+                                            if let Some(ren) = mix.renewable_pct {
+                                                p.live_renewable_pct = Some(ren);
+                                            }
+                                            if p.kind == global_intel::PowerPlantKind::Nuclear {
+                                                if let Some(nuc_mw) = mix.nuclear_mw {
+                                                    p.live_output_mw = Some(nuc_mw);
+                                                    p.live_source_tag = Some("Ontario Nuclear · IESO".to_string());
+                                                }
+                                            } else if p.kind == global_intel::PowerPlantKind::Hydro {
+                                                if let Some(h_mw) = mix.hydro_mw {
+                                                    p.live_output_mw = Some(h_mw);
+                                                    p.live_source_tag = Some("Ontario Hydro · IESO".to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Europe Energy-Charts /public_power (France, Germany, Sweden, Finland, Spain, Czechia)
+                for &(cc, cname) in &[
+                    ("fr", "France"),
+                    ("de", "Germany"),
+                    ("se", "Sweden"),
+                    ("fi", "Finland"),
+                    ("es", "Spain"),
+                    ("cz", "Czechia"),
+                ] {
+                    let u = relay_or(
+                        r_opt,
+                        &format!("/api/energy/public-power/{cc}"),
+                        global_intel::energy_charts_public_power_url(cc),
+                    );
+                    if let Ok(resp) = client.get(&u).timeout(std::time::Duration::from_secs(7)).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                if let Some(mix) = global_intel::parse_energy_charts_public_power(&body) {
+                                    if !global_live_sources.contains(&"EU-GRID") {
+                                        global_live_sources.push("EU-GRID");
+                                    }
+                                    if let Ok(mut g) = state.lock() {
+                                        for p in &mut g.power_plants {
+                                            if p.country.eq_ignore_ascii_case(cname) {
+                                                if let Some(ren) = mix.renewable_pct {
+                                                    p.live_renewable_pct = Some(ren);
+                                                }
+                                                let fuel_mw = match p.kind {
+                                                    global_intel::PowerPlantKind::Nuclear => mix.nuclear_mw,
+                                                    global_intel::PowerPlantKind::Hydro => mix.hydro_mw,
+                                                    global_intel::PowerPlantKind::Wind => mix.wind_mw,
+                                                    global_intel::PowerPlantKind::Solar => mix.solar_mw,
+                                                    _ => None,
+                                                };
+                                                if let Some(mw) = fuel_mw {
+                                                    p.live_output_mw = Some(mw);
+                                                    p.live_source_tag = Some(format!("{} Grid · Energy-Charts", cc.to_ascii_uppercase()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // US NRC Daily Reactor Power Status (when reachable)
+                if let Ok(resp) = client
+                    .get(relay_or(r_opt, "/api/energy/nrc-us", global_intel::us_nrc_reactor_status_url()))
+                    .timeout(std::time::Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            let statuses = global_intel::parse_us_nrc_reactor_status(&body);
+                            if !statuses.is_empty() {
+                                if let Ok(mut g) = state.lock() {
+                                    if global_intel::apply_us_nrc_status(&mut g.power_plants, &statuses) > 0 {
+                                        global_live_sources.push("US-NRC");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !global_live_sources.is_empty() {
+                    if let Ok(mut g) = state.lock() {
+                        g.energy_meta.mark_live(format!("IAEA+{}", global_live_sources.join("+")));
                     }
                 }
 
@@ -4559,7 +4737,7 @@ pub fn request_aircraft_enrichment(
 
             // Fast path: 1 single `<2 ms` GET to self-hosted `terra-relay` (OpenSky + tar1090-db +
             // OurAirports + shared 12h route cache — zero direct HexDB calls from the client!)
-            if let Some(ref rbase) = relay_url.filter(|s| !s.trim().is_empty()) {
+            if let Some(rbase) = relay_url.as_deref().filter(|s| !s.trim().is_empty()) {
                 let u = aircraft::relay_aircraft_enrich_url(rbase, &key, &cs_norm);
                 if let Ok(resp) = client
                     .get(&u)
@@ -4749,8 +4927,66 @@ pub fn request_aircraft_enrichment(
                         }
                     }
                 }
-                base_enr.route_callsign = cs_norm;
+                base_enr.route_callsign = cs_norm.clone();
                 base_enr.route_fetched_unix = Utc::now().timestamp();
+            }
+
+            // Secondary free route fallback via adsb.lol /api/0/routeset (if still unresolved)
+            if cs_norm.len() >= 3 && base_enr.origin_icao.is_empty() {
+                let routeset_url = match relay_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(rb) => format!("{}/api/aviation/routeset", rb.trim_end_matches('/')),
+                    None => aircraft::adsblol_routeset_url().to_string(),
+                };
+                let payload = serde_json::json!({
+                    "planes": [{ "callsign": cs_norm, "lat": 0.0, "lng": 0.0 }]
+                });
+                if let Ok(resp) = client
+                    .post(&routeset_url)
+                    .json(&payload)
+                    .timeout(std::time::Duration::from_secs(6))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            if let Some((orig, dest, route_str)) =
+                                aircraft::parse_adsblol_routeset_response(&body, &cs_norm)
+                            {
+                                base_enr.origin_icao = orig;
+                                base_enr.dest_icao = dest;
+                                base_enr.route_str = route_str;
+                                base_enr.route_callsign = cs_norm.clone();
+                                base_enr.route_fetched_unix = Utc::now().timestamp();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Free Planespotters.net airframe photo attribution & link (non-blocking best-effort)
+            if base_enr.photo_url.is_empty() {
+                let photo_url = match relay_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(rb) => format!("{}/api/aviation/photo/{}", rb.trim_end_matches('/'), key.to_ascii_lowercase()),
+                    None => aircraft::planespotters_photo_url(&key),
+                };
+                if let Ok(resp) = client
+                    .get(&photo_url)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            if let Some((thumb, credit, link)) =
+                                aircraft::parse_planespotters_photo_response(&body)
+                            {
+                                base_enr.photo_url = thumb;
+                                base_enr.photo_credit = credit;
+                                base_enr.photo_link = link;
+                            }
+                        }
+                    }
+                }
             }
 
             let (enrich_bytes, airport_bytes) = if let Ok(mut g) = state.lock() {
@@ -4798,7 +5034,7 @@ pub fn request_aircraft_enrichment(
         wasm_bindgen_futures::spawn_local(async move {
             base_enr.loading = false;
             let mut relay_ok = false;
-            if let Some(ref rbase) = relay_url.filter(|s| !s.trim().is_empty()) {
+            if let Some(rbase) = relay_url.as_deref().filter(|s| !s.trim().is_empty()) {
                 let u = aircraft::relay_aircraft_enrich_url(rbase, &key, &cs_norm);
                 if let Ok(body) = wasm_fetch_text(&u, &[]).await {
                     if let Ok(mut enriched) = serde_json::from_str::<AircraftEnrichment>(&body) {
@@ -4839,8 +5075,66 @@ pub fn request_aircraft_enrichment(
                         }
                     }
                 }
-                base_enr.route_callsign = cs_norm;
+                base_enr.route_callsign = cs_norm.clone();
                 base_enr.route_fetched_unix = Utc::now().timestamp();
+            }
+
+            // Secondary free route fallback via adsb.lol /api/0/routeset (if still unresolved)
+            if cs_norm.len() >= 3 && base_enr.origin_icao.is_empty() {
+                let routeset_url = match relay_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(rb) => format!("{}/api/aviation/routeset", rb.trim_end_matches('/')),
+                    None => aircraft::adsblol_routeset_url().to_string(),
+                };
+                let payload = serde_json::json!({
+                    "planes": [{ "callsign": cs_norm, "lat": 0.0, "lng": 0.0 }]
+                });
+                if let Ok(resp) = client
+                    .post(&routeset_url)
+                    .json(&payload)
+                    .timeout(std::time::Duration::from_secs(6))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            if let Some((orig, dest, route_str)) =
+                                aircraft::parse_adsblol_routeset_response(&body, &cs_norm)
+                            {
+                                base_enr.origin_icao = orig;
+                                base_enr.dest_icao = dest;
+                                base_enr.route_str = route_str;
+                                base_enr.route_callsign = cs_norm.clone();
+                                base_enr.route_fetched_unix = Utc::now().timestamp();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Free Planespotters.net airframe photo attribution & link (non-blocking best-effort)
+            if base_enr.photo_url.is_empty() {
+                let photo_url = match relay_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(rb) => format!("{}/api/aviation/photo/{}", rb.trim_end_matches('/'), key.to_ascii_lowercase()),
+                    None => aircraft::planespotters_photo_url(&key),
+                };
+                if let Ok(resp) = client
+                    .get(&photo_url)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.text().await {
+                            if let Some((thumb, credit, link)) =
+                                aircraft::parse_planespotters_photo_response(&body)
+                            {
+                                base_enr.photo_url = thumb;
+                                base_enr.photo_credit = credit;
+                                base_enr.photo_link = link;
+                            }
+                        }
+                    }
+                }
             }
             if let Ok(mut g) = state.lock() {
                 g.aircraft_enrichment.insert(key, base_enr);

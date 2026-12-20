@@ -2595,6 +2595,9 @@ impl PlanetRenderer {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
                     break;
                 }
+                if q.magnitude < config.layers.quake_min_mag {
+                    continue;
+                }
                 if q.magnitude < 2.5 && zoom < 0.4 {
                     continue;
                 }
@@ -2750,9 +2753,13 @@ impl PlanetRenderer {
         // 2i2. Geolocated World & Military News Dispatches (broadcast diamond, kind = 25)
         if config.layers.news_events && !is_flight_view {
             let news_px = 6.2 + zoom * 4.4;
+            let alt_km = camera.altitude_km();
             for item in &telemetry.news_items {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 80 {
                     break;
+                }
+                if !crate::feeds::news::news_visible(item, alt_km, telemetry.active_news_filter) {
+                    continue;
                 }
                 let p = geodetic_to_world_vec3(item.lat_deg, item.lon_deg, 4_850.0);
                 let f = geodetic_to_flat_vec2(item.lat_deg, item.lon_deg);
