@@ -4653,7 +4653,7 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
         }),
         "/api/humanitarian/unhcr" => Ok(UpstreamSpec {
             cache_key: "humanitarian:unhcr".into(),
-            url: "https://api.unhcr.org/population/v1/population/?limit=40&year=2024&coo_all=true".into(),
+            url: "https://api.unhcr.org/population/v1/population/?limit=40&yearFrom=2023&coo_all=true".into(),
             ttl: Duration::from_secs(86400),
             content_type: "application/json; charset=utf-8",
             extra_headers: vec![("Accept", "application/json")],
@@ -6603,20 +6603,28 @@ const WARMER_ROUTES: &[&str] = &[
     "/api/earth/floods",
     "/api/energy/energinet",
     "/api/energy/ukpn-faults",
+    "/api/energy/entsog",
     "/api/space/jpl-fireballs",
     "/api/space/jpl-sentry",
     "/api/space/gracedb",
+    "/api/space/gwosc",
+    "/api/space/fink",
     "/api/climate/nsidc-north",
     "/api/climate/nsidc-south",
     "/api/climate/noaa-co2",
     "/api/climate/noaa-ch4",
     "/api/humanitarian/ifrc",
     "/api/humanitarian/who-don",
+    "/api/humanitarian/unhcr",
     "/api/intel/worldbank",
     "/api/mobility/cbp-borders",
+    "/api/mobility/gbfs-systems",
+    "/api/mobility/french-fuel",
+    "/api/mobility/melbourne-ped",
     "/api/mobility/seattle-911",
     "/api/bio/inaturalist",
     "/api/bio/gbif",
+    "/api/bio/obis",
 ];
 
 /// Bounded startup warmer (concurrency 4, staggered jitter, skips fresh disk-cached entries).
@@ -7216,20 +7224,13 @@ async fn run_ripe_ris_collector(state: AppState) {
 async fn handle_bio_birdweather(
     stream: &TcpStream,
     state: &AppState,
-    req_body: &[u8],
+    _req_body: &[u8],
     accept_gzip: bool,
 ) -> Result<(), String> {
     const TTL_BIRDWEATHER: Duration = Duration::from_secs(900);
-    let body_to_send: Vec<u8> = if req_body.is_empty() || serde_json::from_slice::<Value>(req_body).is_err() {
-        BIRDWEATHER_DEFAULT_QUERY.as_bytes().to_vec()
-    } else {
-        req_body.to_vec()
-    };
-    let cache_key = if body_to_send == BIRDWEATHER_DEFAULT_QUERY.as_bytes() {
-        "bio:birdweather".to_string()
-    } else {
-        format!("bio:birdweather:{:016x}", simple_fnv1a64(&body_to_send))
-    };
+    // Always execute the fixed allowlisted GraphQL query to prevent cache-busting / arbitrary upstream POSTs
+    let body_to_send: Vec<u8> = BIRDWEATHER_DEFAULT_QUERY.as_bytes().to_vec();
+    let cache_key = "bio:birdweather".to_string();
 
     {
         let cache = state.cache.read().await;

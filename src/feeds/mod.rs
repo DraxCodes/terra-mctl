@@ -3977,7 +3977,22 @@ async fn native_feed_supervisor(
                                         g.ticker_dirty = true;
                                     }
                                     health::record_ok_shared(&health_reg, "trains.global", t_cnt, health::TransportKind::Relay, Some(lat), Some(200), &tag);
-                                    health::record_ok_shared(&health_reg, "trains.tfl", s_cnt, health::TransportKind::Relay, Some(lat), Some(200), &tag);
+                                    for (prov, pcnt) in &bundle.provider_counts {
+                                        let eid = match prov.as_str() {
+                                            "FI" | "digitraffic" => Some("trains.digitraffic"),
+                                            "NO" | "entur" => Some("trains.entur"),
+                                            "MBTA" | "mbta" => Some("trains.mbta"),
+                                            "IE" | "irishrail" => Some("trains.irishrail"),
+                                            "AMTRAK" | "amtrak" => Some("trains.amtrak"),
+                                            _ => None,
+                                        };
+                                        if let Some(id) = eid {
+                                            health::record_ok_shared(&health_reg, id, *pcnt, health::TransportKind::Relay, Some(lat), Some(200), &tag);
+                                        }
+                                    }
+                                    if s_cnt > 0 {
+                                        health::record_ok_shared(&health_reg, "trains.tfl", s_cnt, health::TransportKind::Relay, Some(lat), Some(200), &tag);
+                                    }
                                     used_relay = true;
                                 }
                             }
@@ -4185,6 +4200,7 @@ async fn native_feed_supervisor(
                         health::record_ok_shared(&health_reg, "trains.global", cnt, health::TransportKind::Direct, None, Some(200), "DIRECT");
                     } else if let Ok(mut g) = state.lock() {
                         g.trains_meta.mark_net_error("No live rail providers responded");
+                        health::record_error_shared(&health_reg, "trains.global", None, "No live rail providers responded", health::TransportKind::Direct, true);
                     }
                 }
 
@@ -4638,9 +4654,10 @@ async fn native_feed_supervisor(
                         }
                     } else {
                         if let Ok(mut g) = state.lock() {
-                            g.ripe_ris_meta.status = FeedStatus::Cached;
+                            g.ripe_ris_meta.status = FeedStatus::Connecting;
                             g.ripe_ris_meta.source = "RELAY-REQUIRED".to_string();
-                            g.ripe_ris_meta.last_updated = Some(now);
+                            g.ripe_ris_meta.last_updated = None;
+                            g.ripe_ris_meta.last_error = None;
                         }
                         if let Ok(mut hr) = health_reg.write() {
                             hr.set_state("intel.ripe_ris", health::EndpointState::Disabled);
@@ -4654,70 +4671,78 @@ async fn native_feed_supervisor(
                     }
                 }
 
-                // === Phase 6: Deep Space — JPL Fireballs, Sentry, GraceDB/GWOSC, Fink (every 30m = cycle % 6 == 0) ===
+                // === Phase 6: Deep Space — GraceDB & Fink every 30m, Fireballs every 6h, Sentry & GWOSC every 12h ===
                 if cycle % 6 == 0 {
                     let mut ds_all: Vec<research_beta::DeepSpaceEvent> = Vec::new();
-                    // 6a. JPL Fireballs
-                    let u = match relay.as_deref() {
-                        Some(r) => format!("{}/api/space/jpl-fireballs", r.trim_end_matches('/')),
-                        None => "https://ssd-api.jpl.nasa.gov/fireball.api?limit=50".to_string(),
-                    };
-                    let t0 = std::time::Instant::now();
-                    match client.get(&u).send().await {
-                        Ok(r) if r.status().is_success() => {
-                            let tag = response_cache_tag(&r);
-                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                            if let Ok(txt) = r.text().await {
-                                let pts = research_beta::parse_jpl_fireballs_json(&txt);
-                                health::record_ok_shared(&health_reg, "space.jpl_fireballs", pts.len(), trp, Some(lat), Some(200), &tag);
-                                if let Ok(mut g) = state.lock() { g.fireball_meta.mark_live("NASA-JPL-CNEOS"); }
-                                ds_all.extend(pts);
+                    // 6a. JPL Fireballs (every 6h = cycle % 72 == 0; preserve cached between cycles)
+                    if cycle % 72 == 0 {
+                        let u = match relay.as_deref() {
+                            Some(r) => format!("{}/api/space/jpl-fireballs", r.trim_end_matches('/')),
+                            None => "https://ssd-api.jpl.nasa.gov/fireball.api?limit=50".to_string(),
+                        };
+                        let t0 = std::time::Instant::now();
+                        match client.get(&u).send().await {
+                            Ok(r) if r.status().is_success() => {
+                                let tag = response_cache_tag(&r);
+                                let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                if let Ok(txt) = r.text().await {
+                                    let pts = research_beta::parse_jpl_fireballs_json(&txt);
+                                    health::record_ok_shared(&health_reg, "space.jpl_fireballs", pts.len(), trp, Some(lat), Some(200), &tag);
+                                    if let Ok(mut g) = state.lock() { g.fireball_meta.mark_live("NASA-JPL-CNEOS"); }
+                                    ds_all.extend(pts);
+                                }
+                            }
+                            Ok(r) => {
+                                let code = r.status().as_u16();
+                                let msg = format!("JPL Fireballs HTTP {code}");
+                                if let Ok(mut g) = state.lock() { g.fireball_meta.mark_http_error(code, "JPL Fireballs"); }
+                                health::record_error_shared(&health_reg, "space.jpl_fireballs", Some(code), &msg, trp, true);
+                            }
+                            Err(e) => {
+                                let msg = format!("JPL Fireballs: {e}");
+                                if let Ok(mut g) = state.lock() { g.fireball_meta.mark_net_error(&msg); }
+                                health::record_error_shared(&health_reg, "space.jpl_fireballs", None, &msg, trp, true);
                             }
                         }
-                        Ok(r) => {
-                            let code = r.status().as_u16();
-                            let msg = format!("JPL Fireballs HTTP {code}");
-                            if let Ok(mut g) = state.lock() { g.fireball_meta.mark_http_error(code, "JPL Fireballs"); }
-                            health::record_error_shared(&health_reg, "space.jpl_fireballs", Some(code), &msg, trp, true);
-                        }
-                        Err(e) => {
-                            let msg = format!("JPL Fireballs: {e}");
-                            if let Ok(mut g) = state.lock() { g.fireball_meta.mark_net_error(&msg); }
-                            health::record_error_shared(&health_reg, "space.jpl_fireballs", None, &msg, trp, true);
-                        }
+                    } else if let Ok(g) = state.lock() {
+                        ds_all.extend(g.deep_space_events.iter().filter(|e| e.kind == research_beta::DeepSpaceKind::JplFireball).cloned());
                     }
 
-                    // 6b. JPL Sentry
-                    let u = match relay.as_deref() {
-                        Some(r) => format!("{}/api/space/jpl-sentry", r.trim_end_matches('/')),
-                        None => "https://ssd-api.jpl.nasa.gov/sentry.api?removed=0".to_string(),
-                    };
-                    let t0 = std::time::Instant::now();
-                    match client.get(&u).send().await {
-                        Ok(r) if r.status().is_success() => {
-                            let tag = response_cache_tag(&r);
-                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                            if let Ok(txt) = r.text().await {
-                                let pts = research_beta::parse_jpl_sentry_json(&txt);
-                                health::record_ok_shared(&health_reg, "space.jpl_sentry", pts.len(), trp, Some(lat), Some(200), &tag);
-                                if let Ok(mut g) = state.lock() { g.sentry_meta.mark_live("NASA-JPL-SENTRY"); }
-                                ds_all.extend(pts);
+                    // 6b. JPL Sentry (every 12h = cycle % 144 == 0; preserve cached between cycles)
+                    if cycle % 144 == 0 {
+                        let u = match relay.as_deref() {
+                            Some(r) => format!("{}/api/space/jpl-sentry", r.trim_end_matches('/')),
+                            None => "https://ssd-api.jpl.nasa.gov/sentry.api?removed=0".to_string(),
+                        };
+                        let t0 = std::time::Instant::now();
+                        match client.get(&u).send().await {
+                            Ok(r) if r.status().is_success() => {
+                                let tag = response_cache_tag(&r);
+                                let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                if let Ok(txt) = r.text().await {
+                                    let pts = research_beta::parse_jpl_sentry_json(&txt);
+                                    health::record_ok_shared(&health_reg, "space.jpl_sentry", pts.len(), trp, Some(lat), Some(200), &tag);
+                                    if let Ok(mut g) = state.lock() { g.sentry_meta.mark_live("NASA-JPL-SENTRY"); }
+                                    ds_all.extend(pts);
+                                }
+                            }
+                            Ok(r) => {
+                                let code = r.status().as_u16();
+                                let msg = format!("JPL Sentry HTTP {code}");
+                                if let Ok(mut g) = state.lock() { g.sentry_meta.mark_http_error(code, "JPL Sentry"); }
+                                health::record_error_shared(&health_reg, "space.jpl_sentry", Some(code), &msg, trp, true);
+                            }
+                            Err(e) => {
+                                let msg = format!("JPL Sentry: {e}");
+                                if let Ok(mut g) = state.lock() { g.sentry_meta.mark_net_error(&msg); }
+                                health::record_error_shared(&health_reg, "space.jpl_sentry", None, &msg, trp, true);
                             }
                         }
-                        Ok(r) => {
-                            let code = r.status().as_u16();
-                            let msg = format!("JPL Sentry HTTP {code}");
-                            if let Ok(mut g) = state.lock() { g.sentry_meta.mark_http_error(code, "JPL Sentry"); }
-                            health::record_error_shared(&health_reg, "space.jpl_sentry", Some(code), &msg, trp, true);
-                        }
-                        Err(e) => {
-                            let msg = format!("JPL Sentry: {e}");
-                            if let Ok(mut g) = state.lock() { g.sentry_meta.mark_net_error(&msg); }
-                            health::record_error_shared(&health_reg, "space.jpl_sentry", None, &msg, trp, true);
-                        }
+                    } else if let Ok(g) = state.lock() {
+                        ds_all.extend(g.deep_space_events.iter().filter(|e| e.kind == research_beta::DeepSpaceKind::JplSentry).cloned());
                     }
 
-                    // 6c. GraceDB + GWOSC Gravitational Waves
+                    // 6c. GraceDB (every 30m) + GWOSC catalog (every 12h = cycle % 144 == 0)
                     let mut gw_cnt = 0usize;
                     let u_gdb = match relay.as_deref() {
                         Some(r) => format!("{}/api/space/gracedb", r.trim_end_matches('/')),
@@ -4748,22 +4773,27 @@ async fn native_feed_supervisor(
                             health::record_error_shared(&health_reg, "space.gracedb_gwosc", None, &msg, trp, true);
                         }
                     }
-                    let u_gw = match relay.as_deref() {
-                        Some(r) => format!("{}/api/space/gwosc", r.trim_end_matches('/')),
-                        None => "https://gwosc.org/eventapi/jsonfull/GWTC-3-confident/".to_string(),
-                    };
-                    if let Ok(r) = client.get(&u_gw).send().await {
-                        if r.status().is_success() {
-                            if let Ok(txt) = r.text().await {
-                                let pts = research_beta::parse_gwosc_json(&txt);
-                                gw_cnt += pts.len();
-                                ds_all.extend(pts);
-                                if gw_cnt > 0 {
-                                    if let Ok(mut g) = state.lock() { g.gw_meta.mark_live("LVK-GRACEDB+GWOSC"); }
-                                    health::record_ok_shared(&health_reg, "space.gracedb_gwosc", gw_cnt, trp, None, Some(200), "OK");
+                    if cycle % 144 == 0 {
+                        let u_gw = match relay.as_deref() {
+                            Some(r) => format!("{}/api/space/gwosc", r.trim_end_matches('/')),
+                            None => "https://gwosc.org/eventapi/jsonfull/GWTC-3-confident/".to_string(),
+                        };
+                        if let Ok(r) = client.get(&u_gw).send().await {
+                            if r.status().is_success() {
+                                let tag = response_cache_tag(&r);
+                                if let Ok(txt) = r.text().await {
+                                    let pts = research_beta::parse_gwosc_json(&txt);
+                                    gw_cnt += pts.len();
+                                    ds_all.extend(pts);
+                                    if gw_cnt > 0 {
+                                        if let Ok(mut g) = state.lock() { g.gw_meta.mark_live("LVK-GRACEDB+GWOSC"); }
+                                        health::record_ok_shared(&health_reg, "space.gracedb_gwosc", gw_cnt, trp, None, Some(200), &tag);
+                                    }
                                 }
                             }
                         }
+                    } else if let Ok(g) = state.lock() {
+                        ds_all.extend(g.deep_space_events.iter().filter(|e| e.id.starts_with("gwosc-")).cloned());
                     }
 
                     // 6d. Fink Astronomical Broker
@@ -4942,7 +4972,7 @@ async fn native_feed_supervisor(
                     let mut refs: Vec<research_beta::CountryReference> = Vec::new();
                     let u_unhcr = match relay.as_deref() {
                         Some(r) => format!("{}/api/humanitarian/unhcr", r.trim_end_matches('/')),
-                        None => "https://api.unhcr.org/population/v1/population/?limit=40&year=2024&coo_all=true".to_string(),
+                        None => "https://api.unhcr.org/population/v1/population/?limit=40&yearFrom=2023&coo_all=true".to_string(),
                     };
                     if let Ok(r) = client.get(&u_unhcr).send().await {
                         if r.status().is_success() {
@@ -4958,16 +4988,21 @@ async fn native_feed_supervisor(
                     if let Ok(r) = client.get(&u_wb).send().await {
                         if r.status().is_success() {
                             if let Ok(txt) = r.text().await {
-                                if let Some((iso, gdp_bn, yr)) = research_beta::parse_worldbank_indicator_json(&txt) {
-                                    refs.push(research_beta::CountryReference {
-                                        iso3: iso.clone(),
-                                        name: iso,
-                                        refugees_displaced: None,
-                                        unhcr_year: None,
-                                        gdp_usd_bn: Some(gdp_bn),
-                                        wb_year: Some(yr),
-                                        attribution: "World Bank Open Data (CC BY 4.0)".to_string(),
-                                    });
+                                for (iso, name, gdp_bn, yr) in research_beta::parse_worldbank_indicator_all(&txt) {
+                                    if let Some(existing) = refs.iter_mut().find(|c| c.iso3.eq_ignore_ascii_case(&iso)) {
+                                        existing.gdp_usd_bn = Some(gdp_bn);
+                                        existing.wb_year = Some(yr);
+                                    } else {
+                                        refs.push(research_beta::CountryReference {
+                                            iso3: iso,
+                                            name,
+                                            refugees_displaced: None,
+                                            unhcr_year: None,
+                                            gdp_usd_bn: Some(gdp_bn),
+                                            wb_year: Some(yr),
+                                            attribution: "World Bank Open Data (CC BY 4.0)".to_string(),
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -5069,7 +5104,7 @@ async fn native_feed_supervisor(
                             if let Ok(txt) = r.text().await {
                                 let pts = research_beta::parse_french_fuel_json(&txt);
                                 health::record_ok_shared(&health_reg, "mobility.fuel_ev", pts.len(), trp, Some(lat), Some(200), &tag);
-                                if let Ok(mut g) = state.lock() { g.fuel_ev_meta.mark_live("FR-FUEL+NL-NDW"); }
+                                if let Ok(mut g) = state.lock() { g.fuel_ev_meta.mark_live("FR-FUEL-ETALAB"); }
                                 mob_all.extend(pts);
                             }
                         }
@@ -5875,11 +5910,13 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                                 g.smithsonian_meta.mark_live("SMITHSONIAN-GVP");
                             }
                         }
-                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/earth/floods"), &[]).await {
-                            let items = research_alpha::parse_open_meteo_flood_batch(&txt);
-                            if let Ok(mut g) = state.lock() {
-                                g.river_floods = items;
-                                g.flood_meta.mark_live("OPEN-METEO-GLOFAS");
+                        if cycle % 180 == 0 {
+                            if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/earth/floods"), &[]).await {
+                                let items = research_alpha::parse_open_meteo_flood_batch(&txt);
+                                if let Ok(mut g) = state.lock() {
+                                    g.river_floods = items;
+                                    g.flood_meta.mark_live("OPEN-METEO-GLOFAS");
+                                }
                             }
                         }
                     }

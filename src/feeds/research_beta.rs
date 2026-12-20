@@ -1756,6 +1756,70 @@ pub fn parse_unhcr_population_json(json: &str) -> Vec<CountryReference> {
         .collect()
 }
 
+/// Parses all countries from a World Bank v2 indicator JSON (`[meta, [entries...]]`),
+/// returning the latest `(iso3, country_name, value_usd_bn, year)` per country.
+pub fn parse_worldbank_indicator_all(json: &str) -> Vec<(String, String, f64, u32)> {
+    let Some(root) = serde_json::from_str::<Value>(json).ok() else {
+        return Vec::new();
+    };
+    let Some(entries) = root
+        .as_array()
+        .and_then(|a| a.get(1))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut by_iso: HashMap<String, (String, f64, u32)> = HashMap::new();
+    for entry in entries {
+        if !entry.is_object() {
+            continue;
+        }
+        let Some(value) = entry.get("value").and_then(val_as_f64) else {
+            continue;
+        };
+        let Some(year) = entry
+            .get("date")
+            .and_then(val_as_str)
+            .and_then(|d| d.get(0..4).and_then(|y| y.parse::<u32>().ok()))
+        else {
+            continue;
+        };
+        let iso3 = entry
+            .get("countryiso3code")
+            .and_then(val_as_str)
+            .or_else(|| {
+                entry
+                    .get("country")
+                    .and_then(|c| c.get("id"))
+                    .and_then(val_as_str)
+            })
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if iso3.is_empty() {
+            continue;
+        }
+        let name = entry
+            .get("country")
+            .and_then(|c| c.get("value"))
+            .and_then(val_as_str)
+            .unwrap_or_else(|| iso3.clone());
+        let value_bn = if value > 1e6 { value / 1e9 } else { value };
+        match by_iso.get(&iso3) {
+            Some((_, _, prev_yr)) if *prev_yr >= year => {}
+            _ => {
+                by_iso.insert(iso3, (name, value_bn, year));
+            }
+        }
+    }
+    let mut out: Vec<(String, String, f64, u32)> = by_iso
+        .into_iter()
+        .map(|(iso3, (name, v, yr))| (iso3, name, v, yr))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// Parses World Bank v2 indicator JSON (`[meta, [entries...]]`), returning latest `(iso3, value, year)`.
 pub fn parse_worldbank_indicator_json(json: &str) -> Option<(String, f64, u32)> {
     let root = serde_json::from_str::<Value>(json).ok()?;

@@ -2403,6 +2403,39 @@ pub fn render_headless_screenshot(
                         tele.selected = Some(SelectedTarget::Ship(s.mmsi.clone()));
                     }
                 }
+                "train" | "rail" => {
+                    if let Some(tr) = tele
+                        .trains
+                        .iter()
+                        .min_by(|a, b| {
+                            let da = crate::geodesy::haversine_km(
+                                config.initial_lat_deg,
+                                config.initial_lon_deg,
+                                a.lat_deg,
+                                a.lon_deg,
+                            );
+                            let db = crate::geodesy::haversine_km(
+                                config.initial_lat_deg,
+                                config.initial_lon_deg,
+                                b.lat_deg,
+                                b.lon_deg,
+                            );
+                            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    {
+                        tele.selected = Some(SelectedTarget::Train(tr.id.clone()));
+                    }
+                }
+                "balloon" | "sonde" => {
+                    if let Some(b) = tele.weather_balloons.first() {
+                        tele.selected = Some(SelectedTarget::WeatherBalloon(b.id.clone()));
+                    }
+                }
+                "chokepoint" | "strait" => {
+                    if let Some(c) = tele.chokepoints.first() {
+                        tele.selected = Some(SelectedTarget::Chokepoint(c.id.clone()));
+                    }
+                }
                 "iss" | "station" => {
                     tele.selected = Some(SelectedTarget::Satellite(
                         crate::feeds::satellites::ISS_NORAD_ID,

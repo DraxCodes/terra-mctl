@@ -3271,9 +3271,13 @@ impl PlanetRenderer {
         }
 
         // 2l-b. Live Trains & Rail Line Status (Phase 1)
+        let entity_reserve = MAX_ENTITIES.saturating_sub(64);
         if config.layers.trains {
             let train_sz = (6.8_f32 + (1.0_f32 - zoom) * 2.6_f32).clamp(5.8_f32, 10.5_f32);
             for tr in &telemetry.trains {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let (lat, lon) = tr.current_position(now);
                 let pg = geodetic_to_world_vec3(lat, lon, 4_250.0);
                 let pf = geodetic_to_flat_vec2(lat, lon);
@@ -3289,16 +3293,20 @@ impl PlanetRenderer {
                 });
             }
             for rs in &telemetry.rail_statuses {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 if rs.severity < 10 {
                     let pg = geodetic_to_world_vec3(rs.lat_deg, rs.lon_deg, 4_450.0);
                     let pf = geodetic_to_flat_vec2(rs.lat_deg, rs.lon_deg);
+                    // Use regional rail-alert hex (kind 41, sub 1 = crimson fault) rather than FAA airport runway icon
                     self.entity_scratch.push(EntityInstance {
                         pos_globe: pg.to_array(),
                         pos_flat: pf.to_array(),
                         param0: 0.0,
-                        size_px: 8.5,
-                        kind: 37,
-                        param1: if rs.severity <= 6 { 0.9 } else { 0.3 },
+                        size_px: if rs.severity <= 6 { 9.2 } else { 7.8 },
+                        kind: 41,
+                        param1: 1.0,
                     });
                 }
             }
@@ -3308,6 +3316,9 @@ impl PlanetRenderer {
         if config.layers.weather_balloons {
             let sz = (7.2_f32 + (1.0_f32 - zoom) * 2.0_f32).clamp(6.2_f32, 9.8_f32);
             for b in &telemetry.weather_balloons {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 // Exaggerate stratospheric altitude cleanly above commercial flight levels
                 let vis_alt_m = (b.alt_m.clamp(0.0, 42_000.0) * 6.5).max(18_000.0);
                 let pg = geodetic_to_world_vec3(b.lat_deg, b.lon_deg, vis_alt_m);
@@ -3324,6 +3335,9 @@ impl PlanetRenderer {
         }
         if config.layers.airport_delays {
             for d in &telemetry.airport_delays {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let pg = geodetic_to_world_vec3(d.lat_deg, d.lon_deg, 5_100.0);
                 let pf = geodetic_to_flat_vec2(d.lat_deg, d.lon_deg);
                 self.entity_scratch.push(EntityInstance {
@@ -3339,6 +3353,9 @@ impl PlanetRenderer {
         if config.layers.tide_gauges {
             let sz = (5.4_f32 + (1.0_f32 - zoom) * 1.8_f32).clamp(4.8_f32, 8.0_f32);
             for tg in &telemetry.tide_gauges {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let pg = geodetic_to_world_vec3(tg.lat_deg, tg.lon_deg, 4_100.0);
                 let pf = geodetic_to_flat_vec2(tg.lat_deg, tg.lon_deg);
                 self.entity_scratch.push(EntityInstance {
@@ -3353,6 +3370,9 @@ impl PlanetRenderer {
         }
         if config.layers.chokepoints {
             for cp in &telemetry.chokepoints {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let pg = geodetic_to_world_vec3(cp.lat_deg, cp.lon_deg, 4_950.0);
                 let pf = geodetic_to_flat_vec2(cp.lat_deg, cp.lon_deg);
                 self.entity_scratch.push(EntityInstance {
@@ -3367,6 +3387,9 @@ impl PlanetRenderer {
         }
         if config.layers.river_floods {
             for rf in &telemetry.river_floods {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let pg = geodetic_to_world_vec3(rf.lat_deg, rf.lon_deg, 4_550.0);
                 let pf = geodetic_to_flat_vec2(rf.lat_deg, rf.lon_deg);
                 self.entity_scratch.push(EntityInstance {
@@ -3383,6 +3406,9 @@ impl PlanetRenderer {
         // 2l-d. Phases 5–8: Grid/Gas/BGP, Deep Space, Humanitarian, Ground Mobility & Biosphere
         if config.layers.grid_monitors {
             for gn in &telemetry.grid_nodes {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let pg = geodetic_to_world_vec3(gn.lat_deg, gn.lon_deg, 4_650.0);
                 let pf = geodetic_to_flat_vec2(gn.lat_deg, gn.lon_deg);
                 self.entity_scratch.push(EntityInstance {
@@ -3397,12 +3423,16 @@ impl PlanetRenderer {
         }
         if config.layers.deep_space_events {
             for ds in &telemetry.deep_space_events {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let pg = geodetic_to_world_vec3(ds.lat_deg, ds.lon_deg, 5_350.0);
                 let pf = geodetic_to_flat_vec2(ds.lat_deg, ds.lon_deg);
+                let retracted_flag = if ds.status_badge == "RETRACTED" { -1.0 } else { 0.0 };
                 self.entity_scratch.push(EntityInstance {
                     pos_globe: pg.to_array(),
                     pos_flat: pf.to_array(),
-                    param0: 0.0,
+                    param0: retracted_flag,
                     size_px: 8.8,
                     kind: 42,
                     param1: ds.kind.shader_sub(),
@@ -3411,6 +3441,9 @@ impl PlanetRenderer {
         }
         if config.layers.humanitarian_events {
             for hu in &telemetry.humanitarian_alerts {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let pg = geodetic_to_world_vec3(hu.lat_deg, hu.lon_deg, 4_950.0);
                 let pf = geodetic_to_flat_vec2(hu.lat_deg, hu.lon_deg);
                 let is_who = hu.source_kind.contains("WHO");
@@ -3427,6 +3460,9 @@ impl PlanetRenderer {
         if config.layers.ground_mobility {
             let sz = (5.8_f32 + (1.0_f32 - zoom) * 2.2_f32).clamp(5.2_f32, 9.0_f32);
             for ga in &telemetry.ground_activities {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let pg = geodetic_to_world_vec3(ga.lat_deg, ga.lon_deg, 4_350.0);
                 let pf = geodetic_to_flat_vec2(ga.lat_deg, ga.lon_deg);
                 self.entity_scratch.push(EntityInstance {
@@ -3442,6 +3478,9 @@ impl PlanetRenderer {
         if config.layers.biodiversity {
             let sz = (5.6_f32 + (1.0_f32 - zoom) * 2.0_f32).clamp(5.0_f32, 8.6_f32);
             for bs in &telemetry.bio_sightings {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
                 let pg = geodetic_to_world_vec3(bs.lat_deg, bs.lon_deg, 4_200.0);
                 let pf = geodetic_to_flat_vec2(bs.lat_deg, bs.lon_deg);
                 self.entity_scratch.push(EntityInstance {

@@ -2609,7 +2609,11 @@ fn draw_left_layer_browser(
                             );
 
                             let cb = &telemetry.climate_baseline;
-                            if cb.co2_ppm.is_some() || cb.arctic_ice_mkm2.is_some() {
+                            if cb.co2_ppm.is_some()
+                                || cb.ch4_ppb.is_some()
+                                || cb.arctic_ice_mkm2.is_some()
+                                || cb.antarctic_ice_mkm2.is_some()
+                            {
                                 Frame::new()
                                     .fill(pal.bg_deep)
                                     .stroke(Stroke::new(1.0_f32, pal.border_dim))
@@ -2633,6 +2637,13 @@ fn draw_left_layer_browser(
                                             .antarctic_ice_mkm2
                                             .map(|v| format!("S-ICE {v:.2}Mkm²"))
                                             .unwrap_or_else(|| "S-ICE --".into());
+                                        let obs_dt = if !cb.arctic_date.is_empty() {
+                                            cb.arctic_date.as_str()
+                                        } else if !cb.co2_date.is_empty() {
+                                            cb.co2_date.as_str()
+                                        } else {
+                                            "baseline"
+                                        };
                                         ui.label(
                                             RichText::new(format!("{co2} · {ch4}"))
                                                 .font(FontId::monospace(8.3_f32))
@@ -2642,6 +2653,11 @@ fn draw_left_layer_browser(
                                             RichText::new(format!("{arc} · {ant}"))
                                                 .font(FontId::monospace(8.2_f32))
                                                 .color(pal.info),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("NSIDC v4 · NOAA GML · {obs_dt}"))
+                                                .font(FontId::monospace(7.3_f32))
+                                                .color(pal.text_dim),
                                         );
                                     });
                             }

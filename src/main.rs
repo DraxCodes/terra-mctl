@@ -22,7 +22,7 @@ struct Cli {
     #[arg(long)]
     camera_view: Option<String>,
 
-    /// Layer preset: all | weather | storms | aviation | maritime | defense | orbital | energy | finance | infra | seismic | clean | news | cams
+    /// Layer preset: all | weather | storms | aviation | maritime | rail | defense | orbital | energy | finance | infra | seismic | biosphere | clean | news | cams
     #[arg(long)]
     preset: Option<String>,
 
@@ -122,7 +122,7 @@ struct Cli {
     #[arg(long)]
     render_hud: bool,
 
-    /// Pre-select a target type in headless --screenshot (nuclear | plant:<slug> | aircraft | datacenter | weather | news | ship)
+    /// Pre-select a target type in headless --screenshot (nuclear | plant:<slug> | aircraft | train | balloon | chokepoint | datacenter | weather | news | ship)
     #[arg(long)]
     select_target: Option<String>,
 

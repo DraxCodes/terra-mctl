@@ -273,7 +273,7 @@ impl HealthViewData {
                 EndpointDomain::AviationSea,
                 &telemetry.trains_meta,
                 telemetry.trains.len(),
-                300,
+                180,
                 false,
             ),
             make_row(
@@ -706,7 +706,7 @@ impl HealthViewData {
             ),
             make_row(
                 "mobility.fuel_ev",
-                "FR Live Fuel & NL EV",
+                "French Live Fuel (Etalab)",
                 EndpointDomain::InfraEnergy,
                 &telemetry.fuel_ev_meta,
                 telemetry
@@ -1041,8 +1041,9 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
 
 /// Formats the single-line copyable T3 fix prompt with all secrets/tokens redacted.
 pub(crate) fn format_t3_fix_line(row: &EndpointHealthRow) -> String {
-    let src = redact_secrets(&row.source).replace('"', "'");
-    let err = redact_secrets(&row.root_cause_plain()).replace('"', "'");
+    let src = crate::feeds::health::redact_sensitive(&redact_secrets(&row.source)).replace('"', "'");
+    let err =
+        crate::feeds::health::redact_sensitive(&redact_secrets(&row.root_cause_plain())).replace('"', "'");
     if let Some(spec) = crate::feeds::health::ENDPOINT_SPECS
         .iter()
         .find(|s| s.id == row.id)
