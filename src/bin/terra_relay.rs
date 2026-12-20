@@ -2351,7 +2351,7 @@ async fn send_response(
     hdrs.push_str("Access-Control-Allow-Origin: *\r\n");
     hdrs.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
     hdrs.push_str("Access-Control-Allow-Headers: Content-Type, Accept\r\n");
-    hdrs.push_str("Access-Control-Expose-Headers: X-Terra-Cache, X-Terra-Source\r\n");
+    hdrs.push_str("Access-Control-Expose-Headers: X-Terra-Cache, X-Terra-Source, X-Terra-Attribution\r\n");
     if let Some(tag) = cache_status {
         hdrs.push_str(&format!("X-Terra-Cache: {tag}\r\n"));
     }
@@ -5165,7 +5165,7 @@ async fn handle_sat_tile(
     let mut parts = rest.split('/');
     let layer = parts.next().unwrap_or("");
     let z: u32 = match parts.next().and_then(|s| s.parse().ok()) {
-        Some(v) if v <= 16 => v,
+        Some(v) if v <= 19 => v,
         _ => return send_json_error(stream, 400, "Bad Request", "Invalid satellite tile zoom").await,
     };
     let max_coord = 1u32 << z;
@@ -5177,92 +5177,62 @@ async fn handle_sat_tile(
     let y_str = y_raw
         .strip_suffix(".jpg")
         .or_else(|| y_raw.strip_suffix(".jpeg"))
+        .or_else(|| y_raw.strip_suffix(".png"))
         .unwrap_or(y_raw);
     let y: u32 = match y_str.parse() {
         Ok(v) if v < max_coord => v,
         _ => return send_json_error(stream, 400, "Bad Request", "Invalid satellite tile y").await,
     };
 
-    // Convert tile center to (lat, lon) for regional open-ortho auto-routing at z14..z16
-    let n = max_coord as f64;
-    let lon_deg = ((x as f64 + 0.5) / n) * 360.0 - 180.0;
-    let lat_rad = (std::f64::consts::PI * (1.0 - 2.0 * (y as f64 + 0.5) / n)).sinh().atan();
-    let lat_deg = lat_rad.to_degrees();
+    let Some((resolved_layer, url, attr, content_type, max_age_secs)) =
+        resolve_open_sat_tile_spec(layer, z, x, y)
+    else {
+        return send_json_error(
+            stream,
+            404,
+            "Not Found",
+            "No open high-res ortho available for tile/zoom",
+        )
+        .await;
+    };
 
-    let resolved_layer = match layer {
-        "auto" => {
-            if z <= 4 {
-                "gibs"
-            } else if z <= 13 {
-                "s2"
-            } else if (24.0..=50.0).contains(&lat_deg) && (-125.5..=-66.5).contains(&lon_deg) {
-                "usgs"
-            } else if (45.8..=47.85).contains(&lat_deg) && (5.95..=10.55).contains(&lon_deg) {
-                "swisstopo"
-            } else if (41.3..=51.15).contains(&lat_deg) && (-5.2..=9.6).contains(&lon_deg) {
-                "ign"
-            } else if z == 14 {
-                "s2"
-            } else {
-                return send_json_error(stream, 404, "Not Found", "No open high-res ortho for tile").await;
+    let ext = if content_type == "image/png" { "png" } else { "jpg" };
+    let tile_dir = state
+        .cache_dir
+        .join("sat_tiles")
+        .join(resolved_layer)
+        .join(z.to_string())
+        .join(x.to_string());
+    let disk_file = tile_dir.join(format!("{y}.{ext}"));
+    let cache_fresh = if let Some(ttl_s) = max_age_secs {
+        fs::metadata(&disk_file)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(ttl_s))
+    } else {
+        true
+    };
+    if cache_fresh {
+        if let Ok(bytes) = fs::read(&disk_file) {
+            if bytes.len() > 200 {
+                let cc = if max_age_secs.is_some() {
+                    "public, max-age=21600"
+                } else {
+                    "public, max-age=2592000, immutable"
+                };
+                return send_response(
+                    stream,
+                    200,
+                    "OK",
+                    content_type,
+                    Some("HIT-DISK"),
+                    &[("Cache-Control", cc), ("X-Terra-Attribution", attr)],
+                    false,
+                    &bytes,
+                )
+                .await;
             }
-        }
-        "gibs" | "s2" | "usgs" | "ign" | "swisstopo" => layer,
-        _ => return send_json_error(stream, 400, "Bad Request", "Unsupported satellite layer").await,
-    };
-
-    let (url, attr) = match resolved_layer {
-        "gibs" => (
-            format!(
-                "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_NextGeneration/default/GoogleMapsCompatible_Level8/{z}/{y}/{x}.jpeg"
-            ),
-            "NASA Earth Observatory / GIBS",
-        ),
-        "s2" => (
-            format!(
-                "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg"
-            ),
-            "EOxCloudless 2025 (Copernicus Sentinel-2)",
-        ),
-        "usgs" => (
-            format!(
-                "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}"
-            ),
-            "USGS The National Map / NAIP",
-        ),
-        "swisstopo" => (
-            format!(
-                "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/3857/{z}/{x}/{y}.jpeg"
-            ),
-            "swisstopo SWISSIMAGE",
-        ),
-        "ign" => (
-            format!(
-                "https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=ORTHOIMAGERY.ORTHOPHOTOS&STYLE=normal&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/jpeg"
-            ),
-            "IGN Geoplateforme",
-        ),
-        _ => unreachable!(),
-    };
-
-    let tile_dir = state.cache_dir.join("sat_tiles").join(resolved_layer).join(z.to_string()).join(x.to_string());
-    let disk_file = tile_dir.join(format!("{y}.jpg"));
-    if let Ok(bytes) = fs::read(&disk_file) {
-        if bytes.len() > 200 {
-            return send_response(
-                stream,
-                200,
-                "OK",
-                "image/jpeg",
-                Some("HIT-DISK"),
-                &[
-                    ("Cache-Control", "public, max-age=2592000, immutable"),
-                    ("X-Terra-Attribution", attr),
-                ],
-                false,
-                &bytes,
-            )
-            .await;
         }
     }
 
@@ -5272,16 +5242,18 @@ async fn handle_sat_tile(
                 let raw = bytes.to_vec();
                 let _ = fs::create_dir_all(&tile_dir);
                 let _ = fs::write(&disk_file, &raw);
+                let cc = if max_age_secs.is_some() {
+                    "public, max-age=21600"
+                } else {
+                    "public, max-age=2592000, immutable"
+                };
                 send_response(
                     stream,
                     200,
                     "OK",
-                    "image/jpeg",
+                    content_type,
                     Some("MISS-CACHED"),
-                    &[
-                        ("Cache-Control", "public, max-age=2592000, immutable"),
-                        ("X-Terra-Attribution", attr),
-                    ],
+                    &[("Cache-Control", cc), ("X-Terra-Attribution", attr)],
                     false,
                     &raw,
                 )
@@ -5292,6 +5264,176 @@ async fn handle_sat_tile(
         Ok(resp) => send_json_error(stream, resp.status().as_u16(), "Upstream Error", "Satellite tile unavailable").await,
         Err(e) => send_json_error(stream, 502, "Bad Gateway", &format!("Sat tile err: {e}")).await,
     }
+}
+
+/// Resolves 100% open, cacheable global & 8-country sub-meter aerial orthophoto tiles (`z0..=19`),
+/// plus NASA GIBS VIIRS NRT Daily True Color (`z0..=9`) and Black Marble Night (`z0..=8`).
+/// Returns `(layer_key, upstream_url, attribution, content_type, optional_ttl_secs)`.
+fn resolve_open_sat_tile_spec(
+    layer: &str,
+    z: u32,
+    x: u32,
+    y: u32,
+) -> Option<(&'static str, String, &'static str, &'static str, Option<u64>)> {
+    let max_coord = 1u32 << z;
+    let n = max_coord as f64;
+    let lon_deg = ((x as f64 + 0.5) / n) * 360.0 - 180.0;
+    let lat_rad = (std::f64::consts::PI * (1.0 - 2.0 * (y as f64 + 0.5) / n))
+        .sinh()
+        .atan();
+    let lat_deg = lat_rad.to_degrees();
+
+    let resolved: &'static str = match layer {
+        "auto" => {
+            if z <= 4 {
+                "gibs"
+            } else if z <= 13 {
+                "s2"
+            } else if (45.82..=47.82).contains(&lat_deg) && (5.96..=10.50).contains(&lon_deg) {
+                "swisstopo"
+            } else if (50.75..=53.55).contains(&lat_deg) && (3.35..=7.23).contains(&lon_deg) {
+                "pdok"
+            } else if (46.37..=49.02).contains(&lat_deg) && (9.53..=17.16).contains(&lon_deg) {
+                "basemap_at"
+            } else if (41.33..=51.10).contains(&lat_deg) && (-5.15..=9.56).contains(&lon_deg) {
+                "ign"
+            } else if (36.00..=43.80).contains(&lat_deg) && (-9.30..=4.35).contains(&lon_deg) {
+                "pnoa"
+            } else if z <= 18 && (49.00..=54.85).contains(&lat_deg) && (14.12..=24.15).contains(&lon_deg) {
+                "gugik"
+            } else if z <= 18 && (24.0..=45.6).contains(&lat_deg) && (122.9..=145.9).contains(&lon_deg) {
+                "gsi_jp"
+            } else if z <= 17 && (24.0..=50.0).contains(&lat_deg) && (-125.5..=-66.5).contains(&lon_deg) {
+                "usgs"
+            } else if z == 14 {
+                "s2"
+            } else {
+                return None;
+            }
+        }
+        "gibs" => "gibs",
+        "s2" => "s2",
+        "viirs" => {
+            if z > 9 {
+                return None;
+            }
+            "viirs"
+        }
+        "night" => {
+            if z > 8 {
+                return None;
+            }
+            "night"
+        }
+        "usgs" => "usgs",
+        "ign" => "ign",
+        "swisstopo" => "swisstopo",
+        "pdok" => "pdok",
+        "basemap_at" => "basemap_at",
+        "pnoa" => "pnoa",
+        "gsi_jp" => "gsi_jp",
+        "gugik" => "gugik",
+        _ => return None,
+    };
+
+    let (url, attr, ctype, ttl_s) = match resolved {
+        "gibs" => (
+            format!(
+                "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_NextGeneration/default/GoogleMapsCompatible_Level8/{z}/{y}/{x}.jpeg"
+            ),
+            "NASA GIBS Blue Marble",
+            "image/jpeg",
+            None,
+        ),
+        "viirs" => (
+            format!(
+                "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_SNPP_CorrectedReflectance_TrueColor/default/GoogleMapsCompatible_Level9/{z}/{y}/{x}.jpg"
+            ),
+            "NASA GIBS VIIRS NRT",
+            "image/jpeg",
+            Some(12 * 3600),
+        ),
+        "night" => (
+            format!(
+                "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/GoogleMapsCompatible_Level8/{z}/{y}/{x}.png"
+            ),
+            "NASA Black Marble Night",
+            "image/png",
+            None,
+        ),
+        "s2" => (
+            format!(
+                "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg"
+            ),
+            "EOxCloudless 2025 (Sentinel-2)",
+            "image/jpeg",
+            None,
+        ),
+        "usgs" => (
+            format!(
+                "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}"
+            ),
+            "USGS National Map / NAIP 30cm",
+            "image/jpeg",
+            None,
+        ),
+        "swisstopo" => (
+            format!(
+                "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/3857/{z}/{x}/{y}.jpeg"
+            ),
+            "swisstopo SWISSIMAGE 10cm",
+            "image/jpeg",
+            None,
+        ),
+        "pdok" => (
+            format!(
+                "https://service.pdok.nl/hwh/luchtfotorgb/wmts/v1_0/Actueel_orthoHR/OGC:1.0:GoogleMapsCompatible/{z}/{x}/{y}.jpeg"
+            ),
+            "PDOK Luchtfoto NL 8cm",
+            "image/jpeg",
+            None,
+        ),
+        "basemap_at" => (
+            format!(
+                "https://mapsneu.wien.gv.at/basemap/bmaporthofoto30cm/normal/google3857/{z}/{y}/{x}.jpeg"
+            ),
+            "basemap.at Orthofoto 15cm",
+            "image/jpeg",
+            None,
+        ),
+        "ign" => (
+            format!(
+                "https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=ORTHOIMAGERY.ORTHOPHOTOS&STYLE=normal&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/jpeg"
+            ),
+            "IGN France Ortho 20cm",
+            "image/jpeg",
+            None,
+        ),
+        "pnoa" => (
+            format!(
+                "https://www.ign.es/wmts/pnoa-ma?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=OI.OrthoimageCoverage&STYLE=default&TILEMATRIXSET=GoogleMapsCompatible&FORMAT=image/jpeg&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}"
+            ),
+            "IGN Spain PNOA 25cm",
+            "image/jpeg",
+            None,
+        ),
+        "gsi_jp" => (
+            format!("https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg"),
+            "Japan GSI Seamlessphoto 20cm",
+            "image/jpeg",
+            None,
+        ),
+        "gugik" => (
+            format!(
+                "https://mapy.geoportal.gov.pl/wss/service/PZGIK/ORTO/WMTS/StandardResolution?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=ORTOFOTOMAPA&STYLE=default&TILEMATRIXSET=EPSG:3857&FORMAT=image/jpeg&TILEMATRIX=EPSG:3857:{z}&TILEROW={y}&TILECOL={x}"
+            ),
+            "Poland GUGiK Ortho 10cm",
+            "image/jpeg",
+            None,
+        ),
+        _ => return None,
+    };
+    Some((resolved, url, attr, ctype, ttl_s))
 }
 
 async fn handle_gibs_tile(
@@ -6388,5 +6530,52 @@ mod tests {
         assert_eq!(status["cache"]["stale_served"], 1);
         assert!(!text.contains("/secret/local"), "local path leaked in /api/system/status: {text}");
         assert!(!text.contains('@'), "email leaked in /api/system/status: {text}");
+    }
+
+    #[test]
+    fn open_sat_tile_router_supports_all_eight_national_orthos_viirs_and_night() {
+        // Switzerland z18 -> swisstopo 10cm
+        let (k, u, _, _, _) = resolve_open_sat_tile_spec("auto", 18, 137282, 91936).unwrap();
+        assert_eq!(k, "swisstopo");
+        assert!(u.contains("swisstopo.swissimage"));
+        // Netherlands z18 -> PDOK 8cm
+        let (k, u, _, _, _) = resolve_open_sat_tile_spec("auto", 18, 134636, 86081).unwrap();
+        assert_eq!(k, "pdok");
+        assert!(u.contains("Actueel_orthoHR"));
+        // France z18 -> IGN 20cm
+        let (k, u, _, _, _) = resolve_open_sat_tile_spec("auto", 18, 132775, 90177).unwrap();
+        assert_eq!(k, "ign");
+        assert!(u.contains("data.geopf.fr"));
+        // Austria z18 -> basemap.at 15cm
+        let (k, u, _, _, _) = resolve_open_sat_tile_spec("auto", 18, 143018, 90964).unwrap();
+        assert_eq!(k, "basemap_at");
+        assert!(u.contains("bmaporthofoto30cm"));
+        // Spain z18 -> IGN PNOA 25cm
+        let (k, u, _, _, _) = resolve_open_sat_tile_spec("auto", 18, 128382, 98891).unwrap();
+        assert_eq!(k, "pnoa");
+        assert!(u.contains("pnoa-ma"));
+        // Poland z17 -> GUGiK 10cm
+        let (k, u, _, _, _) = resolve_open_sat_tile_spec("auto", 17, 73188, 43165).unwrap();
+        assert_eq!(k, "gugik");
+        assert!(u.contains("geoportal.gov.pl"));
+        // Japan z18 -> GSI 20cm
+        let (k, u, _, _, _) = resolve_open_sat_tile_spec("auto", 18, 232854, 103227).unwrap();
+        assert_eq!(k, "gsi_jp");
+        assert!(u.contains("seamlessphoto"));
+        // USA z16 -> USGS NAIP
+        let (k, u, _, _, _) = resolve_open_sat_tile_spec("auto", 16, 19293, 24642).unwrap();
+        assert_eq!(k, "usgs");
+        assert!(u.contains("USGSImageryOnly"));
+        // NASA GIBS VIIRS NRT (z7) & Black Marble Night (z8)
+        let (k, _, _, _, ttl) = resolve_open_sat_tile_spec("viirs", 7, 63, 42).unwrap();
+        assert_eq!(k, "viirs");
+        assert!(ttl.is_some());
+        assert!(resolve_open_sat_tile_spec("viirs", 12, 0, 0).is_none());
+        let (k, _, _, ct, _) = resolve_open_sat_tile_spec("night", 8, 127, 85).unwrap();
+        assert_eq!(k, "night");
+        assert_eq!(ct, "image/png");
+        assert!(resolve_open_sat_tile_spec("night", 10, 0, 0).is_none());
+        // UK z18 has no open national ortho -> returns None so client uses client-direct Esri
+        assert!(resolve_open_sat_tile_spec("auto", 18, 130978, 87166).is_none());
     }
 }

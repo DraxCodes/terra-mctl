@@ -275,6 +275,8 @@ pub struct TelemetryState {
     pub openfreemap_tile_template: Option<String>,
     // Multi-zoom satellite imagery tile queue (NASA GIBS Blue Marble + EOX Sentinel-2 + open ortho)
     pub sat_tiles: satellite_tiles::SatelliteTileQueue,
+    /// Isolated in-RAM LRU tile cache for the right-panel & dossier Live Nadir "VIEW BELOW" optical sensor
+    pub nadir_tiles: satellite_tiles::NadirTileCache,
     // Cached alert ticker (rebuilt only when feeds update!)
     pub ticker_alerts: Vec<TickerAlert>,
     pub ticker_dirty: bool,
@@ -519,6 +521,7 @@ impl TelemetryState {
             vector_scene_gen: 0,
             openfreemap_tile_template: None,
             sat_tiles: satellite_tiles::SatelliteTileQueue::default(),
+            nadir_tiles: satellite_tiles::NadirTileCache::new(),
             ticker_alerts: Vec::new(),
             ticker_dirty: true,
             selected: Some(SelectedTarget::Satellite(ISS_NORAD_ID)),
@@ -4505,7 +4508,7 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn wasm_fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+pub(crate) async fn wasm_fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 

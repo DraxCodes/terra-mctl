@@ -445,10 +445,109 @@ pub fn plan_satellite_tiles(
     out
 }
 
+/// Resolve an open-license national sub-meter aerial orthophoto (`z14..=19`) for a Web Mercator tile.
+/// Returns `Some((direct_url, cache_prefix, attribution, short_tag))` when the tile falls inside one of
+/// our 8 live-verified open national aerial regions (CH, NL, AT, FR, ES, PL, JP, US).
+pub fn resolve_open_national_ortho(
+    z: u32,
+    x: u32,
+    y: u32,
+) -> Option<(String, &'static str, &'static str, &'static str)> {
+    if z < 14 || z > 19 {
+        return None;
+    }
+    let n = (1u32 << z) as f64;
+    let lon_deg = ((x as f64 + 0.5) / n) * 360.0 - 180.0;
+    let lat_rad = (std::f64::consts::PI * (1.0 - 2.0 * (y as f64 + 0.5) / n))
+        .sinh()
+        .atan();
+    let lat_deg = lat_rad.to_degrees();
+
+    if (45.82..=47.82).contains(&lat_deg) && (5.96..=10.50).contains(&lon_deg) {
+        return Some((
+            format!(
+                "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/3857/{z}/{x}/{y}.jpeg"
+            ),
+            "swisstopo",
+            "swisstopo SWISSIMAGE 10cm",
+            "SWISS 10cm",
+        ));
+    }
+    if (50.75..=53.55).contains(&lat_deg) && (3.35..=7.23).contains(&lon_deg) {
+        return Some((
+            format!(
+                "https://service.pdok.nl/hwh/luchtfotorgb/wmts/v1_0/Actueel_orthoHR/OGC:1.0:GoogleMapsCompatible/{z}/{x}/{y}.jpeg"
+            ),
+            "pdok",
+            "PDOK Luchtfoto NL 8cm",
+            "PDOK 8cm",
+        ));
+    }
+    if (46.37..=49.02).contains(&lat_deg) && (9.53..=17.16).contains(&lon_deg) {
+        return Some((
+            format!(
+                "https://mapsneu.wien.gv.at/basemap/bmaporthofoto30cm/normal/google3857/{z}/{y}/{x}.jpeg"
+            ),
+            "basemap_at",
+            "basemap.at Orthofoto 15cm",
+            "AT 15cm",
+        ));
+    }
+    if (41.33..=51.10).contains(&lat_deg) && (-5.15..=9.56).contains(&lon_deg) {
+        return Some((
+            format!(
+                "https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=ORTHOIMAGERY.ORTHOPHOTOS&STYLE=normal&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/jpeg"
+            ),
+            "ign",
+            "IGN France Ortho 20cm",
+            "IGN 20cm",
+        ));
+    }
+    if (36.00..=43.80).contains(&lat_deg) && (-9.30..=4.35).contains(&lon_deg) {
+        return Some((
+            format!(
+                "https://www.ign.es/wmts/pnoa-ma?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=OI.OrthoimageCoverage&STYLE=default&TILEMATRIXSET=GoogleMapsCompatible&FORMAT=image/jpeg&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}"
+            ),
+            "pnoa",
+            "IGN Spain PNOA 25cm",
+            "PNOA 25cm",
+        ));
+    }
+    if z <= 18 && (49.00..=54.85).contains(&lat_deg) && (14.12..=24.15).contains(&lon_deg) {
+        return Some((
+            format!(
+                "https://mapy.geoportal.gov.pl/wss/service/PZGIK/ORTO/WMTS/StandardResolution?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=ORTOFOTOMAPA&STYLE=default&TILEMATRIXSET=EPSG:3857&FORMAT=image/jpeg&TILEMATRIX=EPSG:3857:{z}&TILEROW={y}&TILECOL={x}"
+            ),
+            "gugik",
+            "Poland GUGiK Ortho 10cm",
+            "GUGiK 10cm",
+        ));
+    }
+    if z <= 18 && (24.0..=45.6).contains(&lat_deg) && (122.9..=145.9).contains(&lon_deg) {
+        return Some((
+            format!("https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg"),
+            "gsi_jp",
+            "Japan GSI Seamlessphoto 20cm",
+            "GSI 20cm",
+        ));
+    }
+    if z <= 17 && (24.0..=50.0).contains(&lat_deg) && (-125.5..=-66.5).contains(&lon_deg) {
+        return Some((
+            format!(
+                "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}"
+            ),
+            "usgs",
+            "USGS National Map / NAIP 30cm",
+            "USGS 30cm",
+        ));
+    }
+    None
+}
+
 /// Resolve tile URL, cacheability, cache prefix, and attribution for a satellite tile.
-/// Open sources (NASA GIBS, EOX Sentinel-2, USGS NAIP, IGN, Swisstopo) route through `terra-relay`
-/// NVMe cache when configured and cache locally in `rcache\`. Esri opt-in is strictly client-direct
-/// with zero disk persistence.
+/// Open sources (NASA GIBS, EOX Sentinel-2, and 8 open national sub-meter aerials) route through
+/// `terra-relay` NVMe cache when configured and cache locally in `rcache\`. Esri opt-in is strictly
+/// client-direct with zero disk persistence.
 pub fn resolve_sat_tile_source(
     key: SatTileKey,
     relay_url: Option<&str>,
@@ -456,8 +555,11 @@ pub fn resolve_sat_tile_source(
 ) -> (String, bool, &'static str, &'static str) {
     let SatTileKey { z, x, y } = key;
 
-    // Optional client-direct high-res Esri World Imagery at z13..z16 (NEVER server/disk cached!)
-    if esri_opt_in && z >= 13 {
+    let open_national = resolve_open_national_ortho(z, x, y);
+
+    // Optional client-direct high-res Esri World Imagery at z13..z19 when outside open national orthos
+    // (NEVER server/disk cached — honors Esri Terms of Use!)
+    if esri_opt_in && z >= 13 && open_national.is_none() {
         return (
             format!(
                 "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
@@ -472,10 +574,10 @@ pub fn resolve_sat_tile_source(
         let base = rbase.trim_end_matches('/');
         let attr = if z <= 4 {
             "NASA GIBS Blue Marble"
-        } else if z <= 13 {
-            "EOxCloudless 2025 (Sentinel-2)"
+        } else if let Some((_, _, nat_attr, _)) = open_national {
+            nat_attr
         } else {
-            "EOxCloudless / USGS / IGN / swisstopo"
+            "EOxCloudless 2025 (Sentinel-2)"
         };
         return (
             format!("{base}/api/sat/auto/{z}/{x}/{y}"),
@@ -497,32 +599,8 @@ pub fn resolve_sat_tile_source(
         );
     }
 
-    let n = (1u32 << z) as f64;
-    let lon_deg = ((x as f64 + 0.5) / n) * 360.0 - 180.0;
-    let lat_rad = (std::f64::consts::PI * (1.0 - 2.0 * (y as f64 + 0.5) / n))
-        .sinh()
-        .atan();
-    let lat_deg = lat_rad.to_degrees();
-
-    if z >= 14 && (24.0..=50.0).contains(&lat_deg) && (-125.5..=-66.5).contains(&lon_deg) {
-        return (
-            format!(
-                "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}"
-            ),
-            true,
-            "usgs",
-            "USGS National Map / NAIP",
-        );
-    }
-    if z >= 14 && (45.8..=47.85).contains(&lat_deg) && (5.95..=10.55).contains(&lon_deg) {
-        return (
-            format!(
-                "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/3857/{z}/{x}/{y}.jpeg"
-            ),
-            true,
-            "swisstopo",
-            "swisstopo SWISSIMAGE",
-        );
+    if let Some((url, prefix, attr, _)) = open_national {
+        return (url, true, prefix, attr);
     }
 
     (
@@ -533,6 +611,613 @@ pub fn resolve_sat_tile_source(
         "s2",
         "EOxCloudless 2025 (Sentinel-2)",
     )
+}
+
+// ============================================================================
+// ISOLATED LIVE NADIR "VIEW BELOW" OPTICAL SENSOR TILE ENGINE (60 FPS, DESKTOP + WASM)
+// ============================================================================
+
+/// Imagery source mode for the right-panel & dossier Live Nadir "VIEW BELOW" viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum NadirImageryMode {
+    /// Automatically picks sharpest source: 8 open 8–30cm national aerials -> client-direct Esri z19 ->
+    /// EOX Sentinel-2 -> NASA Blue Marble (and Black Marble Night when orbital target is on dark side!)
+    #[default]
+    Auto,
+    /// Always daytime cloudless mosaic (open national aerials + client-direct Esri z19 + Sentinel-2)
+    Cloudless,
+    /// NASA GIBS VIIRS SNPP Near-Real-Time daily true color (actual live clouds & storms, z0..z9)
+    LiveViirs,
+    /// NASA GIBS Black Marble city night lights (z0..z8)
+    NightLights,
+    /// Client-direct Esri Clarity Beta archive mosaic (sharper/less hazy in cloudy regions, z0..z19)
+    EsriClarity,
+}
+
+impl NadirImageryMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Cloudless,
+            Self::Cloudless => Self::LiveViirs,
+            Self::LiveViirs => Self::NightLights,
+            Self::NightLights => Self::EsriClarity,
+            Self::EsriClarity => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Cloudless => "DAY",
+            Self::LiveViirs => "VIIRS",
+            Self::NightLights => "NIGHT",
+            Self::EsriClarity => "CLARITY",
+        }
+    }
+
+    pub fn max_zoom(self) -> u32 {
+        match self {
+            Self::LiveViirs => 9,
+            Self::NightLights => 8,
+            Self::Auto | Self::Cloudless | Self::EsriClarity => 19,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NadirTileKey {
+    pub bucket: u8,
+    pub z: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NadirTileEntry {
+    pub rgba: Vec<u8>,
+    pub attribution: String,
+    pub short_tag: String,
+    pub last_used: u64,
+}
+
+/// Isolated in-RAM LRU tile cache for `"VIEW BELOW"` (completely separate from the 3D globe atlas).
+pub struct NadirTileCache {
+    pub tiles: HashMap<NadirTileKey, NadirTileEntry>,
+    pub inflight: HashSet<NadirTileKey>,
+    pub failed: HashSet<NadirTileKey>,
+    pub tick: u64,
+    pub max_tiles: usize,
+    pub last_attribution: String,
+    pub last_short_tag: String,
+}
+
+impl Default for NadirTileCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NadirTileCache {
+    pub fn new() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let cap = 28;
+        #[cfg(not(target_arch = "wasm32"))]
+        let cap = 72;
+        Self {
+            tiles: HashMap::with_capacity(cap),
+            inflight: HashSet::new(),
+            failed: HashSet::new(),
+            tick: 0,
+            max_tiles: cap,
+            last_attribution: "Esri, Maxar, Earthstar Geographics".to_string(),
+            last_short_tag: "ESRI 0.3m".to_string(),
+        }
+    }
+
+    pub fn insert(&mut self, key: NadirTileKey, rgba: Vec<u8>, attr: String, short_tag: String) {
+        self.tick = self.tick.wrapping_add(1);
+        self.last_attribution = attr.clone();
+        self.last_short_tag = short_tag.clone();
+        if self.tiles.len() >= self.max_tiles && !self.tiles.contains_key(&key) {
+            if let Some(evict_k) = self
+                .tiles
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(&k, _)| k)
+            {
+                self.tiles.remove(&evict_k);
+            }
+        }
+        self.tiles.insert(
+            key,
+            NadirTileEntry {
+                rgba,
+                attribution: attr,
+                short_tag,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    pub fn touch_and_get(&mut self, key: NadirTileKey) -> Option<&NadirTileEntry> {
+        if self.tiles.contains_key(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            let t = self.tick;
+            if let Some(e) = self.tiles.get_mut(&key) {
+                e.last_used = t;
+            }
+            return self.tiles.get(&key);
+        }
+        None
+    }
+
+    /// Finds an exact tile or walks up to 4 ancestor zoom levels returning `(parent_key, u0, v0, u1, v1)`
+    /// UV sub-rect so zooming/scrolling never flashes black!
+    pub fn find_exact_or_ancestor(
+        &self,
+        key: NadirTileKey,
+    ) -> Option<(NadirTileKey, [f32; 4])> {
+        if self.tiles.contains_key(&key) {
+            return Some((key, [0.0, 0.0, 1.0, 1.0]));
+        }
+        for shift in 1..=5u32 {
+            if key.z < shift {
+                break;
+            }
+            let pz = key.z - shift;
+            let px = key.x >> shift;
+            let py = key.y >> shift;
+            let pk = NadirTileKey {
+                bucket: key.bucket,
+                z: pz,
+                x: px,
+                y: py,
+            };
+            if self.tiles.contains_key(&pk) {
+                let scale = 1u32 << shift;
+                let sub_x = key.x & (scale - 1);
+                let sub_y = key.y & (scale - 1);
+                let inv = 1.0 / scale as f32;
+                return Some((
+                    pk,
+                    [
+                        sub_x as f32 * inv,
+                        sub_y as f32 * inv,
+                        (sub_x + 1) as f32 * inv,
+                        (sub_y + 1) as f32 * inv,
+                    ],
+                ));
+            }
+        }
+        None
+    }
+}
+
+/// Resolved nadir tile fetch plan with optional client-direct Esri fallback if a national coastal tile 404s.
+#[derive(Debug, Clone)]
+pub struct NadirTileFetchSpec {
+    pub url: String,
+    pub fallback_url: Option<String>,
+    pub cacheable_disk: bool,
+    pub disk_ttl_secs: Option<u64>,
+    pub cache_prefix: &'static str,
+    pub attribution: &'static str,
+    pub short_tag: &'static str,
+}
+
+/// Computes effective bucket ID for `NadirTileCache` so mode switches never collide.
+pub fn nadir_mode_bucket(mode: NadirImageryMode, is_night_orbital: bool) -> u8 {
+    match mode {
+        NadirImageryMode::Auto if is_night_orbital => 3,
+        NadirImageryMode::Auto | NadirImageryMode::Cloudless => 0,
+        NadirImageryMode::LiveViirs => 1,
+        NadirImageryMode::NightLights => 3,
+        NadirImageryMode::EsriClarity => 2,
+    }
+}
+
+/// Resolves the highest-quality free tile source for a `"VIEW BELOW"` nadir tile.
+/// - Open national aerials (8 countries, 8–30 cm) & NASA GIBS / EOX route through `terra-relay` NVMe
+///   LRU and local `rcache`.
+/// - Esri World Imagery & Esri Clarity (`z13..=19`, 0.3 m/px) are ALWAYS client-direct with
+///   `cacheable_disk = false` (in-RAM LRU only, compliant Esri/Maxar attribution).
+pub fn resolve_nadir_tile_source(
+    z: u32,
+    x: u32,
+    y: u32,
+    mode: NadirImageryMode,
+    relay_url: Option<&str>,
+    is_night_orbital: bool,
+) -> NadirTileFetchSpec {
+    let eff_mode = if mode == NadirImageryMode::Auto && is_night_orbital && z <= 8 {
+        NadirImageryMode::NightLights
+    } else {
+        mode
+    };
+
+    match eff_mode {
+        NadirImageryMode::LiveViirs => {
+            let zc = z.min(9);
+            let url = match relay_url.filter(|s| !s.trim().is_empty()) {
+                Some(rb) => format!("{}/api/sat/viirs/{zc}/{x}/{y}", rb.trim_end_matches('/')),
+                None => format!(
+                    "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_SNPP_CorrectedReflectance_TrueColor/default/GoogleMapsCompatible_Level9/{zc}/{y}/{x}.jpg"
+                ),
+            };
+            return NadirTileFetchSpec {
+                url,
+                fallback_url: None,
+                cacheable_disk: true,
+                disk_ttl_secs: Some(12 * 3600),
+                cache_prefix: "viirs",
+                attribution: "NASA GIBS VIIRS NRT Daily",
+                short_tag: "VIIRS NRT",
+            };
+        }
+        NadirImageryMode::NightLights => {
+            let zc = z.min(8);
+            let url = match relay_url.filter(|s| !s.trim().is_empty()) {
+                Some(rb) => format!("{}/api/sat/night/{zc}/{x}/{y}", rb.trim_end_matches('/')),
+                None => format!(
+                    "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/GoogleMapsCompatible_Level8/{zc}/{y}/{x}.png"
+                ),
+            };
+            return NadirTileFetchSpec {
+                url,
+                fallback_url: None,
+                cacheable_disk: true,
+                disk_ttl_secs: None,
+                cache_prefix: "night",
+                attribution: "NASA Earth Observatory Black Marble",
+                short_tag: "NIGHT",
+            };
+        }
+        NadirImageryMode::EsriClarity => {
+            return NadirTileFetchSpec {
+                url: format!(
+                    "https://clarity.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+                ),
+                fallback_url: Some(format!(
+                    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+                )),
+                cacheable_disk: false,
+                disk_ttl_secs: None,
+                cache_prefix: "esri_clarity",
+                attribution: "Powered by Esri · Clarity, Maxar, Earthstar Geographics",
+                short_tag: "CLARITY 0.3m",
+            };
+        }
+        NadirImageryMode::Auto | NadirImageryMode::Cloudless => {}
+    }
+
+    // 1. Sub-meter open national orthophotos (z14..=19, 8–30 cm, cached on antax + rcache!)
+    if let Some((direct_url, prefix, attr, short_tag)) = resolve_open_national_ortho(z, x, y) {
+        let url = match relay_url.filter(|s| !s.trim().is_empty()) {
+            Some(rb) => format!("{}/api/sat/{prefix}/{z}/{x}/{y}", rb.trim_end_matches('/')),
+            None => direct_url,
+        };
+        return NadirTileFetchSpec {
+            url,
+            // Coastal/border fallback to client-direct Esri if national polygon returns 404
+            fallback_url: Some(format!(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+            )),
+            cacheable_disk: true,
+            disk_ttl_secs: None,
+            cache_prefix: prefix,
+            attribution: attr,
+            short_tag,
+        };
+    }
+
+    // 2. Global sub-meter client-direct Esri World Imagery (z12..=19, 0.3 m/px — NEVER disk/relay cached!)
+    if z >= 12 {
+        return NadirTileFetchSpec {
+            url: format!(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+            ),
+            fallback_url: None,
+            cacheable_disk: false,
+            disk_ttl_secs: None,
+            cache_prefix: "esri",
+            attribution: "Powered by Esri · Maxar, Earthstar Geographics",
+            short_tag: "ESRI 0.3m",
+        };
+    }
+
+    // 3. Global orbital / continental (z0..=4 Blue Marble, z5..=11 EOX Sentinel-2 — cached!)
+    if z <= 4 {
+        let url = match relay_url.filter(|s| !s.trim().is_empty()) {
+            Some(rb) => format!("{}/api/sat/gibs/{z}/{x}/{y}", rb.trim_end_matches('/')),
+            None => format!(
+                "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_NextGeneration/default/GoogleMapsCompatible_Level8/{z}/{y}/{x}.jpeg"
+            ),
+        };
+        NadirTileFetchSpec {
+            url,
+            fallback_url: None,
+            cacheable_disk: true,
+            disk_ttl_secs: None,
+            cache_prefix: "gibs",
+            attribution: "NASA GIBS Blue Marble",
+            short_tag: "BLUE MARBLE",
+        }
+    } else {
+        let url = match relay_url.filter(|s| !s.trim().is_empty()) {
+            Some(rb) => format!("{}/api/sat/s2/{z}/{x}/{y}", rb.trim_end_matches('/')),
+            None => format!(
+                "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2025_3857/default/g/{z}/{y}/{x}.jpg"
+            ),
+        };
+        NadirTileFetchSpec {
+            url,
+            fallback_url: None,
+            cacheable_disk: true,
+            disk_ttl_secs: None,
+            cache_prefix: "s2",
+            attribution: "EOxCloudless 2025 (Sentinel-2 10m)",
+            short_tag: "SENTINEL-2",
+        }
+    }
+}
+
+/// Picks the optimal Web Mercator zoom `z` whose ground pixel resolution matches a viewport of
+/// `viewport_px` width spanning `swath_km` across at latitude `lat_deg`.
+pub fn select_nadir_zoom(lat_deg: f64, swath_km: f64, viewport_px: f32, max_z: u32) -> u32 {
+    let cos_lat = lat_deg.to_radians().cos().abs().max(0.12);
+    let target_m_per_px = (swath_km.max(0.05) * 1000.0) / viewport_px.max(64.0) as f64;
+    // Standard Web Mercator meters/pixel at zoom z: 156543.03392 * cos(lat) / 2^z
+    let z_f = ((156_543.033_92 * cos_lat) / target_m_per_px).log2();
+    (z_f.round() as i32).clamp(2, max_z as i32) as u32
+}
+
+/// Non-blocking 3×3 + heading-lookahead + parent-fallback nadir tile requester (Native + WASM).
+#[allow(clippy::too_many_arguments)]
+pub fn request_nadir_tiles(
+    state: crate::feeds::SharedTelemetry,
+    lat_deg: f64,
+    lon_deg: f64,
+    heading_deg: Option<f64>,
+    z: u32,
+    mode: NadirImageryMode,
+    is_night_orbital: bool,
+    relay_url: Option<String>,
+) {
+    let bucket = nadir_mode_bucket(mode, is_night_orbital);
+    let max_c = 1i64 << z;
+    let (fx, fy) = lon_lat_to_tile_f(lat_deg, lon_deg, z);
+    let cx = fx.floor() as i64;
+    let cy = fy.floor() as i64;
+
+    let mut wanted: Vec<NadirTileKey> = Vec::with_capacity(14);
+    // 1. Center tile first, then 3x3 ring around center
+    for &(dx, dy) in &[
+        (0, 0),
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (-1, 1),
+        (1, -1),
+        (-1, -1),
+    ] {
+        let tx = (cx + dx).rem_euclid(max_c) as u32;
+        let ty = (cy + dy).clamp(0, max_c - 1) as u32;
+        wanted.push(NadirTileKey { bucket, z, x: tx, y: ty });
+    }
+    // 2. One-tile predictive lookahead along heading for moving planes & satellites
+    if let Some(hdg) = heading_deg {
+        let rad = hdg.to_radians();
+        let dx = (rad.sin() * 1.6).round() as i64;
+        let dy = (-rad.cos() * 1.6).round() as i64;
+        if dx.abs() > 1 || dy.abs() > 1 {
+            let tx = (cx + dx).rem_euclid(max_c) as u32;
+            let ty = (cy + dy).clamp(0, max_c - 1) as u32;
+            let lk = NadirTileKey { bucket, z, x: tx, y: ty };
+            if !wanted.contains(&lk) {
+                wanted.push(lk);
+            }
+        }
+    }
+    // 3. Coarse parent tile (z-2) so moving targets never flash empty while z18/z19 loads
+    if z >= 5 {
+        let pz = z - 2;
+        let pk = NadirTileKey {
+            bucket,
+            z: pz,
+            x: (cx.rem_euclid(max_c) as u32) >> 2,
+            y: (cy.clamp(0, max_c - 1) as u32) >> 2,
+        };
+        wanted.push(pk);
+    }
+
+    let to_fetch: Vec<NadirTileKey> = {
+        let Ok(mut g) = state.lock() else { return };
+        if g.nadir_tiles.inflight.len() >= 10 {
+            return;
+        }
+        let budget = (10 - g.nadir_tiles.inflight.len()).min(8);
+        let mut batch = Vec::with_capacity(budget);
+        for k in wanted {
+            if batch.len() >= budget {
+                break;
+            }
+            if g.nadir_tiles.tiles.contains_key(&k)
+                || g.nadir_tiles.inflight.contains(&k)
+                || g.nadir_tiles.failed.contains(&k)
+            {
+                continue;
+            }
+            g.nadir_tiles.inflight.insert(k);
+            batch.push(k);
+        }
+        batch
+    };
+
+    if to_fetch.is_empty() {
+        return;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        for key in to_fetch {
+            let st = state.clone();
+            let r_url = relay_url.clone();
+            crate::feeds::shared_bg_runtime().spawn(async move {
+                let spec = resolve_nadir_tile_source(
+                    key.z,
+                    key.x,
+                    key.y,
+                    mode,
+                    r_url.as_deref(),
+                    is_night_orbital,
+                );
+                let disk_path = rcache_dir().join(format!(
+                    "nadir_{}_{}_{}_{}.img",
+                    spec.cache_prefix, key.z, key.x, key.y
+                ));
+
+                // 1. Local disk cache hit (ONLY for open cacheable sources; NEVER Esri!)
+                let mut raw_bytes: Option<Vec<u8>> = if spec.cacheable_disk {
+                    let fresh = if let Some(ttl_s) = spec.disk_ttl_secs {
+                        std::fs::metadata(&disk_path)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age.as_secs() < ttl_s)
+                    } else {
+                        true
+                    };
+                    if fresh {
+                        std::fs::read(&disk_path).ok().filter(|b| b.len() > 200)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut used_attr = spec.attribution;
+                let mut used_tag = spec.short_tag;
+
+                // 2. Network fetch on cache miss
+                if raw_bytes.is_none() {
+                    let client = crate::feeds::shared_http_client();
+                    if let Ok(resp) = client
+                        .get(&spec.url)
+                        .timeout(std::time::Duration::from_secs(8))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(b) = resp.bytes().await {
+                                if b.len() > 200 {
+                                    let vec = b.to_vec();
+                                    if spec.cacheable_disk {
+                                        let _ = std::fs::write(&disk_path, &vec);
+                                    }
+                                    raw_bytes = Some(vec);
+                                }
+                            }
+                        }
+                    }
+                    // Optional client-direct Esri fallback if national ortho boundary returned 404
+                    if raw_bytes.is_none() {
+                        if let Some(ref fb_url) = spec.fallback_url {
+                            if let Ok(resp) = client
+                                .get(fb_url)
+                                .timeout(std::time::Duration::from_secs(8))
+                                .send()
+                                .await
+                            {
+                                if resp.status().is_success() {
+                                    if let Ok(b) = resp.bytes().await {
+                                        if b.len() > 200 {
+                                            raw_bytes = Some(b.to_vec());
+                                            used_attr = "Powered by Esri · Maxar, Earthstar Geographics";
+                                            used_tag = "ESRI 0.3m";
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let decoded = match raw_bytes {
+                    Some(bytes) => tokio::task::spawn_blocking(move || decode_sat_tile_rgba(&bytes))
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+
+                if let Ok(mut g) = st.lock() {
+                    g.nadir_tiles.inflight.remove(&key);
+                    if let Some(rgba) = decoded {
+                        g.nadir_tiles.insert(
+                            key,
+                            rgba,
+                            used_attr.to_string(),
+                            used_tag.to_string(),
+                        );
+                    } else {
+                        g.nadir_tiles.failed.insert(key);
+                    }
+                }
+            });
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        for key in to_fetch {
+            let st = state.clone();
+            let r_url = relay_url.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let spec = resolve_nadir_tile_source(
+                    key.z,
+                    key.x,
+                    key.y,
+                    mode,
+                    r_url.as_deref(),
+                    is_night_orbital,
+                );
+                let mut used_attr = spec.attribution;
+                let mut used_tag = spec.short_tag;
+                let mut raw = crate::feeds::wasm_fetch_bytes(&spec.url)
+                    .await
+                    .ok()
+                    .filter(|b| b.len() > 200);
+                if raw.is_none() {
+                    if let Some(ref fb_url) = spec.fallback_url {
+                        if let Ok(b) = crate::feeds::wasm_fetch_bytes(fb_url).await {
+                            if b.len() > 200 {
+                                raw = Some(b);
+                                used_attr = "Powered by Esri · Maxar, Earthstar Geographics";
+                                used_tag = "ESRI 0.3m";
+                            }
+                        }
+                    }
+                }
+                let decoded = raw.and_then(|b| decode_sat_tile_rgba(&b));
+                if let Ok(mut g) = st.lock() {
+                    g.nadir_tiles.inflight.remove(&key);
+                    if let Some(rgba) = decoded {
+                        g.nadir_tiles.insert(
+                            key,
+                            rgba,
+                            used_attr.to_string(),
+                            used_tag.to_string(),
+                        );
+                    } else {
+                        g.nadir_tiles.failed.insert(key);
+                    }
+                }
+            });
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -870,5 +1555,37 @@ mod tests {
         let rgba = decode_sat_tile_rgba(&buf).expect("decode jpeg satellite tile");
         assert_eq!(rgba.len(), (SAT_TILE_PX * SAT_TILE_PX * 4) as usize);
         assert_eq!(rgba[3], 255);
+    }
+
+    #[test]
+    fn nadir_tile_router_uses_open_national_orthos_and_keeps_esri_non_cacheable() {
+        // Switzerland z18 -> swisstopo 10cm, cacheable on disk & relay
+        let ch = resolve_nadir_tile_source(18, 137282, 91936, NadirImageryMode::Auto, Some("http://relay:8787"), false);
+        assert!(ch.cacheable_disk);
+        assert_eq!(ch.cache_prefix, "swisstopo");
+        assert!(ch.url.contains("/api/sat/swisstopo/18/137282/91936"));
+        // UK z18 -> client-direct Esri 0.3m, NEVER disk cached!
+        let uk = resolve_nadir_tile_source(18, 130978, 87166, NadirImageryMode::Auto, Some("http://relay:8787"), false);
+        assert!(!uk.cacheable_disk);
+        assert!(uk.url.starts_with("https://server.arcgisonline.com/"));
+        // Orbital night side -> Black Marble Night
+        let nt = resolve_nadir_tile_source(6, 32, 20, NadirImageryMode::Auto, None, true);
+        assert_eq!(nt.cache_prefix, "night");
+        assert!(nt.cacheable_disk);
+        // Live VIIRS NRT has 12h TTL
+        let viirs = resolve_nadir_tile_source(7, 63, 42, NadirImageryMode::LiveViirs, None, false);
+        assert_eq!(viirs.cache_prefix, "viirs");
+        assert_eq!(viirs.disk_ttl_secs, Some(12 * 3600));
+        // Swath-to-zoom math: 0.3 km across 324px at London ~ z18
+        let z_lo = select_nadir_zoom(51.5, 0.3, 324.0, 19);
+        assert!((17..=19).contains(&z_lo), "expected z17..19 for 0.3 km swath, got {z_lo}");
+        // NadirTileCache ancestor UV fallback
+        let mut cache = NadirTileCache::new();
+        let parent = NadirTileKey { bucket: 0, z: 16, x: 32744, y: 21791 };
+        cache.insert(parent, vec![0u8; 4], "test".into(), "TEST".into());
+        let child = NadirTileKey { bucket: 0, z: 18, x: 32744 * 4 + 2, y: 21791 * 4 + 1 };
+        let (found_k, uv) = cache.find_exact_or_ancestor(child).expect("ancestor fallback");
+        assert_eq!(found_k, parent);
+        assert!((uv[0] - 0.5).abs() < 1e-4 && (uv[1] - 0.25).abs() < 1e-4);
     }
 }
