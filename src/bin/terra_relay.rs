@@ -62,7 +62,6 @@ const LIGHTNING_RETENTION: Duration = Duration::from_secs(90);
 const LIGHTNING_MAX_STRIKES: usize = 250;
 const BLITZORTUNG_WS_URLS: &[&str] = &[
     "wss://ws1.blitzortung.org/",
-    "wss://ws7.blitzortung.org/",
     "wss://ws8.blitzortung.org/",
 ];
 

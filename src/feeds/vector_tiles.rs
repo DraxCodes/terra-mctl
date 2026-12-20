@@ -509,6 +509,19 @@ fn clip_ring_to_tile(ring: &[(f64, f64)], extent: f64) -> Vec<(f64, f64)> {
     )
 }
 
+/// Clean OSM / Protomaps road/runway shield tags: take first token before `;`, trim,
+/// and filter out 5+ digit purely-numeric municipal road IDs (e.g. Sydney `2000182`).
+fn clean_road_shield(raw: &str) -> Option<&str> {
+    let tok = raw.split(';').next()?.trim();
+    if tok.is_empty() || tok.len() > 8 {
+        return None;
+    }
+    if tok.len() >= 5 && tok.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(tok)
+}
+
 /// Decodes a raw or gzip-compressed Mapbox Vector Tile (`.pbf`) into GPU-ready triangles, lines & labels!
 pub fn decode_mvt_tile(z: u32, tx: u32, ty: u32, raw_bytes: &[u8]) -> Option<DecodedVectorTile> {
     let owned_uncompressed: Vec<u8>;
@@ -855,7 +868,7 @@ fn decode_mvt_layer(
                     if let Some(first_path) = paths.first().filter(|p| !p.is_empty()) {
                         let mid = first_path[first_path.len() / 2];
                         let (la, lo) = to_geo(mid.0, mid.1);
-                        if let Some(ref_code) = get_str("ref").filter(|s| !s.is_empty() && s.len() <= 8) {
+                        if let Some(ref_code) = get_str("ref").and_then(clean_road_shield) {
                             let pri = if lkind == 0 { 1 } else if lkind == 1 { 2 } else { 4 };
                             labels.push(VectorLabel {
                                 text: ref_code.to_string(),
@@ -900,7 +913,7 @@ fn decode_mvt_layer(
                 let Some(path) = paths.first() else { continue };
                 let mid = path[path.len() / 2];
                 let (la, lo) = to_geo(mid.0, mid.1);
-                if let Some(ref_code) = get_str("ref").filter(|s| !s.is_empty() && s.len() <= 8) {
+                if let Some(ref_code) = get_str("ref").and_then(clean_road_shield) {
                     let pri = match class {
                         "motorway" => 1,
                         "trunk" | "primary" => 2,

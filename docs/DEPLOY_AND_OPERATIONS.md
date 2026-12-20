@@ -121,11 +121,11 @@ ssh antax "ls -lh ~/terra-mctl/tiles/; tail -n 3 ~/terra-mctl/tiles/download.log
 Find the latest daily build date at `https://maps.protomaps.com/builds/` (format `YYYYMMDD`), then run on `antax`:
 ```bash
 DATE=20261219
-nohup sh -c "curl -fL -C - --retry 5 --retry-delay 3 \
+nohup sh -c "curl --http1.1 -fL -C - --retry 10 --retry-all-errors --retry-delay 3 \
   -o ~/terra-mctl/tiles/planet.pmtiles.part \
   https://build.protomaps.com/${DATE}.pmtiles \
   && mv -f ~/terra-mctl/tiles/planet.pmtiles.part ~/terra-mctl/tiles/planet.pmtiles" \
-  > ~/terra-mctl/tiles/download.log 2>&1 &
+  > ~/terra-mctl/tiles/download.log 2>&1 < /dev/null &
 ```
 Because `mv -f` is atomic on the same NVMe filesystem, active tile requests continue seamlessly and `terra-relay` swaps to the new build within 30 seconds.
 
