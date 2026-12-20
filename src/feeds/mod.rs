@@ -11,6 +11,7 @@
 pub mod aircraft;
 pub mod events;
 pub mod global_intel;
+pub mod health;
 pub mod ocean;
 pub mod satellites;
 pub mod ships;
@@ -285,6 +286,12 @@ pub struct TelemetryState {
     pub feed_generation: Arc<AtomicU64>,
     /// Active configured `terra-relay` URL shared across all on-demand & background helpers
     pub active_relay_url: Option<String>,
+    /// Lock-independent endpoint health registry (never blocks HUD draws on `TelemetryState`)
+    pub health: health::SharedHealthRegistry,
+    /// Latest snapshot from `terra-relay` `/api/system/status` (or legacy `/health` fallback)
+    pub backend_status: Option<health::BackendStatusSnapshot>,
+    /// True when the active preset focuses on global news (expands ticker news slots to 12)
+    pub news_preset_active: bool,
 }
 
 impl TelemetryState {
@@ -517,6 +524,9 @@ impl TelemetryState {
             elapsed_sec: 0.0,
             feed_generation: Arc::new(AtomicU64::new(0)),
             active_relay_url: None,
+            health: health::HealthRegistry::shared(),
+            backend_status: None,
+            news_preset_active: false,
         }
     }
 
@@ -822,6 +832,31 @@ fn is_active_gen(gen_arc: &AtomicU64, my_gen: u64) -> bool {
     gen_arc.load(Ordering::Relaxed) == my_gen
 }
 
+fn shared_health(state: &SharedTelemetry) -> health::SharedHealthRegistry {
+    state
+        .lock()
+        .map(|g| Arc::clone(&g.health))
+        .unwrap_or_else(|_| health::HealthRegistry::shared())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn response_cache_tag(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .get("x-terra-cache")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn transport_for_relay(relay: &Option<String>) -> health::TransportKind {
+    if relay.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        health::TransportKind::Relay
+    } else {
+        health::TransportKind::Direct
+    }
+}
+
 fn prune_stale_ships(ships: &mut HashMap<u64, Ship>) {
     let cutoff = Utc::now() - chrono::Duration::minutes(25);
     ships.retain(|_, v| v.updated_utc > cutoff);
@@ -881,8 +916,141 @@ async fn native_feed_supervisor(
         .expect("reqwest client");
 
     let relay_url = cfg.relay_url.clone().filter(|s| !s.trim().is_empty());
+    let health_reg = shared_health(&state);
     if let Ok(mut g) = state.lock() {
         g.active_relay_url = relay_url.clone();
+    }
+    // Configure optional-key health states honestly at boot
+    if let Ok(mut hr) = health_reg.write() {
+        let has_firms = cfg.nasa_firms_key.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || std::env::var("NASA_FIRMS_KEY").ok().is_some_and(|s| !s.trim().is_empty());
+        let has_acled = cfg.acled_api_key.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || std::env::var("ACLED_KEY").ok().is_some_and(|s| !s.trim().is_empty());
+        let has_ais = cfg.aisstream_api_key.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || std::env::var("AISSTREAM_API_KEY").ok().is_some_and(|s| !s.trim().is_empty());
+        let has_openaq = cfg.openaq_api_key.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || std::env::var("OPENAQ_API_KEY").ok().is_some_and(|s| !s.trim().is_empty());
+        if !has_firms {
+            hr.set_state("hazards.firms", health::EndpointState::NeedsKey);
+        }
+        if !has_acled {
+            hr.set_state("hazards.acled", health::EndpointState::NeedsKey);
+        }
+        if !has_ais {
+            hr.set_state("maritime.aisstream", health::EndpointState::NeedsKey);
+        }
+        if !has_openaq {
+            hr.set_state("intel.openaq", health::EndpointState::NeedsKey);
+        }
+        if relay_url.is_none() {
+            hr.set_state("relay.status", health::EndpointState::Disabled);
+        }
+    }
+
+    // 0a. Relay status poller (`/api/system/status` with graceful fallback to legacy `/health`)
+    {
+        let client = client.clone();
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let health_reg = Arc::clone(&health_reg);
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            while is_active_gen(&gen_arc, my_gen) {
+                if let Ok(mut hr) = health_reg.write() {
+                    hr.recompute_states(Utc::now());
+                }
+                if let Some(ref rbase) = relay {
+                    let base = rbase.trim_end_matches('/');
+                    let t0 = std::time::Instant::now();
+                    let status_url = format!("{base}/api/system/status");
+                    let mut got_snap: Option<health::BackendStatusSnapshot> = None;
+                    let mut last_http: Option<u16> = None;
+                    let mut last_err: Option<String> = None;
+                    match client
+                        .get(&status_url)
+                        .timeout(std::time::Duration::from_secs(6))
+                        .send()
+                        .await
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            let rtt = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            last_http = Some(resp.status().as_u16());
+                            if let Ok(txt) = resp.text().await {
+                                got_snap = health::BackendStatusSnapshot::from_status_json(&txt, rtt);
+                            }
+                        }
+                        Ok(resp) if resp.status().as_u16() == 404 => {
+                            // Legacy terra-relay fallback: poll `/health` and mark `legacy_relay = true`
+                            let h_url = format!("{base}/health");
+                            let t1 = std::time::Instant::now();
+                            match client
+                                .get(&h_url)
+                                .timeout(std::time::Duration::from_secs(6))
+                                .send()
+                                .await
+                            {
+                                Ok(hr_resp) if hr_resp.status().is_success() => {
+                                    let rtt = t1.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                    last_http = Some(hr_resp.status().as_u16());
+                                    if let Ok(txt) = hr_resp.text().await {
+                                        got_snap = health::BackendStatusSnapshot::from_legacy_health_json(&txt, rtt);
+                                    }
+                                }
+                                Ok(hr_resp) => {
+                                    last_http = Some(hr_resp.status().as_u16());
+                                    last_err = Some(format!("relay /health HTTP {}", hr_resp.status().as_u16()));
+                                }
+                                Err(e) => {
+                                    last_err = Some(format!("relay /health: {e}"));
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            last_http = Some(resp.status().as_u16());
+                            last_err = Some(format!("relay /api/system/status HTTP {}", resp.status().as_u16()));
+                        }
+                        Err(e) => {
+                            last_err = Some(format!("relay status: {e}"));
+                        }
+                    }
+
+                    if let Some(snap) = got_snap {
+                        let rtt = snap.rtt_ms;
+                        let ver = snap.version.clone();
+                        if let Ok(mut hr) = health_reg.write() {
+                            hr.relay_version = Some(ver);
+                            hr.record_ok(
+                                "relay.status",
+                                snap.feeds.len(),
+                                health::TransportKind::Relay,
+                                Some(rtt),
+                                last_http,
+                                if snap.legacy_relay { "LEGACY" } else { "LIVE" },
+                                Utc::now(),
+                            );
+                        }
+                        if let Ok(mut g) = state.lock() {
+                            g.backend_status = Some(snap);
+                        }
+                    } else {
+                        health::record_error_shared(
+                            &health_reg,
+                            "relay.status",
+                            last_http,
+                            last_err.as_deref().unwrap_or("relay status unreachable"),
+                            health::TransportKind::Relay,
+                            false,
+                        );
+                        if let Ok(mut g) = state.lock() {
+                            if let Some(ref mut prev) = g.backend_status {
+                                prev.connected = false;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            }
+        });
     }
 
     // 0. Deferred 512 MiB local SSD vector-tile LRU sweeper (runs once 12s after startup, off-thread)
@@ -1183,6 +1351,8 @@ async fn native_feed_supervisor(
                 }
 
                 // OVATION Aurora + Planetary Kp + SWPC Alerts (every 3-6 min)
+                let health_reg = shared_health(&state);
+                let tr = transport_for_relay(&relay);
                 if cycle % 2 == 0 {
                     let mut kp = state.lock().map(|g| g.aurora.kp_index).unwrap_or(1.0);
                     if let Ok(resp) = client
@@ -1190,12 +1360,17 @@ async fn native_feed_supervisor(
                         .send()
                         .await
                     {
+                        let code = resp.status().as_u16();
+                        let ctag = response_cache_tag(&resp);
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
                                 if let Some(v) = space_weather::parse_kp_index(&body) {
                                     kp = v;
+                                    health::record_ok_shared(&health_reg, "space.kp", 1, tr, None, Some(code), &ctag);
                                 }
                             }
+                        } else {
+                            health::record_error_shared(&health_reg, "space.kp", Some(code), &format!("SWPC Kp HTTP {code}"), tr, false);
                         }
                     }
                     match client
@@ -1204,11 +1379,14 @@ async fn native_feed_supervisor(
                         .await
                     {
                         Ok(resp) if resp.status().is_success() => {
+                            let code = resp.status().as_u16();
+                            let ctag = response_cache_tag(&resp);
                             if let Ok(body) = resp.text().await {
                                 let prev_v = state.lock().map(|g| g.aurora.version).unwrap_or(0);
                                 if let Some(grid) =
                                     space_weather::parse_ovation_aurora(&body, prev_v, kp)
                                 {
+                                    health::record_ok_shared(&health_reg, "space.aurora", 1, tr, None, Some(code), &ctag);
                                     if let Ok(mut g) = state.lock() {
                                         g.aurora = grid;
                                         g.aurora_meta.mark_live("NOAA-OVATION");
@@ -1217,11 +1395,14 @@ async fn native_feed_supervisor(
                             }
                         }
                         Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            health::record_error_shared(&health_reg, "space.aurora", Some(code), &format!("NOAA-OVATION HTTP {code}"), tr, false);
                             if let Ok(mut g) = state.lock() {
-                                g.aurora_meta.mark_http_error(resp.status().as_u16(), "NOAA-OVATION");
+                                g.aurora_meta.mark_http_error(code, "NOAA-OVATION");
                             }
                         }
                         Err(e) => {
+                            health::record_error_shared(&health_reg, "space.aurora", None, &format!("NOAA-OVATION: {e}"), tr, false);
                             if let Ok(mut g) = state.lock() {
                                 g.aurora_meta.mark_net_error(format!("NOAA-OVATION: {e}"));
                             }
@@ -1258,15 +1439,22 @@ async fn native_feed_supervisor(
         let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
+            let health_reg = shared_health(&state);
+            let tr = transport_for_relay(&relay);
             while is_active_gen(&gen_arc, my_gen) {
+                let t0 = std::time::Instant::now();
                 match client
                     .get(relay_or(relay.as_deref(), "/api/space/dsn", space_weather::nasa_dsn_url()))
                     .send()
                     .await
                 {
                     Ok(resp) if resp.status().is_success() => {
+                        let code = resp.status().as_u16();
+                        let ctag = response_cache_tag(&resp);
+                        let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                         if let Ok(body) = resp.text().await {
                             let links = space_weather::parse_nasa_dsn_xml(&body);
+                            health::record_ok_shared(&health_reg, "space.dsn", links.len(), tr, Some(lat), Some(code), &ctag);
                             if let Ok(mut g) = state.lock() {
                                 g.dsn_links = links;
                                 g.dsn_meta.mark_live("NASA-DSN-NOW");
@@ -1275,11 +1463,14 @@ async fn native_feed_supervisor(
                         }
                     }
                     Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        health::record_error_shared(&health_reg, "space.dsn", Some(code), &format!("NASA-DSN HTTP {code}"), tr, false);
                         if let Ok(mut g) = state.lock() {
-                            g.dsn_meta.mark_http_error(resp.status().as_u16(), "NASA-DSN");
+                            g.dsn_meta.mark_http_error(code, "NASA-DSN");
                         }
                     }
                     Err(e) => {
+                        health::record_error_shared(&health_reg, "space.dsn", None, &format!("NASA-DSN: {e}"), tr, false);
                         if let Ok(mut g) = state.lock() {
                             g.dsn_meta.mark_net_error(format!("NASA-DSN: {e}"));
                         }
@@ -1297,13 +1488,20 @@ async fn native_feed_supervisor(
         let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
+            let health_reg = shared_health(&state);
+            let tr = transport_for_relay(&relay);
             while is_active_gen(&gen_arc, my_gen) {
                 let url = space_weather::launches_upcoming_url(relay.as_deref());
                 let mut wait_secs = 1800u64;
+                let t0 = std::time::Instant::now();
                 match client.get(&url).header("Accept", "application/json").send().await {
                     Ok(resp) if resp.status().is_success() => {
+                        let code = resp.status().as_u16();
+                        let ctag = response_cache_tag(&resp);
+                        let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                         if let Ok(body) = resp.text().await {
                             let launches = space_weather::parse_launch_library_upcoming(&body);
+                            health::record_ok_shared(&health_reg, "space.launches", launches.len(), tr, Some(lat), Some(code), &ctag);
                             if let Ok(mut g) = state.lock() {
                                 g.launches = launches;
                                 g.launch_meta.mark_live("LAUNCHLIB-2");
@@ -1316,11 +1514,13 @@ async fn native_feed_supervisor(
                         if code == 429 {
                             wait_secs = 3600;
                         }
+                        health::record_error_shared(&health_reg, "space.launches", Some(code), &format!("LaunchLib2 HTTP {code}"), tr, false);
                         if let Ok(mut g) = state.lock() {
                             g.launch_meta.mark_http_error(code, "LaunchLib2");
                         }
                     }
                     Err(e) => {
+                        health::record_error_shared(&health_reg, "space.launches", None, &format!("LaunchLib2: {e}"), tr, false);
                         if let Ok(mut g) = state.lock() {
                             g.launch_meta.mark_net_error(format!("LaunchLib2: {e}"));
                         }
@@ -2062,17 +2262,24 @@ async fn native_feed_supervisor(
             .filter(|s| !s.trim().is_empty());
 
         tokio::spawn(async move {
+            let health_reg = shared_health(&state);
+            let tr = transport_for_relay(&relay);
             let mut cycle = 0u64;
             while is_active_gen(&gen_arc, my_gen) {
                 // USGS Earthquakes (every 60s)
+                let t0 = std::time::Instant::now();
                 match client
                     .get(relay_or(relay.as_deref(), "/api/events/quakes", events::usgs_quakes_url()))
                     .send()
                     .await
                 {
                     Ok(resp) if resp.status().is_success() => {
+                        let code = resp.status().as_u16();
+                        let ctag = response_cache_tag(&resp);
+                        let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
                         if let Ok(body) = resp.text().await {
                             let quakes = events::parse_usgs_earthquakes(&body);
+                            health::record_ok_shared(&health_reg, "hazards.quakes", quakes.len(), tr, Some(lat), Some(code), &ctag);
                             if let Ok(mut g) = state.lock() {
                                 g.earthquakes = quakes;
                                 g.quake_meta.mark_live("USGS-24H");
@@ -2081,11 +2288,14 @@ async fn native_feed_supervisor(
                         }
                     }
                     Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        health::record_error_shared(&health_reg, "hazards.quakes", Some(code), &format!("USGS HTTP {code}"), tr, false);
                         if let Ok(mut g) = state.lock() {
-                            g.quake_meta.mark_http_error(resp.status().as_u16(), "USGS");
+                            g.quake_meta.mark_http_error(code, "USGS");
                         }
                     }
                     Err(e) => {
+                        health::record_error_shared(&health_reg, "hazards.quakes", None, &format!("USGS: {e}"), tr, false);
                         if let Ok(mut g) = state.lock() {
                             g.quake_meta.mark_net_error(format!("USGS: {e}"));
                         }
@@ -2094,6 +2304,7 @@ async fn native_feed_supervisor(
 
                 // NOAA NWS Extreme/Severe Alerts (every 2 min)
                 if cycle % 2 == 0 {
+                    let t1 = std::time::Instant::now();
                     match client
                         .get(relay_or(relay.as_deref(), "/api/events/nws", events::nws_alerts_url()))
                         .header("Accept", "application/geo+json")
@@ -2101,8 +2312,12 @@ async fn native_feed_supervisor(
                         .await
                     {
                         Ok(resp) if resp.status().is_success() => {
+                            let code = resp.status().as_u16();
+                            let ctag = response_cache_tag(&resp);
+                            let lat = t1.elapsed().as_millis().min(u32::MAX as u128) as u32;
                             if let Ok(body) = resp.text().await {
                                 let warnings = events::parse_nws_alerts(&body);
+                                health::record_ok_shared(&health_reg, "weather.nws", warnings.len(), tr, Some(lat), Some(code), &ctag);
                                 if let Ok(mut g) = state.lock() {
                                     g.weather_warnings = warnings;
                                     g.weather_meta.mark_live("NOAA-NWS");
@@ -2111,11 +2326,14 @@ async fn native_feed_supervisor(
                             }
                         }
                         Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            health::record_error_shared(&health_reg, "weather.nws", Some(code), &format!("NOAA-NWS HTTP {code}"), tr, false);
                             if let Ok(mut g) = state.lock() {
-                                g.weather_meta.mark_http_error(resp.status().as_u16(), "NOAA-NWS");
+                                g.weather_meta.mark_http_error(code, "NOAA-NWS");
                             }
                         }
                         Err(e) => {
+                            health::record_error_shared(&health_reg, "weather.nws", None, &format!("NOAA-NWS: {e}"), tr, false);
                             if let Ok(mut g) = state.lock() {
                                 g.weather_meta.mark_net_error(format!("NOAA-NWS: {e}"));
                             }
@@ -2279,14 +2497,19 @@ async fn native_feed_supervisor(
                     }
 
                     // Georgia Tech IODA Internet Outages (5m)
+                    let t_io = std::time::Instant::now();
                     match client
                         .get(events::ioda_outages_url(Utc::now(), relay.as_deref()))
                         .send()
                         .await
                     {
                         Ok(resp) if resp.status().is_success() => {
+                            let code = resp.status().as_u16();
+                            let ctag = response_cache_tag(&resp);
+                            let lat = t_io.elapsed().as_millis().min(u32::MAX as u128) as u32;
                             if let Ok(body) = resp.text().await {
                                 let outages = events::parse_ioda_outages(&body);
+                                health::record_ok_shared(&health_reg, "hazards.ioda", outages.len(), tr, Some(lat), Some(code), &ctag);
                                 if let Ok(mut g) = state.lock() {
                                     g.internet_outages = outages;
                                     g.outage_meta.mark_live("IODA-GATECH");
@@ -2295,11 +2518,14 @@ async fn native_feed_supervisor(
                             }
                         }
                         Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            health::record_error_shared(&health_reg, "hazards.ioda", Some(code), &format!("IODA HTTP {code}"), tr, false);
                             if let Ok(mut g) = state.lock() {
-                                g.outage_meta.mark_http_error(resp.status().as_u16(), "IODA");
+                                g.outage_meta.mark_http_error(code, "IODA");
                             }
                         }
                         Err(e) => {
+                            health::record_error_shared(&health_reg, "hazards.ioda", None, &format!("IODA: {e}"), tr, false);
                             if let Ok(mut g) = state.lock() {
                                 g.outage_meta.mark_net_error(format!("IODA: {e}"));
                             }
@@ -2405,17 +2631,17 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 8. Real-Time Lightning (Blitzortung LZW WebSocket with ws1/ws7/ws8 failover & backoff)
+    // 8. Real-Time Lightning (Blitzortung LZW WebSocket with ws1/ws8 failover & backoff)
     {
         let state = state.clone();
         let gen_arc = gen_arc.clone();
+        let health_reg = shared_health(&state);
         tokio::spawn(async move {
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::Message;
 
             const WS_URLS: &[&str] = &[
                 "wss://ws1.blitzortung.org/",
-                "wss://ws7.blitzortung.org/",
                 "wss://ws8.blitzortung.org/",
             ];
             let mut url_idx = 0usize;
@@ -2426,6 +2652,15 @@ async fn native_feed_supervisor(
                 if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url).await {
                     if ws.send(Message::Text("{\"a\":111}".into())).await.is_ok() {
                         backoff_secs = 5;
+                        health::record_ok_shared(
+                            &health_reg,
+                            "weather.lightning",
+                            0,
+                            health::TransportKind::Direct,
+                            None,
+                            None,
+                            "WS-LIVE",
+                        );
                         if let Ok(mut g) = state.lock() {
                             g.lightning_meta.mark_live("BLITZORTUNG-WS");
                         }
@@ -4024,38 +4259,114 @@ fn wasm_spawn_ws<F>(
 ) where
     F: Fn(String) + 'static,
 {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::spawn_local;
 
-    let Ok(ws) = web_sys::WebSocket::new(&url) else {
-        return;
-    };
-    let ws_open = ws.clone();
-    let sub_clone = subscribe_msg;
-    let gen_open = gen_arc.clone();
-    let onopen = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-        if !is_active_gen(&gen_open, my_gen) {
-            let _ = ws_open.close();
+    let on_text = Rc::new(on_text);
+
+    fn connect_once<F: Fn(String) + 'static>(
+        url: String,
+        subscribe_msg: String,
+        gen_arc: Arc<AtomicU64>,
+        my_gen: u64,
+        on_text: Rc<F>,
+        backoff_s: u32,
+    ) {
+        if !is_active_gen(&gen_arc, my_gen) {
             return;
         }
-        let _ = ws_open.send_with_str(&sub_clone);
-    });
-    ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
-    onopen.forget();
+        let scheduled = Rc::new(Cell::new(false));
+        let schedule_reconnect = |next_backoff: u32,
+                                  scheduled: Rc<Cell<bool>>,
+                                  url: String,
+                                  subscribe_msg: String,
+                                  gen_arc: Arc<AtomicU64>,
+                                  on_text: Rc<F>| {
+            if scheduled.replace(true) || !is_active_gen(&gen_arc, my_gen) {
+                return;
+            }
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(next_backoff * 1_000).await;
+                if is_active_gen(&gen_arc, my_gen) {
+                    connect_once(url, subscribe_msg, gen_arc, my_gen, on_text, (next_backoff * 2).min(60));
+                }
+            });
+        };
 
-    let ws_msg = ws.clone();
-    let gen_msg = gen_arc;
-    let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
-        if !is_active_gen(&gen_msg, my_gen) {
-            let _ = ws_msg.close();
+        let Ok(ws) = web_sys::WebSocket::new(&url) else {
+            schedule_reconnect(backoff_s, scheduled, url, subscribe_msg, gen_arc, on_text);
             return;
-        }
-        if let Some(txt) = e.data().as_string() {
-            on_text(txt);
-        }
-    });
-    ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
-    onmessage.forget();
+        };
+
+        let ws_open = ws.clone();
+        let sub_clone = subscribe_msg.clone();
+        let gen_open = gen_arc.clone();
+        let onopen = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if !is_active_gen(&gen_open, my_gen) {
+                let _ = ws_open.close();
+                return;
+            }
+            let _ = ws_open.send_with_str(&sub_clone);
+        });
+        ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+        onopen.forget();
+
+        let ws_msg = ws.clone();
+        let gen_msg = gen_arc.clone();
+        let on_text_msg = Rc::clone(&on_text);
+        let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+            if !is_active_gen(&gen_msg, my_gen) {
+                let _ = ws_msg.close();
+                return;
+            }
+            if let Some(txt) = e.data().as_string() {
+                on_text_msg(txt);
+            }
+        });
+        ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+        onmessage.forget();
+
+        let sched_err = Rc::clone(&scheduled);
+        let url_err = url.clone();
+        let sub_err = subscribe_msg.clone();
+        let gen_err = gen_arc.clone();
+        let on_text_err = Rc::clone(&on_text);
+        let onerror = Closure::<dyn FnMut(web_sys::ErrorEvent)>::new(move |_| {
+            schedule_reconnect(
+                backoff_s,
+                Rc::clone(&sched_err),
+                url_err.clone(),
+                sub_err.clone(),
+                gen_err.clone(),
+                Rc::clone(&on_text_err),
+            );
+        });
+        ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+        onerror.forget();
+
+        let sched_cls = Rc::clone(&scheduled);
+        let url_cls = url;
+        let sub_cls = subscribe_msg;
+        let gen_cls = gen_arc;
+        let on_text_cls = on_text;
+        let onclose = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_| {
+            schedule_reconnect(
+                backoff_s,
+                Rc::clone(&sched_cls),
+                url_cls.clone(),
+                sub_cls.clone(),
+                gen_cls.clone(),
+                Rc::clone(&on_text_cls),
+            );
+        });
+        ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+        onclose.forget();
+    }
+
+    connect_once(url, subscribe_msg, gen_arc, my_gen, on_text, 3);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5932,9 +6243,7 @@ pub fn request_vector_map_tiles(
             } else if let Some(tmpl) = cached_template {
                 tmpl
             } else {
-                let mut resolved =
-                    "https://tiles.openfreemap.org/planet/20261214_190122_pt/{z}/{x}/{y}.pbf"
-                        .to_string();
+                let mut resolved: Option<String> = None;
                 if let Ok(resp) = client
                     .get("https://tiles.openfreemap.org/planet")
                     .timeout(std::time::Duration::from_secs(6))
@@ -5949,15 +6258,27 @@ pub fn request_vector_map_tiles(
                                 .and_then(|a| a.first())
                                 .and_then(|v| v.as_str())
                             {
-                                resolved = u.to_string();
+                                resolved = Some(u.to_string());
                             }
                         }
                     }
                 }
-                if let Ok(mut g) = state.lock() {
-                    g.openfreemap_tile_template = Some(resolved.clone());
+                if let Some(tmpl) = resolved {
+                    if let Ok(mut g) = state.lock() {
+                        g.openfreemap_tile_template = Some(tmpl.clone());
+                    }
+                    tmpl
+                } else {
+                    if let Ok(mut g) = state.lock() {
+                        for tk in &to_fetch_visible {
+                            g.vector_tiles_inflight.remove(tk);
+                        }
+                        for tk in &missing_preload {
+                            g.vector_tiles_inflight.remove(tk);
+                        }
+                    }
+                    return;
                 }
-                resolved
             };
 
             let vis_concurrency = if relay_url.is_some() { 24 } else { 10 };
