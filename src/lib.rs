@@ -32,9 +32,9 @@ use crate::feeds::ships::ShipCategory;
 use crate::feeds::{
     request_aggregated_weather, request_aircraft_enrichment, request_bbox_metars,
     request_local_radar, request_news_article_body, request_news_street_geocode,
-    request_regional_weather, request_regional_wind, request_street_labels, request_street_tiles,
-    request_viewport_aircraft, spawn_feeds, SelectedTarget, SharedTelemetry, TelemetryState,
-    WeatherTargetSlot,
+    request_regional_weather, request_regional_wind, request_street_labels,
+    request_vector_map_tiles, request_viewport_aircraft, spawn_feeds, SelectedTarget,
+    SharedTelemetry, TelemetryState, WeatherTargetSlot,
 };
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
@@ -911,13 +911,15 @@ impl TerraApp {
             self.cam_settled_sec = (self.cam_settled_sec + dt).min(10.0);
         }
 
-        if self.cam_settled_sec >= 0.35 {
+        if self.cam_settled_sec >= 0.22 {
             if self.config.layers.street_detail && cam_alt_km < 1_400.0 {
-                request_street_tiles(
+                request_vector_map_tiles(
                     self.telemetry.clone(),
                     focus_lat,
                     focus_lon,
                     cam_alt_km,
+                    self.camera.aspect,
+                    self.config.relay_url.clone(),
                 );
             }
             if self.config.layers.street_detail && cam_alt_km < 250.0 {
@@ -1485,11 +1487,13 @@ pub fn render_headless_screenshot(
             );
         }
         if config.layers.street_detail && config.initial_altitude_km < 1_400.0 {
-            request_street_tiles(
+            request_vector_map_tiles(
                 telemetry.clone(),
                 config.initial_lat_deg,
                 config.initial_lon_deg,
                 config.initial_altitude_km,
+                config.screenshot_width as f64 / config.screenshot_height.max(1) as f64,
+                config.relay_url.clone(),
             );
         }
         if (config.layers.weather_stations || config.layers.weather_badges)
@@ -1606,7 +1610,7 @@ pub fn render_headless_screenshot(
     }
     if let Ok(tele) = telemetry.lock() {
         log::info!(
-            "Live weather/radar snapshot: global_wx={}, global_sat_v={} (imerg={}, ir={}, owm={}), global_radar_v={}, local_radar={}, street_patch={} (z={}), regional_wx={}, metars={}, news={}",
+            "Live weather/radar snapshot: global_wx={}, global_sat_v={} (imerg={}, ir={}, owm={}), global_radar_v={}, local_radar={}, vec_map={} (z={}, tiles={}, polys={}, segs={}, lbls={}), regional_wx={}, metars={}, news={}",
             tele.global_weather.valid,
             tele.global_sat_weather.version,
             tele.global_sat_weather.has_imerg,
@@ -1614,8 +1618,12 @@ pub fn render_headless_screenshot(
             tele.global_sat_weather.has_owm,
             tele.global_radar.version,
             tele.local_radar.valid,
-            tele.street_patch.valid,
-            tele.street_patch.zoom,
+            tele.vector_scene.valid,
+            tele.vector_scene.zoom,
+            tele.vector_scene.tile_count,
+            tele.vector_scene.poly_verts.len() / 3,
+            tele.vector_scene.road_segs.len(),
+            tele.vector_scene.labels.len(),
             tele.regional_weather.len(),
             tele.weather_stations.len(),
             tele.news_items.len(),

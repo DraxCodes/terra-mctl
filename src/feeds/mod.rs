@@ -16,6 +16,7 @@ pub mod satellites;
 pub mod ships;
 pub mod space_weather;
 pub mod streets;
+pub mod vector_tiles;
 pub mod weather;
 
 use chrono::{DateTime, Utc};
@@ -261,6 +262,12 @@ pub struct TelemetryState {
     pub street_tile_cache: HashMap<(u32, u32, u32), Vec<u8>>,
     pub street_patch_key: Option<(u32, u32, u32)>,
     pub street_patch_gen: u64,
+    // Native GPU Vector Map (MVT / PMTiles) viewport scene + RAM tile cache
+    pub vector_scene: vector_tiles::VectorMapScene,
+    pub vector_tile_cache: HashMap<(u32, u32, u32), vector_tiles::DecodedVectorTile>,
+    pub vector_scene_key: Option<(u32, i32, i32)>,
+    pub vector_scene_gen: u64,
+    pub openfreemap_tile_template: Option<String>,
     // Cached alert ticker (rebuilt only when feeds update!)
     pub ticker_alerts: Vec<TickerAlert>,
     pub ticker_dirty: bool,
@@ -444,6 +451,11 @@ impl TelemetryState {
             street_tile_cache: HashMap::new(),
             street_patch_key: None,
             street_patch_gen: 0,
+            vector_scene: vector_tiles::VectorMapScene::empty(),
+            vector_tile_cache: HashMap::new(),
+            vector_scene_key: None,
+            vector_scene_gen: 0,
+            openfreemap_tile_template: None,
             ticker_alerts: Vec::new(),
             ticker_dirty: true,
             selected: Some(SelectedTarget::Satellite(ISS_NORAD_ID)),
@@ -5105,6 +5117,197 @@ pub fn request_viewport_aircraft(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (lat_deg, lon_deg, relay_url);
+    }
+}
+
+/// On-demand Native GPU Vector Map (MVT `.pbf` / self-hosted PMTiles) viewport-frustum loader.
+/// Fills 100% of the viewport edge-to-edge (zero 5x5 cutout box!), decodes polygons/roads/buildings/runways
+/// off the main thread, caches `.pbf` tiles on local SSD (`%LOCALAPPDATA%/terra-mctl/vcache/`),
+/// and pulls from `relay_url/api/tiles/{z}/{x}/{y}.pbf` (your Hetzner `antax` PMTiles/cache) when configured
+/// or OpenFreeMap raw `.pbf` vector tiles as zero-config fallback.
+pub fn request_vector_map_tiles(
+    state: SharedTelemetry,
+    lat_deg: f64,
+    lon_deg: f64,
+    alt_km: f64,
+    aspect: f64,
+    relay_url: Option<String>,
+) {
+    if alt_km > 1_400.0 {
+        return;
+    }
+    let visible = vector_tiles::visible_vector_tiles(lat_deg, lon_deg, alt_km, aspect);
+    let Some(&(z, cx, cy)) = visible.first() else {
+        return;
+    };
+    let key = (z, cx as i32, cy as i32);
+
+    let (missing, my_gen, cached_template) = {
+        let Ok(mut g) = state.lock() else { return };
+        if g.vector_scene_key == Some(key) {
+            return;
+        }
+        g.vector_scene_key = Some(key);
+        g.vector_scene_gen = g.vector_scene_gen.wrapping_add(1);
+        let vgen = g.vector_scene_gen;
+
+        let mut miss = Vec::new();
+        for &tk in &visible {
+            if !g.vector_tile_cache.contains_key(&tk) {
+                miss.push(tk);
+            }
+        }
+        if miss.len() < visible.len() {
+            let next_ver = g.vector_scene.version.wrapping_add(1);
+            let scene = vector_tiles::compose_vector_scene(&visible, &g.vector_tile_cache, next_ver);
+            if scene.valid {
+                g.vector_scene = scene;
+            }
+        }
+        (miss, vgen, g.openfreemap_tile_template.clone())
+    };
+
+    if missing.is_empty() {
+        return;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            let mut from_disk: Vec<((u32, u32, u32), vector_tiles::DecodedVectorTile)> = Vec::new();
+            let mut to_fetch: Vec<(u32, u32, u32)> = Vec::new();
+
+            // 1. Instant local SSD `.pbf` cache check (zero network wait!)
+            for tk in missing {
+                if let Some(pbf) = vector_tiles::load_disk_vtile(tk.0, tk.1, tk.2) {
+                    if let Some(decoded) = vector_tiles::decode_mvt_tile(tk.0, tk.1, tk.2, &pbf) {
+                        from_disk.push((tk, decoded));
+                        continue;
+                    }
+                }
+                to_fetch.push(tk);
+            }
+
+            if !from_disk.is_empty() {
+                if let Ok(mut g) = state.lock() {
+                    if g.vector_tile_cache.len() > 160 {
+                        g.vector_tile_cache.clear();
+                    }
+                    for (tk, dec) in from_disk {
+                        g.vector_tile_cache.insert(tk, dec);
+                    }
+                    if g.vector_scene_gen == my_gen {
+                        let next_ver = g.vector_scene.version.wrapping_add(1);
+                        let scene =
+                            vector_tiles::compose_vector_scene(&visible, &g.vector_tile_cache, next_ver);
+                        if scene.valid {
+                            g.vector_scene = scene;
+                        }
+                    }
+                }
+            }
+
+            if to_fetch.is_empty() {
+                return;
+            }
+
+            // 2. Resolve tile URL template: prefer user's self-hosted Hetzner `terra-relay` (`/api/tiles/{z}/{x}/{y}.pbf`),
+            //    falling back cleanly to OpenFreeMap's latest raw OpenMapTiles `.pbf` template.
+            let tile_template = if let Some(ref relay) = relay_url {
+                format!("{}/api/tiles/{{z}}/{{x}}/{{y}}.pbf", relay.trim_end_matches('/'))
+            } else if let Some(tmpl) = cached_template {
+                tmpl
+            } else {
+                let mut resolved =
+                    "https://tiles.openfreemap.org/planet/20261214_190122_pt/{z}/{x}/{y}.pbf"
+                        .to_string();
+                if let Ok(resp) = client
+                    .get("https://tiles.openfreemap.org/planet")
+                    .timeout(std::time::Duration::from_secs(6))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<serde_json::Value>().await {
+                            if let Some(u) = val
+                                .get("tiles")
+                                .and_then(|v| v.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|v| v.as_str())
+                            {
+                                resolved = u.to_string();
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut g) = state.lock() {
+                    g.openfreemap_tile_template = Some(resolved.clone());
+                }
+                resolved
+            };
+
+            // 3. Stream missing vector tiles center-outward in batches of 6 (tiny 15-40 KB `.pbf` files!)
+            for chunk in to_fetch.chunks(6) {
+                if let Ok(g) = state.lock() {
+                    if g.vector_scene_gen != my_gen {
+                        return;
+                    }
+                }
+                let futs = chunk.iter().copied().map(|(tz, tx, ty)| {
+                    let tmpl = tile_template.clone();
+                    async move {
+                        let url = tmpl
+                            .replace("{z}", &tz.to_string())
+                            .replace("{x}", &tx.to_string())
+                            .replace("{y}", &ty.to_string());
+                        if let Ok(resp) = client
+                            .get(&url)
+                            .timeout(std::time::Duration::from_secs(7))
+                            .send()
+                            .await
+                        {
+                            if resp.status().is_success() {
+                                if let Ok(bytes) = resp.bytes().await {
+                                    if let Some(dec) =
+                                        vector_tiles::decode_mvt_tile(tz, tx, ty, &bytes)
+                                    {
+                                        vector_tiles::save_disk_vtile(tz, tx, ty, &bytes);
+                                        return Some(((tz, tx, ty), dec));
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    }
+                });
+
+                let fetched = futures_util::future::join_all(futs).await;
+                let mut any_new = false;
+                if let Ok(mut g) = state.lock() {
+                    if g.vector_tile_cache.len() > 180 {
+                        g.vector_tile_cache.clear();
+                    }
+                    for item in fetched.into_iter().flatten() {
+                        g.vector_tile_cache.insert(item.0, item.1);
+                        any_new = true;
+                    }
+                    if any_new && g.vector_scene_gen == my_gen {
+                        let next_ver = g.vector_scene.version.wrapping_add(1);
+                        let scene =
+                            vector_tiles::compose_vector_scene(&visible, &g.vector_tile_cache, next_ver);
+                        if scene.valid {
+                            g.vector_scene = scene;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (missing, my_gen, cached_template, relay_url);
     }
 }
 

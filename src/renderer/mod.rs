@@ -21,7 +21,7 @@ use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
-use crate::feeds::streets::{STREET_GRID_N, STREET_TEX_H, STREET_TEX_W};
+use crate::feeds::vector_tiles::{VecPolyVertex, VecSegInstance};
 use crate::feeds::weather::{
     ATMOS_TEX_H, ATMOS_TEX_W, GLOBAL_RADAR_H, GLOBAL_RADAR_W, GLOBAL_SAT_H, GLOBAL_SAT_W,
     LOCAL_RADAR_H, LOCAL_RADAR_W,
@@ -74,26 +74,22 @@ struct WindParticle {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct StreetVertex {
-    pos_globe: [f32; 3],
-    pos_flat: [f32; 2],
-    lon_lat: [f32; 2],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct StreetUniforms {
-    tile_grid: [f32; 4],
+struct VectorMapUniforms {
     params: [f32; 4],
-    bg_tint: [f32; 4],
-    road_tint: [f32; 4],
-    highway_tint: [f32; 4],
-    water_tint: [f32; 4],
+    water_col: [f32; 4],
+    park_col: [f32; 4],
+    apron_col: [f32; 4],
+    building_col: [f32; 4],
+    motorway_col: [f32; 4],
+    primary_col: [f32; 4],
+    secondary_col: [f32; 4],
+    minor_col: [f32; 4],
+    runway_col: [f32; 4],
+    outline_col: [f32; 4],
 }
 
-const STREET_PATCH_SUBDIV: usize = 32;
-const STREET_PATCH_VERTS: usize = (STREET_PATCH_SUBDIV + 1) * (STREET_PATCH_SUBDIV + 1);
-const STREET_PATCH_INDICES: usize = STREET_PATCH_SUBDIV * STREET_PATCH_SUBDIV * 6;
+const MAX_VEC_POLY_VERTS: usize = 240_000;
+const MAX_VEC_SEG_INSTS: usize = 160_000;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -167,18 +163,19 @@ pub struct PlanetRenderer {
     uploaded_local_radar_version: u64,
     uploaded_global_sat_version: u64,
 
-    // Pixel-perfect zoomed-in Web Mercator Slippy Map street & road patch GPU resources
-    street_uniform_buf: wgpu::Buffer,
-    street_texture: wgpu::Texture,
-    street_bind_group: wgpu::BindGroup,
-    street_patch_vb: wgpu::Buffer,
-    street_patch_ib: wgpu::Buffer,
-    street_patch_index_count: u32,
-    uploaded_street_version: u64,
+    // Native GPU Vector Map (MVT / PMTiles) polygon + screen-space AA road/runway ribbon resources
+    vec_uniform_buf: wgpu::Buffer,
+    vec_bind_group: wgpu::BindGroup,
+    vec_poly_vb: wgpu::Buffer,
+    vec_poly_count: u32,
+    vec_seg_vb: wgpu::Buffer,
+    vec_seg_count: u32,
+    uploaded_vector_version: u64,
 
     // Render pipelines
     surface_pipeline: wgpu::RenderPipeline,
-    street_tile_pipeline: wgpu::RenderPipeline,
+    vec_poly_pipeline: wgpu::RenderPipeline,
+    vec_seg_pipeline: wgpu::RenderPipeline,
     atmosphere_pipeline: wgpu::RenderPipeline,
     aurora_pipeline: wgpu::RenderPipeline,
     weather_pipeline: wgpu::RenderPipeline,
@@ -728,114 +725,68 @@ impl PlanetRenderer {
             cache: None,
         });
 
-        // Pixel-perfect zoomed-in Web Mercator 5x5 street & road tile GPU resources
-        let street_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("StreetUniforms"),
-            contents: bytemuck::bytes_of(&StreetUniforms {
-                tile_grid: [0.0, 0.0, 256.0, STREET_GRID_N as f32],
+        // Native GPU Vector Map (MVT / PMTiles) polygons + screen-space AA roads/runways/CAD buildings
+        let vec_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("VectorMapUniforms"),
+            contents: bytemuck::bytes_of(&VectorMapUniforms {
                 params: [0.0; 4],
-                bg_tint: [0.04, 0.09, 0.07, 1.0],
-                road_tint: [0.22, 0.85, 0.56, 1.0],
-                highway_tint: [0.95, 0.78, 0.32, 1.0],
-                water_tint: [0.02, 0.07, 0.11, 1.0],
+                water_col: [0.02, 0.08, 0.12, 0.92],
+                park_col: [0.04, 0.11, 0.07, 0.52],
+                apron_col: [0.08, 0.14, 0.12, 0.85],
+                building_col: [0.07, 0.15, 0.11, 0.82],
+                motorway_col: [0.92, 0.98, 0.45, 0.96],
+                primary_col: [0.35, 0.96, 0.62, 0.92],
+                secondary_col: [0.22, 0.78, 0.50, 0.84],
+                minor_col: [0.16, 0.56, 0.38, 0.64],
+                runway_col: [0.55, 0.96, 1.00, 0.96],
+                outline_col: [0.24, 0.78, 0.52, 0.48],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let street_texture =
-            make_rgba_tex("StreetTileTex", STREET_TEX_W as u32, STREET_TEX_H as u32);
-        let street_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("StreetTileSampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
+        let vec_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("VectorMapBGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
         });
-        let street_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("StreetTileBGL"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+        let vec_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("VectorMapBG"),
+            layout: &vec_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: vec_uniform_buf.as_entire_binding(),
+            }],
         });
-        let street_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("StreetTileBG"),
-            layout: &street_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: street_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(
-                        &street_texture.create_view(&wgpu::TextureViewDescriptor::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&street_sampler),
-                },
-            ],
-        });
-        let street_patch_vb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("StreetPatchVB"),
-            size: (STREET_PATCH_VERTS * std::mem::size_of::<StreetVertex>()) as u64,
+        let vec_poly_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VectorPolyVB"),
+            size: (MAX_VEC_POLY_VERTS * std::mem::size_of::<VecPolyVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut street_indices: Vec<u32> = Vec::with_capacity(STREET_PATCH_INDICES);
-        let stride = (STREET_PATCH_SUBDIV + 1) as u32;
-        for row in 0..STREET_PATCH_SUBDIV as u32 {
-            for col in 0..STREET_PATCH_SUBDIV as u32 {
-                let i0 = row * stride + col;
-                let i1 = i0 + 1;
-                let i2 = i0 + stride;
-                let i3 = i2 + 1;
-                street_indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
-            }
-        }
-        let street_patch_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("StreetPatchIB"),
-            contents: bytemuck::cast_slice(&street_indices),
-            usage: wgpu::BufferUsages::INDEX,
+        let vec_seg_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VectorSegVB"),
+            size: (MAX_VEC_SEG_INSTS * std::mem::size_of::<VecSegInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let street_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("StreetTileShader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/street_tiles.wgsl").into()),
+        let vec_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("VectorMapShader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/vector_map.wgsl").into()),
         });
-        let street_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("StreetTilePipelineLayout"),
-                bind_group_layouts: &[&uniform_bgl, &street_bgl],
-                push_constant_ranges: &[],
-            });
-        let street_vtx_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<StreetVertex>() as u64,
+        let vec_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("VectorMapPipelineLayout"),
+            bind_group_layouts: &[&uniform_bgl, &vec_bgl],
+            push_constant_ranges: &[],
+        });
+        let vec_poly_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<VecPolyVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -851,22 +802,22 @@ impl PlanetRenderer {
                 wgpu::VertexAttribute {
                     offset: 20,
                     shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x2,
+                    format: wgpu::VertexFormat::Uint32,
                 },
             ],
         };
-        let street_tile_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("StreetTilePipeline"),
-            layout: Some(&street_pipeline_layout),
+        let vec_poly_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("VectorPolyPipeline"),
+            layout: Some(&vec_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &street_shader,
-                entry_point: Some("vs_street"),
-                buffers: &[street_vtx_layout],
+                module: &vec_shader,
+                entry_point: Some("vs_vec_poly"),
+                buffers: &[vec_poly_layout],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &street_shader,
-                entry_point: Some("fs_street"),
+                module: &vec_shader,
+                entry_point: Some("fs_vec_poly"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: HDR_FORMAT,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -887,6 +838,81 @@ impl PlanetRenderer {
                 bias: wgpu::DepthBiasState {
                     constant: -1,
                     slope_scale: -1.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let vec_seg_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<VecSegInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 40,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Uint32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 44,
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Float32,
+                },
+            ],
+        };
+        let vec_seg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("VectorSegPipeline"),
+            layout: Some(&vec_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &vec_shader,
+                entry_point: Some("vs_vec_seg"),
+                buffers: &[vec_seg_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &vec_shader,
+                entry_point: Some("fs_vec_seg"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: -2,
+                    slope_scale: -1.5,
                     clamp: 0.0,
                 },
             }),
@@ -1113,15 +1139,16 @@ impl PlanetRenderer {
             uploaded_global_radar_version: 0,
             uploaded_local_radar_version: 0,
             uploaded_global_sat_version: 0,
-            street_uniform_buf,
-            street_texture,
-            street_bind_group,
-            street_patch_vb,
-            street_patch_ib,
-            street_patch_index_count: street_indices.len() as u32,
-            uploaded_street_version: 0,
+            vec_uniform_buf,
+            vec_bind_group,
+            vec_poly_vb,
+            vec_poly_count: 0,
+            vec_seg_vb,
+            vec_seg_count: 0,
+            uploaded_vector_version: 0,
             surface_pipeline,
-            street_tile_pipeline,
+            vec_poly_pipeline,
+            vec_seg_pipeline,
             atmosphere_pipeline,
             aurora_pipeline,
             weather_pipeline,
@@ -1349,116 +1376,118 @@ impl PlanetRenderer {
             self.uploaded_global_sat_version = telemetry.global_sat_weather.version;
         }
 
-        // Upload pixel-perfect zoomed-in Web Mercator 5x5 street & road patch + update 32x32 geodesic mesh
-        if telemetry.street_patch.version != self.uploaded_street_version
-            && telemetry.street_patch.valid
-            && telemetry.street_patch.rgba.len() == (STREET_TEX_W * STREET_TEX_H * 4)
-        {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.street_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &telemetry.street_patch.rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some((STREET_TEX_W * 4) as u32),
-                    rows_per_image: Some(STREET_TEX_H as u32),
-                },
-                wgpu::Extent3d {
-                    width: STREET_TEX_W as u32,
-                    height: STREET_TEX_H as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let sp = &telemetry.street_patch;
-            let mut verts = Vec::with_capacity(STREET_PATCH_VERTS);
-            for row in 0..=STREET_PATCH_SUBDIV {
-                let tv = row as f64 / STREET_PATCH_SUBDIV as f64;
-                // Linearly step in Web Mercator Y so vertices match tile lines cleanly at high latitude too
-                let y_tile = sp.y0 as f64 + tv * STREET_GRID_N as f64;
-                let lat = crate::feeds::streets::tile_y_to_lat(y_tile, sp.zoom);
-                for col in 0..=STREET_PATCH_SUBDIV {
-                    let tu = col as f64 / STREET_PATCH_SUBDIV as f64;
-                    let lon = sp.min_lon + tu * (sp.max_lon - sp.min_lon);
-                    let pos_g = geodetic_to_world_vec3(lat, lon, 3_350.0);
-                    let pos_f = geodetic_to_flat_vec2(lat, lon);
-                    verts.push(StreetVertex {
-                        pos_globe: pos_g.to_array(),
-                        pos_flat: pos_f.to_array(),
-                        lon_lat: [lon as f32, lat as f32],
-                    });
-                }
+        // Zero-copy upload of Native GPU Vector Map (MVT / PMTiles) geometry when scene updates
+        if telemetry.vector_scene.version != self.uploaded_vector_version && telemetry.vector_scene.valid {
+            let pcount = telemetry.vector_scene.poly_verts.len().min(MAX_VEC_POLY_VERTS);
+            if pcount > 0 {
+                queue.write_buffer(
+                    &self.vec_poly_vb,
+                    0,
+                    bytemuck::cast_slice(&telemetry.vector_scene.poly_verts[..pcount]),
+                );
             }
-            queue.write_buffer(&self.street_patch_vb, 0, bytemuck::cast_slice(&verts));
-            self.uploaded_street_version = sp.version;
+            self.vec_poly_count = pcount as u32;
+
+            let scount = telemetry.vector_scene.road_segs.len().min(MAX_VEC_SEG_INSTS);
+            if scount > 0 {
+                queue.write_buffer(
+                    &self.vec_seg_vb,
+                    0,
+                    bytemuck::cast_slice(&telemetry.vector_scene.road_segs[..scount]),
+                );
+            }
+            self.vec_seg_count = scount as u32;
+            self.uploaded_vector_version = telemetry.vector_scene.version;
         }
 
         let alt_km_wx = camera.altitude_km();
-        let street_opacity = if config.layers.street_detail && telemetry.street_patch.valid {
-            ((1_350.0 - alt_km_wx) / 550.0).clamp(0.0, 1.0) as f32 * 0.94
+        let vec_opacity = if config.layers.street_detail && telemetry.vector_scene.valid {
+            ((1_350.0 - alt_km_wx) / 480.0).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
-        let (st_bg, st_road, st_hwy, st_water) = match config.theme {
-            crate::config::StyleTheme::MctlGreen => (
-                [0.025, 0.068, 0.048, 1.0],
-                [0.24, 0.88, 0.56, 1.0],
-                [0.86, 0.96, 0.42, 1.0],
-                [0.012, 0.042, 0.052, 1.0],
-            ),
-            crate::config::StyleTheme::MctlAmber => (
-                [0.068, 0.046, 0.020, 1.0],
-                [0.92, 0.66, 0.24, 1.0],
-                [1.00, 0.86, 0.42, 1.0],
-                [0.036, 0.028, 0.018, 1.0],
-            ),
-            crate::config::StyleTheme::Matrix => (
-                [0.012, 0.045, 0.022, 1.0],
-                [0.14, 0.95, 0.36, 1.0],
-                [0.64, 1.00, 0.56, 1.0],
-                [0.008, 0.024, 0.016, 1.0],
-            ),
-            crate::config::StyleTheme::CrispModern => (
-                [0.055, 0.082, 0.125, 1.0],
-                [0.44, 0.66, 0.88, 1.0],
-                [0.98, 0.72, 0.34, 1.0],
-                [0.028, 0.052, 0.095, 1.0],
-            ),
-            crate::config::StyleTheme::UltraOrbital => (
-                [0.040, 0.068, 0.115, 1.0],
-                [0.34, 0.82, 0.96, 1.0],
-                [0.98, 0.76, 0.38, 1.0],
-                [0.018, 0.042, 0.085, 1.0],
-            ),
-            crate::config::StyleTheme::NostromoBlueprint => (
-                [0.052, 0.060, 0.048, 1.0],
-                [0.72, 0.82, 0.58, 1.0],
-                [0.95, 0.72, 0.30, 1.0],
-                [0.026, 0.035, 0.034, 1.0],
-            ),
+        let px_scale = ((18.0 / alt_km_wx.max(1.8)).powf(0.28)).clamp(0.75, 1.45) as f32;
+        let vec_uniforms = match config.theme {
+            crate::config::StyleTheme::MctlGreen => VectorMapUniforms {
+                params: [vec_opacity, 0.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                water_col: [0.012, 0.052, 0.068, 0.92],
+                park_col: [0.030, 0.095, 0.060, 0.45],
+                apron_col: [0.065, 0.145, 0.115, 0.85],
+                building_col: [0.052, 0.125, 0.092, 0.80],
+                motorway_col: [0.92, 0.98, 0.44, 0.96],
+                primary_col: [0.36, 0.96, 0.64, 0.92],
+                secondary_col: [0.22, 0.76, 0.48, 0.82],
+                minor_col: [0.16, 0.56, 0.36, 0.60],
+                runway_col: [0.52, 0.98, 0.95, 0.98],
+                outline_col: [0.24, 0.82, 0.54, 0.52],
+            },
+            crate::config::StyleTheme::MctlAmber => VectorMapUniforms {
+                params: [vec_opacity, 1.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                water_col: [0.032, 0.028, 0.020, 0.92],
+                park_col: [0.088, 0.062, 0.025, 0.42],
+                apron_col: [0.135, 0.095, 0.042, 0.84],
+                building_col: [0.115, 0.078, 0.034, 0.78],
+                motorway_col: [1.00, 0.88, 0.44, 0.96],
+                primary_col: [0.96, 0.68, 0.24, 0.92],
+                secondary_col: [0.76, 0.50, 0.18, 0.82],
+                minor_col: [0.54, 0.36, 0.14, 0.58],
+                runway_col: [1.00, 0.92, 0.64, 0.98],
+                outline_col: [0.85, 0.58, 0.22, 0.48],
+            },
+            crate::config::StyleTheme::Matrix => VectorMapUniforms {
+                params: [vec_opacity, 2.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                water_col: [0.008, 0.032, 0.020, 0.92],
+                park_col: [0.018, 0.078, 0.036, 0.40],
+                apron_col: [0.035, 0.115, 0.055, 0.82],
+                building_col: [0.024, 0.095, 0.045, 0.78],
+                motorway_col: [0.68, 1.00, 0.62, 0.96],
+                primary_col: [0.20, 0.96, 0.42, 0.92],
+                secondary_col: [0.14, 0.74, 0.32, 0.80],
+                minor_col: [0.10, 0.52, 0.24, 0.58],
+                runway_col: [0.76, 1.00, 0.82, 0.98],
+                outline_col: [0.18, 0.86, 0.40, 0.50],
+            },
+            crate::config::StyleTheme::CrispModern => VectorMapUniforms {
+                params: [vec_opacity, 3.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                water_col: [0.035, 0.078, 0.142, 0.94],
+                park_col: [0.048, 0.105, 0.095, 0.46],
+                apron_col: [0.105, 0.145, 0.205, 0.86],
+                building_col: [0.088, 0.130, 0.192, 0.84],
+                motorway_col: [0.98, 0.76, 0.36, 0.96],
+                primary_col: [0.58, 0.82, 0.98, 0.92],
+                secondary_col: [0.38, 0.60, 0.82, 0.82],
+                minor_col: [0.28, 0.44, 0.62, 0.60],
+                runway_col: [0.72, 0.94, 1.00, 0.98],
+                outline_col: [0.38, 0.62, 0.86, 0.48],
+            },
+            crate::config::StyleTheme::UltraOrbital => VectorMapUniforms {
+                params: [vec_opacity, 4.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                water_col: [0.022, 0.058, 0.125, 0.94],
+                park_col: [0.038, 0.092, 0.088, 0.44],
+                apron_col: [0.082, 0.135, 0.200, 0.85],
+                building_col: [0.068, 0.118, 0.182, 0.82],
+                motorway_col: [1.00, 0.80, 0.40, 0.96],
+                primary_col: [0.42, 0.88, 0.98, 0.92],
+                secondary_col: [0.28, 0.66, 0.86, 0.82],
+                minor_col: [0.22, 0.48, 0.68, 0.60],
+                runway_col: [0.68, 0.96, 1.00, 0.98],
+                outline_col: [0.32, 0.72, 0.92, 0.50],
+            },
+            crate::config::StyleTheme::NostromoBlueprint => VectorMapUniforms {
+                params: [vec_opacity, 5.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+                water_col: [0.028, 0.042, 0.044, 0.92],
+                park_col: [0.055, 0.072, 0.050, 0.42],
+                apron_col: [0.095, 0.112, 0.082, 0.84],
+                building_col: [0.082, 0.098, 0.072, 0.80],
+                motorway_col: [0.96, 0.76, 0.34, 0.96],
+                primary_col: [0.78, 0.88, 0.64, 0.92],
+                secondary_col: [0.56, 0.68, 0.48, 0.82],
+                minor_col: [0.42, 0.52, 0.38, 0.58],
+                runway_col: [0.94, 0.96, 0.82, 0.98],
+                outline_col: [0.64, 0.74, 0.52, 0.48],
+            },
         };
-        let street_uniforms = StreetUniforms {
-            tile_grid: [
-                telemetry.street_patch.x0 as f32,
-                telemetry.street_patch.y0 as f32,
-                (1u64 << telemetry.street_patch.zoom) as f32,
-                STREET_GRID_N as f32,
-            ],
-            params: [
-                street_opacity,
-                config.theme as u8 as f32,
-                camera.morph,
-                if telemetry.street_patch.valid { 1.0 } else { 0.0 },
-            ],
-            bg_tint: st_bg,
-            road_tint: st_road,
-            highway_tint: st_hwy,
-            water_tint: st_water,
-        };
-        queue.write_buffer(&self.street_uniform_buf, 0, bytemuck::bytes_of(&street_uniforms));
+        queue.write_buffer(&self.vec_uniform_buf, 0, bytemuck::bytes_of(&vec_uniforms));
 
         let local_blend = if telemetry.local_radar.valid {
             ((3_100.0 - alt_km_wx) / 1_000.0).clamp(0.0, 1.0) as f32
@@ -2788,13 +2817,20 @@ impl PlanetRenderer {
                 rpass.draw_indexed(0..self.land_index_count, 0, 0..1);
             }
 
-            // 1b. Pixel-Perfect Zoomed-In Web Mercator Streets, Roads & Buildings Patch
-            if config.layers.street_detail && self.uploaded_street_version > 0 {
-                rpass.set_pipeline(&self.street_tile_pipeline);
-                rpass.set_bind_group(1, &self.street_bind_group, &[]);
-                rpass.set_vertex_buffer(0, self.street_patch_vb.slice(..));
-                rpass.set_index_buffer(self.street_patch_ib.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..self.street_patch_index_count, 0, 0..1);
+            // 1b. Native GPU Vector Map (MVT / PMTiles): Triangulated Polygons + Screen-Space AA Roads & CAD Buildings
+            if config.layers.street_detail && self.uploaded_vector_version > 0 {
+                if self.vec_poly_count > 0 {
+                    rpass.set_pipeline(&self.vec_poly_pipeline);
+                    rpass.set_bind_group(1, &self.vec_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, self.vec_poly_vb.slice(..));
+                    rpass.draw(0..self.vec_poly_count, 0..1);
+                }
+                if self.vec_seg_count > 0 {
+                    rpass.set_pipeline(&self.vec_seg_pipeline);
+                    rpass.set_bind_group(1, &self.vec_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, self.vec_seg_vb.slice(..));
+                    rpass.draw(0..6, 0..self.vec_seg_count);
+                }
             }
 
             // 2. Live NOAA OVATION Aurora Borealis & Australis 5-layer volumetric curtain shell

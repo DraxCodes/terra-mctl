@@ -822,8 +822,65 @@ fn draw_screen_callouts(
                 );
             }
         }
-        // Live OSM/Photon Street & Neighborhood Labels when Street Detail enabled (< 250 km)
-        if config.layers.street_detail && alt_km < 250.0 {
+        // Native GPU Vector Map Typography (Highway Shields, Airports, Neighborhoods & Street Names — zero raster blur!)
+        if config.layers.street_detail && alt_km < 900.0 && telemetry.vector_scene.valid {
+            use crate::feeds::vector_tiles::VectorLabelKind;
+            for lbl in &telemetry.vector_scene.labels {
+                if lbl.kind == VectorLabelKind::StreetName && alt_km > 18.0 {
+                    continue;
+                }
+                let g = geodetic_to_world_vec3(lbl.lat_deg, lbl.lon_deg, 3_600.0);
+                let f = geodetic_to_flat_vec2(lbl.lat_deg, lbl.lon_deg);
+                let Some(center) = project_pt(g, f) else { continue };
+                match lbl.kind {
+                    VectorLabelKind::HighwayShield => {
+                        let gal = painter.layout_no_wrap(
+                            lbl.text.clone(),
+                            FontId::monospace(8.5_f32),
+                            pal.accent_bright,
+                        );
+                        let pad = Vec2::new(4.5_f32, 1.5_f32);
+                        let rect = Rect::from_center_size(center, gal.size() + pad * 2.0_f32);
+                        if !bounds.contains_rect(rect)
+                            || placed_labels.iter().any(|r| r.expand(6.0_f32).intersects(rect))
+                        {
+                            continue;
+                        }
+                        placed_labels.push(rect);
+                        let border_col = if lbl.text.starts_with('M') || lbl.text.starts_with("I-") {
+                            pal.warn
+                        } else {
+                            pal.accent
+                        };
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 230),
+                        );
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(2),
+                            Stroke::new(1.0_f32, border_col),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(rect.min + pad, gal, pal.accent_bright);
+                    }
+                    VectorLabelKind::Aerodrome => {
+                        draw_map_label(g, f, &lbl.text.to_ascii_uppercase(), 9.2_f32, pal.info, true);
+                    }
+                    VectorLabelKind::Place => {
+                        let sz = if lbl.priority <= 2 { 10.0_f32 } else { 8.8_f32 };
+                        let col = if lbl.priority <= 2 { pal.text } else { street_col };
+                        draw_map_label(g, f, &lbl.text.to_ascii_uppercase(), sz, col, false);
+                    }
+                    VectorLabelKind::StreetName => {
+                        draw_map_label(g, f, &lbl.text, 8.2_f32, pal.text_dim, true);
+                    }
+                }
+            }
+        }
+        // Fallback Photon Street Labels if vector scene has not loaded yet
+        if config.layers.street_detail && alt_km < 250.0 && !telemetry.vector_scene.valid {
             for st in &telemetry.street_labels {
                 let g = geodetic_to_world_vec3(st.lat_deg, st.lon_deg, 1_000.0);
                 let f = geodetic_to_flat_vec2(st.lat_deg, st.lon_deg);
