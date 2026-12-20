@@ -874,6 +874,7 @@ fn is_active_gen(gen_arc: &AtomicU64, my_gen: u64) -> bool {
     gen_arc.load(Ordering::Relaxed) == my_gen
 }
 
+#[allow(dead_code)]
 fn shared_health(state: &SharedTelemetry) -> health::SharedHealthRegistry {
     state
         .lock()
@@ -4557,12 +4558,12 @@ fn wasm_spawn_ws<F>(
             return;
         }
         let scheduled = Rc::new(Cell::new(false));
-        let schedule_reconnect = |next_backoff: u32,
-                                  scheduled: Rc<Cell<bool>>,
-                                  url: String,
-                                  subscribe_msg: String,
-                                  gen_arc: Arc<AtomicU64>,
-                                  on_text: Rc<F>| {
+        let schedule_reconnect = move |next_backoff: u32,
+                                       scheduled: Rc<Cell<bool>>,
+                                       url: String,
+                                       subscribe_msg: String,
+                                       gen_arc: Arc<AtomicU64>,
+                                       on_text: Rc<F>| {
             if scheduled.replace(true) || !is_active_gen(&gen_arc, my_gen) {
                 return;
             }
@@ -5075,64 +5076,23 @@ pub fn request_aircraft_enrichment(
                         }
                     }
                 }
-                base_enr.route_callsign = cs_norm.clone();
+                base_enr.route_callsign = cs_norm;
                 base_enr.route_fetched_unix = Utc::now().timestamp();
             }
 
-            // Secondary free route fallback via adsb.lol /api/0/routeset (if still unresolved)
-            if cs_norm.len() >= 3 && base_enr.origin_icao.is_empty() {
-                let routeset_url = match relay_url.as_deref().filter(|s| !s.trim().is_empty()) {
-                    Some(rb) => format!("{}/api/aviation/routeset", rb.trim_end_matches('/')),
-                    None => aircraft::adsblol_routeset_url().to_string(),
-                };
-                let payload = serde_json::json!({
-                    "planes": [{ "callsign": cs_norm, "lat": 0.0, "lng": 0.0 }]
-                });
-                if let Ok(resp) = client
-                    .post(&routeset_url)
-                    .json(&payload)
-                    .timeout(std::time::Duration::from_secs(6))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(body) = resp.text().await {
-                            if let Some((orig, dest, route_str)) =
-                                aircraft::parse_adsblol_routeset_response(&body, &cs_norm)
-                            {
-                                base_enr.origin_icao = orig;
-                                base_enr.dest_icao = dest;
-                                base_enr.route_str = route_str;
-                                base_enr.route_callsign = cs_norm.clone();
-                                base_enr.route_fetched_unix = Utc::now().timestamp();
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Free Planespotters.net airframe photo attribution & link (non-blocking best-effort)
+            // Free Planespotters.net airframe photo attribution & link via WASM fetch (best-effort)
             if base_enr.photo_url.is_empty() {
                 let photo_url = match relay_url.as_deref().filter(|s| !s.trim().is_empty()) {
                     Some(rb) => format!("{}/api/aviation/photo/{}", rb.trim_end_matches('/'), key.to_ascii_lowercase()),
                     None => aircraft::planespotters_photo_url(&key),
                 };
-                if let Ok(resp) = client
-                    .get(&photo_url)
-                    .timeout(std::time::Duration::from_secs(5))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(body) = resp.text().await {
-                            if let Some((thumb, credit, link)) =
-                                aircraft::parse_planespotters_photo_response(&body)
-                            {
-                                base_enr.photo_url = thumb;
-                                base_enr.photo_credit = credit;
-                                base_enr.photo_link = link;
-                            }
-                        }
+                if let Ok(body) = wasm_fetch_text(&photo_url, &[]).await {
+                    if let Some((thumb, credit, link)) =
+                        aircraft::parse_planespotters_photo_response(&body)
+                    {
+                        base_enr.photo_url = thumb;
+                        base_enr.photo_credit = credit;
+                        base_enr.photo_link = link;
                     }
                 }
             }
@@ -6283,6 +6243,7 @@ pub fn request_viewport_aircraft(
     );
     let now_utc = Utc::now();
     // Tighter radius & faster refresh when zoomed into airports/cockpit/chase view (< 80 km)!
+    #[allow(unused_variables)]
     let dist_nm: u32 = if alt_km < 80.0 { 80 } else { 250 };
     let ttl_secs = if alt_km < 80.0 {
         if relay_url.is_some() { 6 } else { 8 }

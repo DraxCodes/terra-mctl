@@ -21,9 +21,11 @@ use crate::camera::{CameraFrame, CameraViewMode, PlanetCamera};
 use crate::config::{AppConfig, MapStyle};
 use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::feeds::satellite_tiles::SAT_MIP_LEVELS;
 use crate::feeds::satellite_tiles::{
     generate_tile_mipmaps, SatAtlasAllocator, SatTileUniforms, SatelliteTileQueue,
-    SAT_ATLAS_LAYERS, SAT_MAX_UPLOADS_PER_FRAME, SAT_MIP_LEVELS, SAT_TILE_PX,
+    SAT_ATLAS_LAYERS, SAT_MAX_UPLOADS_PER_FRAME, SAT_TILE_PX,
 };
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
