@@ -227,6 +227,15 @@ pub fn resolve_target_wireframe(
             let hash: u8 = id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
             Some(get_wireframe(WireframeKind::AsteroidNeo(hash % 3)))
         }
+        SelectedTarget::Train(id) => {
+            let tr = telemetry.trains.iter().find(|t| &t.id == id)?;
+            let kind = match tr.category.code() {
+                0 => WireframeKind::TrainHighSpeed,
+                3 | 4 => WireframeKind::TrainCommuter,
+                _ => WireframeKind::TrainLocomotive,
+            };
+            Some(get_wireframe(kind))
+        }
         SelectedTarget::RadiationSensor(_) => Some(get_wireframe(WireframeKind::RadiationSensor)),
         SelectedTarget::FinancialHub(id) => {
             if let Some(h) = telemetry.financial_hubs.iter().find(|h| &h.id == id) {
@@ -1684,6 +1693,32 @@ fn dossier_header_info(
                 ("NEO", id.clone(), "TRACKED".into(), pal.warn)
             }
         }
+        SelectedTarget::Train(id) => {
+            if let Some(tr) = telemetry.trains.iter().find(|t| &t.id == id) {
+                let st = if tr.delay_secs.unwrap_or(0) >= 300 {
+                    format!("DELAY +{}m", tr.delay_secs.unwrap_or(0) / 60)
+                } else {
+                    "ON SCHEDULE".into()
+                };
+                let col = if tr.delay_secs.unwrap_or(0) >= 300 { pal.warn } else { pal.ok };
+                (
+                    "LIVE RAIL SERVICE",
+                    format!("{} · {} ({})", tr.number, tr.route_name, tr.country),
+                    st,
+                    col,
+                )
+            } else {
+                ("LIVE RAIL", id.clone(), "OFFLINE".into(), pal.text_dim)
+            }
+        }
+        SelectedTarget::RailStatus(id) => {
+            if let Some(rs) = telemetry.rail_statuses.iter().find(|r| &r.id == id) {
+                let col = if rs.severity <= 6 { pal.err } else if rs.severity < 10 { pal.warn } else { pal.ok };
+                ("RAIL LINE STATUS", rs.line_name.clone(), rs.status_desc.to_ascii_uppercase(), col)
+            } else {
+                ("RAIL LINE STATUS", id.clone(), "UNKNOWN".into(), pal.text_dim)
+            }
+        }
         _ => ("TARGET DOSSIER", format!("{sel:?}"), "ACTIVE".into(), pal.accent),
     }
 }
@@ -1834,6 +1869,39 @@ fn draw_dossier_specs_column(
                         dossier_kv(ui, "ORBITAL VELOCITY", &format!("{:.2} km/s", s.speed_kms), pal.text, pal);
                         dossier_kv(ui, "INCLINATION", &format!("{:.2}°", s.inclination_deg), pal.text, pal);
                         dossier_kv(ui, "PERIOD", &format!("{:.1} min", s.period_min), pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::Train(id) => {
+                    if let Some(tr) = telemetry.trains.iter().find(|t| &t.id == id) {
+                        let (lat, lon) = tr.current_position(now);
+                        dossier_kv(ui, "TRAIN / ROUTE", &format!("{} · {}", tr.number, tr.route_name), pal.accent_bright, pal);
+                        dossier_kv(ui, "OPERATOR", &format!("{} ({})", tr.operator, tr.country), pal.info, pal);
+                        dossier_kv(ui, "CATEGORY", tr.category.label(), pal.text, pal);
+                        dossier_kv(ui, "SPEED", &format!("{:.0} km/h", tr.speed_kmh), pal.ok, pal);
+                        dossier_kv(ui, "HEADING", &format!("{:03.0}°", tr.heading_deg), pal.text, pal);
+                        if let Some(d) = tr.delay_secs {
+                            let d_col = if d >= 300 { pal.warn } else { pal.ok };
+                            dossier_kv(ui, "SCHEDULE DELTA", &format!("{:+} min", d / 60), d_col, pal);
+                        }
+                        if let Some(ref dest) = tr.destination {
+                            dossier_kv(ui, "DESTINATION", dest, pal.text, pal);
+                        }
+                        if let Some(ref nxt) = tr.next_stop {
+                            dossier_kv(ui, "NEXT STOP", nxt, pal.info, pal);
+                        }
+                        dossier_kv(ui, "POSITION", &format!("{:.4}°, {:.4}°", lat, lon), pal.text_dim, pal);
+                        dossier_kv(ui, "ATTRIBUTION", &tr.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::RailStatus(id) => {
+                    if let Some(rs) = telemetry.rail_statuses.iter().find(|r| &r.id == id) {
+                        dossier_kv(ui, "LINE", &rs.line_name, pal.accent_bright, pal);
+                        dossier_kv(ui, "MODE", &rs.mode_name.to_ascii_uppercase(), pal.info, pal);
+                        dossier_kv(ui, "STATUS", &rs.status_desc, if rs.severity < 10 { pal.warn } else { pal.ok }, pal);
+                        if let Some(ref reason) = rs.reason {
+                            dossier_kv(ui, "REASON", reason, pal.text, pal);
+                        }
+                        dossier_kv(ui, "ATTRIBUTION", &rs.attribution, pal.text_dim, pal);
                     }
                 }
                 _ => {

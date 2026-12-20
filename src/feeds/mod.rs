@@ -19,6 +19,7 @@ pub mod ships;
 pub mod space_weather;
 pub mod streets;
 pub mod satellite_tiles;
+pub mod trains;
 pub mod vector_tiles;
 pub mod weather;
 
@@ -106,6 +107,8 @@ pub enum SelectedTarget {
     FinancialHub(String),
     Datacenter(String),
     NearEarthObject(String),
+    Train(String),
+    RailStatus(String),
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +193,11 @@ pub struct TelemetryState {
     pub ships: HashMap<u64, Ship>,
     pub ship_meta_cache: HashMap<u64, ShipStaticMeta>,
     pub ship_meta: FeedMeta,
+    // Global Rail & Transit (Phase 1)
+    pub trains: Vec<trains::Train>,
+    pub trains_meta: FeedMeta,
+    pub rail_statuses: Vec<trains::RailLineStatus>,
+    pub rail_status_meta: FeedMeta,
     // Ocean Science
     pub buoys: Vec<OceanBuoy>,
     pub buoy_meta: FeedMeta,
@@ -438,6 +446,10 @@ impl TelemetryState {
             ships: HashMap::new(),
             ship_meta_cache: HashMap::new(),
             ship_meta: FeedMeta::default(),
+            trains: Vec::new(),
+            trains_meta: FeedMeta::default(),
+            rail_statuses: Vec::new(),
+            rail_status_meta: FeedMeta::default(),
             buoys: Vec::new(),
             buoy_meta: FeedMeta::default(),
             argo_floats: Vec::new(),
@@ -3842,6 +3854,258 @@ async fn native_feed_supervisor(
         });
     }
 
+    // 14. Global Live Rail Collector (Digitraffic FI + Entur NO + MBTA US + Irish Rail + Amtrak + TfL London)
+    {
+        let client = client.clone();
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let health_reg = Arc::clone(&health_reg);
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            let mut cycle: u64 = 0;
+            while is_active_gen(&gen_arc, my_gen) {
+                let now = Utc::now();
+                let mut used_relay = false;
+                if let Some(ref rbase) = relay {
+                    let url = format!("{}/api/trains/global", rbase.trim_end_matches('/'));
+                    let t0 = std::time::Instant::now();
+                    match client.get(&url).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let tag = response_cache_tag(&resp);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(text) = resp.text().await {
+                                if let Ok(bundle) = serde_json::from_str::<trains::RelayTrainsBundle>(&text) {
+                                    let t_cnt = bundle.trains.len();
+                                    let s_cnt = bundle.line_statuses.len();
+                                    if let Ok(mut g) = state.lock() {
+                                        let mut next_trains = bundle.trains;
+                                        trains::infer_headings_from_previous(&g.trains, &mut next_trains);
+                                        g.trains = next_trains;
+                                        g.trains_meta.mark_live(bundle.source.clone());
+                                        if !bundle.line_statuses.is_empty() {
+                                            g.rail_statuses = bundle.line_statuses;
+                                            g.rail_status_meta.mark_live("TfL-RELAY");
+                                        }
+                                        g.ticker_dirty = true;
+                                    }
+                                    health::record_ok_shared(&health_reg, "trains.global", t_cnt, health::TransportKind::Relay, Some(lat), Some(200), &tag);
+                                    health::record_ok_shared(&health_reg, "trains.tfl", s_cnt, health::TransportKind::Relay, Some(lat), Some(200), &tag);
+                                    used_relay = true;
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            let msg = format!("Relay /api/trains/global HTTP {code}");
+                            health::record_error_shared(&health_reg, "trains.global", Some(code), &msg, health::TransportKind::Relay, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("Relay /api/trains/global: {e}");
+                            health::record_error_shared(&health_reg, "trains.global", None, &msg, health::TransportKind::Relay, true);
+                        }
+                    }
+                }
+
+                if !used_relay {
+                    let mut combined: Vec<trains::Train> = Vec::new();
+                    let mut sources: Vec<&'static str> = Vec::new();
+
+                    // 1. Digitraffic Finland (CC BY 4.0)
+                    let t0 = std::time::Instant::now();
+                    match client
+                        .get("https://rata.digitraffic.fi/api/v1/train-locations/latest/")
+                        .header("Digitraffic-User", "terra-mctl/0.3")
+                        .header("Accept", "application/json, application/geo+json")
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => {
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = trains::parse_digitraffic_trains(&txt, now);
+                                health::record_ok_shared(&health_reg, "trains.digitraffic", pts.len(), health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                                if !pts.is_empty() {
+                                    sources.push("FI");
+                                    combined.extend(pts);
+                                }
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("Digitraffic HTTP {code}");
+                            health::record_error_shared(&health_reg, "trains.digitraffic", Some(code), &msg, health::TransportKind::Direct, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("Digitraffic: {e}");
+                            health::record_error_shared(&health_reg, "trains.digitraffic", None, &msg, health::TransportKind::Direct, true);
+                        }
+                    }
+
+                    // 2. Entur Norway SIRI-VM (VYG + GOA + SJN)
+                    let t0 = std::time::Instant::now();
+                    let mut no_cnt = 0usize;
+                    let mut no_err: Option<(Option<u16>, String)> = None;
+                    for ds in ["VYG", "GOA", "SJN"] {
+                        let u = format!("https://api.entur.io/realtime/v1/rest/vm?datasetId={ds}");
+                        match client.get(&u).header("ET-Client-Name", "terra-mctl-observatory").send().await {
+                            Ok(r) if r.status().is_success() => {
+                                if let Ok(txt) = r.text().await {
+                                    let pts = trains::parse_entur_siri_vm(&txt, now);
+                                    no_cnt += pts.len();
+                                    combined.extend(pts);
+                                }
+                            }
+                            Ok(r) => no_err = Some((Some(r.status().as_u16()), format!("Entur {ds} HTTP {}", r.status().as_u16()))),
+                            Err(e) => no_err = Some((None, format!("Entur {ds}: {e}"))),
+                        }
+                    }
+                    let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    if no_cnt > 0 || no_err.is_none() {
+                        health::record_ok_shared(&health_reg, "trains.entur", no_cnt, health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                        if no_cnt > 0 { sources.push("NO"); }
+                    } else if let Some((code, msg)) = no_err {
+                        health::record_error_shared(&health_reg, "trains.entur", code, &msg, health::TransportKind::Direct, true);
+                    }
+
+                    // 3. Boston MBTA GTFS-RT Rail
+                    let t0 = std::time::Instant::now();
+                    match client.get("https://cdn.mbta.com/realtime/VehiclePositions.json").send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = trains::parse_mbta_rail(&txt, now);
+                                health::record_ok_shared(&health_reg, "trains.mbta", pts.len(), health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                                if !pts.is_empty() {
+                                    sources.push("MBTA");
+                                    combined.extend(pts);
+                                }
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("MBTA HTTP {code}");
+                            health::record_error_shared(&health_reg, "trains.mbta", Some(code), &msg, health::TransportKind::Direct, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("MBTA: {e}");
+                            health::record_error_shared(&health_reg, "trains.mbta", None, &msg, health::TransportKind::Direct, true);
+                        }
+                    }
+
+                    // 4. Irish Rail (Iarnród Éireann)
+                    let t0 = std::time::Instant::now();
+                    match client.get("https://api.irishrail.ie/realtime/realtime.asmx/getCurrentTrainsXML").send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = trains::parse_irish_rail_xml(&txt, now);
+                                health::record_ok_shared(&health_reg, "trains.irishrail", pts.len(), health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                                if !pts.is_empty() {
+                                    sources.push("IE");
+                                    combined.extend(pts);
+                                }
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("IrishRail HTTP {code}");
+                            health::record_error_shared(&health_reg, "trains.irishrail", Some(code), &msg, health::TransportKind::Direct, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("IrishRail: {e}");
+                            health::record_error_shared(&health_reg, "trains.irishrail", None, &msg, health::TransportKind::Direct, true);
+                        }
+                    }
+
+                    // 5. Amtrak & VIA Rail (Amtraker v3 — every 2nd cycle = 60s polite cadence)
+                    if cycle % 2 == 0 {
+                        let t0 = std::time::Instant::now();
+                        match client.get("https://api-v3.amtraker.com/v3/trains").send().await {
+                            Ok(r) if r.status().is_success() => {
+                                let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                if let Ok(txt) = r.text().await {
+                                    let pts = trains::parse_amtraker_trains(&txt, now);
+                                    health::record_ok_shared(&health_reg, "trains.amtrak", pts.len(), health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                                    if !pts.is_empty() {
+                                        sources.push("AMTRAK");
+                                        combined.extend(pts);
+                                    }
+                                }
+                            }
+                            Ok(r) => {
+                                let code = r.status().as_u16();
+                                let msg = format!("Amtraker HTTP {code}");
+                                health::record_error_shared(&health_reg, "trains.amtrak", Some(code), &msg, health::TransportKind::Direct, true);
+                            }
+                            Err(e) => {
+                                let msg = format!("Amtraker: {e}");
+                                health::record_error_shared(&health_reg, "trains.amtrak", None, &msg, health::TransportKind::Direct, true);
+                            }
+                        }
+                    } else if let Ok(g) = state.lock() {
+                        // Preserve recent Amtrak/VIA trains between 60s polls
+                        for t in &g.trains {
+                            if t.id.starts_with("us-amtrak:") || t.id.starts_with("ca-via:") {
+                                combined.push(t.clone());
+                            }
+                        }
+                    }
+
+                    // 6. TfL London Rail/Tube Line Status (every 2nd cycle = 60s)
+                    if cycle % 2 == 0 {
+                        let t0 = std::time::Instant::now();
+                        match client.get("https://api.tfl.gov.uk/Line/Mode/tube,elizabeth-line,overground,dlr,national-rail/Status").send().await {
+                            Ok(r) if r.status().is_success() => {
+                                let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                if let Ok(txt) = r.text().await {
+                                    let statuses = trains::parse_tfl_line_status(&txt, now);
+                                    let sc = statuses.len();
+                                    if let Ok(mut g) = state.lock() {
+                                        g.rail_statuses = statuses;
+                                        g.rail_status_meta.mark_live("TfL-OPEN-DATA");
+                                    }
+                                    health::record_ok_shared(&health_reg, "trains.tfl", sc, health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                                }
+                            }
+                            Ok(r) => {
+                                let code = r.status().as_u16();
+                                let msg = format!("TfL HTTP {code}");
+                                if let Ok(mut g) = state.lock() { g.rail_status_meta.mark_http_error(code, "TfL"); }
+                                health::record_error_shared(&health_reg, "trains.tfl", Some(code), &msg, health::TransportKind::Direct, true);
+                            }
+                            Err(e) => {
+                                let msg = format!("TfL: {e}");
+                                if let Ok(mut g) = state.lock() { g.rail_status_meta.mark_net_error(&msg); }
+                                health::record_error_shared(&health_reg, "trains.tfl", None, &msg, health::TransportKind::Direct, true);
+                            }
+                        }
+                    }
+
+                    if !combined.is_empty() {
+                        let src_lbl = if sources.is_empty() {
+                            "GLOBAL-RAIL".to_string()
+                        } else {
+                            format!("RAIL:{}", sources.join("+"))
+                        };
+                        let cnt = combined.len();
+                        if let Ok(mut g) = state.lock() {
+                            trains::infer_headings_from_previous(&g.trains, &mut combined);
+                            g.trains = combined;
+                            g.trains_meta.mark_live(src_lbl);
+                            g.ticker_dirty = true;
+                        }
+                        health::record_ok_shared(&health_reg, "trains.global", cnt, health::TransportKind::Direct, None, Some(200), "DIRECT");
+                    } else if let Ok(mut g) = state.lock() {
+                        g.trains_meta.mark_net_error("No live rail providers responded");
+                    }
+                }
+
+                cycle = cycle.wrapping_add(1);
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+    }
+
     // Keep tokio runtime alive until superseded by a newer feed generation
     while is_active_gen(&gen_arc, my_gen) {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -4411,6 +4675,55 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                     }
                 }
                 gloo_timers::future::TimeoutFuture::new(900_000).await;
+            }
+        });
+    }
+
+    // 5b. WASM Global Live Rail (via terra-relay /api/trains/global + CORS-friendly TfL/MBTA fallback)
+    {
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            while is_active_gen(&gen_arc, my_gen) {
+                let now = Utc::now();
+                if let Some(ref rbase) = relay {
+                    let url = format!("{}/api/trains/global", rbase.trim_end_matches('/'));
+                    if let Ok(txt) = wasm_fetch_text(&url, &[]).await {
+                        if let Ok(bundle) = serde_json::from_str::<trains::RelayTrainsBundle>(&txt) {
+                            if let Ok(mut g) = state.lock() {
+                                let mut next = bundle.trains;
+                                trains::infer_headings_from_previous(&g.trains, &mut next);
+                                g.trains = next;
+                                g.trains_meta.mark_live(bundle.source);
+                                if !bundle.line_statuses.is_empty() {
+                                    g.rail_statuses = bundle.line_statuses;
+                                    g.rail_status_meta.mark_live("TfL-RELAY");
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if let Ok(txt) = wasm_fetch_text("https://cdn.mbta.com/realtime/VehiclePositions.json", &[]).await {
+                        let pts = trains::parse_mbta_rail(&txt, now);
+                        if !pts.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                g.trains = pts;
+                                g.trains_meta.mark_live("MBTA-RAIL");
+                            }
+                        }
+                    }
+                    if let Ok(txt) = wasm_fetch_text("https://api.tfl.gov.uk/Line/Mode/tube,elizabeth-line,overground,dlr,national-rail/Status", &[]).await {
+                        let st = trains::parse_tfl_line_status(&txt, now);
+                        if !st.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                g.rail_statuses = st;
+                                g.rail_status_meta.mark_live("TfL-OPEN-DATA");
+                            }
+                        }
+                    }
+                }
+                gloo_timers::future::TimeoutFuture::new(30_000).await;
             }
         });
     }

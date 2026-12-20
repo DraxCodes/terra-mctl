@@ -310,6 +310,8 @@ pub struct PlanetRenderer {
     shipping_count: u32,
     cable_vb: wgpu::Buffer,
     cable_count: u32,
+    railway_vb: wgpu::Buffer,
+    railway_count: u32,
 
     // Dynamic per-frame GPU buffers (orbits + DSN beams + NWS warning polygons + instanced entities + curved wind ribbons)
     dynamic_line_vb: wgpu::Buffer,
@@ -551,6 +553,7 @@ impl PlanetRenderer {
         let graticule_vb = create_vertex_buf(device, "GraticuleVB", &geo.graticule_vertices);
         let shipping_vb = create_vertex_buf(device, "ShippingVB", &geo.shipping_lane_vertices);
         let cable_vb = create_vertex_buf(device, "CableVB", &geo.cable_vertices);
+        let railway_vb = create_vertex_buf(device, "RailwayVB", &geo.railway_vertices);
 
         let dynamic_line_vb = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("DynamicLineVB"),
@@ -1166,6 +1169,8 @@ impl PlanetRenderer {
             shipping_count: geo.shipping_lane_vertices.len() as u32,
             cable_vb,
             cable_count: geo.cable_vertices.len() as u32,
+            railway_vb,
+            railway_count: geo.railway_vertices.len() as u32,
             dynamic_line_vb,
             dynamic_line_count: 0,
             entity_vb,
@@ -1710,7 +1715,8 @@ impl PlanetRenderer {
             0.0
         };
         self.draw_buildings_3d = bldg_3d_alpha > 0.01;
-        let building_params = [bldg_3d_alpha, if is_hybrid { 1.0 } else { 0.0 }, 0.0, 0.0];
+        let rail_alpha = if config.layers.railways { 1.0_f32 } else { 0.0_f32 };
+        let building_params = [bldg_3d_alpha, if is_hybrid { 1.0 } else { 0.0 }, rail_alpha, 0.0];
 
         // Calibrated LINEAR HDR cartographic palettes (strictly below the Y > 0.58 bloom threshold so
         // roads & street grids are refined, hierarchical, and NEVER blinding white!).
@@ -3264,6 +3270,40 @@ impl PlanetRenderer {
             );
         }
 
+        // 2l-b. Live Trains & Rail Line Status (Phase 1)
+        if config.layers.trains {
+            let train_sz = (6.8_f32 + (1.0_f32 - zoom) * 2.6_f32).clamp(5.8_f32, 10.5_f32);
+            for tr in &telemetry.trains {
+                let (lat, lon) = tr.current_position(now);
+                let pg = geodetic_to_world_vec3(lat, lon, 4_250.0);
+                let pf = geodetic_to_flat_vec2(lat, lon);
+                let heading_rad = camera.project_heading_rad(lat, lon, tr.heading_deg as f64, pg, pf);
+                let delay_frac = if tr.delay_secs.unwrap_or(0) >= 300 { 0.5 } else { 0.0 };
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: heading_rad,
+                    size_px: train_sz,
+                    kind: 35,
+                    param1: tr.category.code() as f32 + delay_frac,
+                });
+            }
+            for rs in &telemetry.rail_statuses {
+                if rs.severity < 10 {
+                    let pg = geodetic_to_world_vec3(rs.lat_deg, rs.lon_deg, 4_450.0);
+                    let pf = geodetic_to_flat_vec2(rs.lat_deg, rs.lon_deg);
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: pg.to_array(),
+                        pos_flat: pf.to_array(),
+                        param0: 0.0,
+                        size_px: 8.5,
+                        kind: 37,
+                        param1: if rs.severity <= 6 { 0.9 } else { 0.3 },
+                    });
+                }
+            }
+        }
+
         // 2m. Selected target corner brackets (always drawn on top — suppressed for active Cockpit/Chase plane!)
         if let Some(sel) = &telemetry.selected {
             let hide_followed = matches!(
@@ -3436,6 +3476,10 @@ impl PlanetRenderer {
             if config.layers.submarine_cables && self.cable_count > 0 {
                 rpass.set_vertex_buffer(0, self.cable_vb.slice(..));
                 rpass.draw(0..self.cable_count, 0..1);
+            }
+            if config.layers.railways && self.railway_count > 0 {
+                rpass.set_vertex_buffer(0, self.railway_vb.slice(..));
+                rpass.draw(0..self.railway_count, 0..1);
             }
             if self.dynamic_line_count > 0 {
                 rpass.set_vertex_buffer(0, self.dynamic_line_vb.slice(..));
@@ -3764,6 +3808,21 @@ pub fn resolve_selected_pos(
                 (
                     geodetic_to_world_vec3(n.lat_deg, n.lon_deg, 1_650_000.0),
                     geodetic_to_flat_vec2(n.lat_deg, n.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::Train(id) => telemetry.trains.iter().find(|t| t.id == *id).map(|t| {
+            let (lat, lon) = t.current_position(now);
+            (
+                geodetic_to_world_vec3(lat, lon, 4_250.0),
+                geodetic_to_flat_vec2(lat, lon),
+            )
+        }),
+        SelectedTarget::RailStatus(id) => {
+            telemetry.rail_statuses.iter().find(|r| r.id == *id).map(|r| {
+                (
+                    geodetic_to_world_vec3(r.lat_deg, r.lon_deg, 4_450.0),
+                    geodetic_to_flat_vec2(r.lat_deg, r.lon_deg),
                 )
             })
         }

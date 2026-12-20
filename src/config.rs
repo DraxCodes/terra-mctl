@@ -202,29 +202,33 @@ pub enum LayerPreset {
     StormWatch,
     Aviation,
     Maritime,
+    Rail,
     Defense,
     Orbital,
     Energy,
     Finance,
     Infrastructure,
     Seismic,
+    Biosphere,
     MinimalGeo,
     News,
 }
 
 impl LayerPreset {
-    pub const ALL: [LayerPreset; 13] = [
+    pub const ALL: [LayerPreset; 15] = [
         LayerPreset::AllLive,
         LayerPreset::Weather,
         LayerPreset::StormWatch,
         LayerPreset::Aviation,
         LayerPreset::Maritime,
+        LayerPreset::Rail,
         LayerPreset::Defense,
         LayerPreset::Orbital,
         LayerPreset::Energy,
         LayerPreset::Finance,
         LayerPreset::Infrastructure,
         LayerPreset::Seismic,
+        LayerPreset::Biosphere,
         LayerPreset::MinimalGeo,
         LayerPreset::News,
     ];
@@ -236,12 +240,14 @@ impl LayerPreset {
             Self::StormWatch => "STORMS",
             Self::Aviation => "AVIATION",
             Self::Maritime => "MARITIME",
+            Self::Rail => "RAIL",
             Self::Defense => "DEFENSE",
             Self::Orbital => "ORBITAL",
             Self::Energy => "ENERGY",
             Self::Finance => "FINANCE",
             Self::Infrastructure => "INFRA",
             Self::Seismic => "SEISMIC",
+            Self::Biosphere => "BIOSPHERE",
             Self::MinimalGeo => "CLEAN",
             Self::News => "WORLD NEWS",
         }
@@ -269,6 +275,8 @@ impl LayerPreset {
                 Some(Self::MinimalGeo)
             }
             "12" | "news" | "world-news" | "world_news" | "briefing" | "press" => Some(Self::News),
+            "13" | "rail" | "trains" | "transit" | "railway" | "railways" => Some(Self::Rail),
+            "14" | "biosphere" | "bio" | "nature" | "biodiversity" | "earth" => Some(Self::Biosphere),
             _ => None,
         }
     }
@@ -298,18 +306,32 @@ pub struct LayerConfig {
     pub dsn_beams: bool,
     pub launches: bool,
     pub near_earth_objects: bool,
-    // Aviation & Maritime
+    // Aviation, Rail & Maritime
     pub aircraft: bool,
     pub military_aircraft: bool,
+    #[serde(default = "default_true")]
+    pub weather_balloons: bool,
+    #[serde(default = "default_true")]
+    pub airport_delays: bool,
+    #[serde(default = "default_true")]
+    pub railways: bool,
+    #[serde(default = "default_true")]
+    pub trains: bool,
     pub ships: bool,
     pub military_ships: bool,
     pub fishing_ships: bool,
     pub shipping_lanes: bool,
+    #[serde(default = "default_true")]
+    pub chokepoints: bool,
     // Ocean Science
     pub ocean_buoys: bool,
     pub dart_tsunami: bool,
+    #[serde(default = "default_true")]
+    pub tide_gauges: bool,
     pub argo_floats: bool,
     pub ocean_gliders: bool,
+    #[serde(default = "default_true")]
+    pub river_floods: bool,
     // Weather & Seismic
     pub earthquakes: bool,
     /// Minimum earthquake magnitude filter (0.0 = all quakes; News preset uses 4.5 for major events)
@@ -340,8 +362,23 @@ pub struct LayerConfig {
     pub radiation_monitors: bool,
     pub financial_hubs: bool,
     pub air_quality_stations: bool,
+    // Extended Live Research Layers (Phases 5–8)
+    #[serde(default = "default_true")]
+    pub grid_monitors: bool,
+    #[serde(default = "default_true")]
+    pub deep_space_events: bool,
+    #[serde(default = "default_true")]
+    pub humanitarian_events: bool,
+    #[serde(default)]
+    pub ground_mobility: bool,
+    #[serde(default)]
+    pub biodiversity: bool,
     // Optional post-FX
     pub crt_fx: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for LayerConfig {
@@ -369,14 +406,21 @@ impl Default for LayerConfig {
             near_earth_objects: true,
             aircraft: true,
             military_aircraft: true,
+            weather_balloons: true,
+            airport_delays: true,
+            railways: true,
+            trains: true,
             ships: true,
             military_ships: true,
             fishing_ships: true,
             shipping_lanes: true,
+            chokepoints: true,
             ocean_buoys: true,
             dart_tsunami: true,
+            tide_gauges: true,
             argo_floats: true,
             ocean_gliders: true,
+            river_floods: true,
             earthquakes: true,
             quake_min_mag: 0.0,
             lightning: true,
@@ -401,6 +445,11 @@ impl Default for LayerConfig {
             radiation_monitors: true,
             financial_hubs: true,
             air_quality_stations: true,
+            grid_monitors: true,
+            deep_space_events: true,
+            humanitarian_events: true,
+            ground_mobility: false,
+            biodiversity: false,
             crt_fx: false,
         }
     }
@@ -434,14 +483,21 @@ impl LayerConfig {
             near_earth_objects: false,
             aircraft: false,
             military_aircraft: false,
+            weather_balloons: false,
+            airport_delays: false,
+            railways: false,
+            trains: false,
             ships: false,
             military_ships: false,
             fishing_ships: false,
             shipping_lanes: false,
+            chokepoints: false,
             ocean_buoys: false,
             dart_tsunami: false,
+            tide_gauges: false,
             argo_floats: false,
             ocean_gliders: false,
+            river_floods: false,
             earthquakes: false,
             quake_min_mag: 0.0,
             lightning: false,
@@ -466,6 +522,11 @@ impl LayerConfig {
             radiation_monitors: false,
             financial_hubs: false,
             air_quality_stations: false,
+            grid_monitors: false,
+            deep_space_events: false,
+            humanitarian_events: false,
+            ground_mobility: false,
+            biodiversity: false,
         };
         match preset {
             LayerPreset::AllLive => {
@@ -485,6 +546,9 @@ impl LayerConfig {
                 self.severe_weather = true;
                 self.lightning = true;
                 self.ocean_buoys = true;
+                self.weather_balloons = true;
+                self.river_floods = true;
+                self.air_quality_stations = true;
                 self.map_labels = true;
             }
             LayerPreset::StormWatch => {
@@ -496,6 +560,8 @@ impl LayerConfig {
                 self.lightning = true;
                 self.disasters = true;
                 self.dart_tsunami = true;
+                self.tide_gauges = true;
+                self.river_floods = true;
                 self.ocean_buoys = true;
                 self.earthquakes = true;
                 self.map_labels = true;
@@ -503,6 +569,8 @@ impl LayerConfig {
             LayerPreset::Aviation => {
                 self.aircraft = true;
                 self.military_aircraft = true;
+                self.weather_balloons = true;
+                self.airport_delays = true;
                 self.weather_stations = true;
                 self.weather_radar = true;
                 self.weather_wind = true;
@@ -514,12 +582,20 @@ impl LayerConfig {
                 self.military_ships = true;
                 self.fishing_ships = true;
                 self.shipping_lanes = true;
+                self.chokepoints = true;
                 self.ocean_buoys = true;
                 self.dart_tsunami = true;
+                self.tide_gauges = true;
                 self.argo_floats = true;
                 self.ocean_gliders = true;
                 self.weather_wind = true;
                 self.weather_radar = true;
+                self.map_labels = true;
+            }
+            LayerPreset::Rail => {
+                self.railways = true;
+                self.trains = true;
+                self.ground_mobility = true;
                 self.map_labels = true;
             }
             LayerPreset::Defense => {
@@ -547,17 +623,21 @@ impl LayerConfig {
                 self.dsn_beams = true;
                 self.launches = true;
                 self.near_earth_objects = true;
+                self.deep_space_events = true;
+                self.weather_balloons = true;
             }
             LayerPreset::Energy => {
                 self.nuclear_reactors = true;
                 self.power_plants = true;
                 self.radiation_monitors = true;
+                self.grid_monitors = true;
                 self.weather_wind = true;
                 self.map_labels = true;
             }
             LayerPreset::Finance => {
                 self.financial_hubs = true;
                 self.shipping_lanes = true;
+                self.chokepoints = true;
                 self.submarine_cables = true;
                 self.datacenters = true;
                 self.map_labels = true;
@@ -569,6 +649,9 @@ impl LayerConfig {
                 self.internet_outages = true;
                 self.gps_jamming = true;
                 self.shipping_lanes = true;
+                self.railways = true;
+                self.trains = true;
+                self.grid_monitors = true;
                 self.nuclear_reactors = true;
                 self.power_plants = true;
             }
@@ -576,14 +659,25 @@ impl LayerConfig {
                 self.earthquakes = true;
                 self.disasters = true;
                 self.dart_tsunami = true;
+                self.tide_gauges = true;
+                self.river_floods = true;
                 self.thermal_firms = true;
                 self.radiation_monitors = true;
+                self.map_labels = true;
+            }
+            LayerPreset::Biosphere => {
+                self.biodiversity = true;
+                self.river_floods = true;
+                self.tide_gauges = true;
+                self.air_quality_stations = true;
+                self.humanitarian_events = true;
                 self.map_labels = true;
             }
             LayerPreset::MinimalGeo => {}
             LayerPreset::News => {
                 self.news_events = true;
                 self.disasters = true;
+                self.humanitarian_events = true;
                 self.earthquakes = true;
                 self.quake_min_mag = 4.5;
                 self.conflicts = true;
@@ -609,14 +703,21 @@ impl LayerConfig {
             "launches" | "rockets" => self.launches = enabled,
             "aircraft" => self.aircraft = enabled,
             "military_aircraft" | "mil_air" => self.military_aircraft = enabled,
+            "weather_balloons" | "sondehub" | "balloons" => self.weather_balloons = enabled,
+            "airport_delays" | "faa" | "nas" => self.airport_delays = enabled,
+            "railways" | "rail" | "tracks" => self.railways = enabled,
+            "trains" | "transit" => self.trains = enabled,
             "ships" => self.ships = enabled,
             "military_ships" | "mil_ships" => self.military_ships = enabled,
             "fishing_ships" | "fishing" => self.fishing_ships = enabled,
             "shipping_lanes" => self.shipping_lanes = enabled,
+            "chokepoints" | "portwatch" => self.chokepoints = enabled,
             "ocean_buoys" | "buoys" => self.ocean_buoys = enabled,
             "dart_tsunami" | "dart" => self.dart_tsunami = enabled,
+            "tide_gauges" | "ioc" | "sealevel" => self.tide_gauges = enabled,
             "argo_floats" | "argo" => self.argo_floats = enabled,
             "ocean_gliders" | "gliders" => self.ocean_gliders = enabled,
+            "river_floods" | "floods" => self.river_floods = enabled,
             "earthquakes" | "quakes" => self.earthquakes = enabled,
             "lightning" => self.lightning = enabled,
             "severe_weather" | "weather" => self.severe_weather = enabled,
@@ -641,6 +742,13 @@ impl LayerConfig {
             "financial_hubs" | "finance" | "markets" => self.financial_hubs = enabled,
             "air_quality_stations" | "openaq" => self.air_quality_stations = enabled,
             "near_earth_objects" | "neos" | "asteroids" => self.near_earth_objects = enabled,
+            "grid_monitors" | "grid" | "energinet" | "ukpn" | "entsog" | "bgp" => {
+                self.grid_monitors = enabled
+            }
+            "deep_space_events" | "fireballs" | "gw" | "fink" => self.deep_space_events = enabled,
+            "humanitarian_events" | "ifrc" | "who" => self.humanitarian_events = enabled,
+            "ground_mobility" | "border_waits" | "gbfs" | "ev" | "fuel" => self.ground_mobility = enabled,
+            "biodiversity" | "biosphere" | "inat" | "gbif" | "obis" => self.biodiversity = enabled,
             "crt_fx" | "crt" => self.crt_fx = enabled,
             _ => {}
         }
@@ -1212,8 +1320,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_thirteen_presets_apply_cleanly_and_parse_from_names() {
-        assert_eq!(LayerPreset::ALL.len(), 13);
+    fn all_presets_apply_cleanly_and_parse_from_names() {
+        assert_eq!(LayerPreset::ALL.len(), 15);
         for preset in LayerPreset::ALL {
             let mut cfg = LayerConfig::default();
             cfg.apply_preset(preset);
@@ -1381,8 +1489,18 @@ mod tests {
                             && !cfg.air_quality_stations
                     );
                 }
+                LayerPreset::Rail => {
+                    assert!(cfg.railways && cfg.trains);
+                    assert!(!cfg.aircraft && !cfg.ships);
+                }
+                LayerPreset::Biosphere => {
+                    assert!(cfg.biodiversity && cfg.river_floods && cfg.tide_gauges);
+                    assert!(!cfg.aircraft && !cfg.satellites);
+                }
             }
         }
+        assert_eq!(LayerPreset::from_name("rail"), Some(LayerPreset::Rail));
+        assert_eq!(LayerPreset::from_name("biosphere"), Some(LayerPreset::Biosphere));
         assert_eq!(LayerPreset::from_name("weather"), Some(LayerPreset::Weather));
         assert_eq!(LayerPreset::from_name("aviation"), Some(LayerPreset::Aviation));
         assert_eq!(LayerPreset::from_name("maritime"), Some(LayerPreset::Maritime));

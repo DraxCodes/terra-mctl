@@ -378,6 +378,17 @@ impl TerraApp {
                     self.camera.fly_to(n.lat_deg, n.lon_deg, 1_650.0, 8_500.0);
                 }
             }
+            SelectedTarget::Train(id) => {
+                if let Some(tr) = tele.trains.iter().find(|t| t.id == *id) {
+                    let (lat, lon) = tr.current_position(now);
+                    self.camera.fly_to(lat, lon, 0.0, 28.0);
+                }
+            }
+            SelectedTarget::RailStatus(id) => {
+                if let Some(rs) = tele.rail_statuses.iter().find(|r| r.id == *id) {
+                    self.camera.fly_to(rs.lat_deg, rs.lon_deg, 0.0, 45.0);
+                }
+            }
         }
     }
 
@@ -661,6 +672,33 @@ impl TerraApp {
                     if d < best_dist {
                         best_dist = d;
                         best_target = Some(SelectedTarget::DsnDish(dsn.dish_name.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.trains {
+            for tr in &tele.trains {
+                let (lat, lon) = tr.current_position(now);
+                let g = geodetic_to_world_vec3(lat, lon, 4_250.0);
+                let f = geodetic_to_flat_vec2(lat, lon);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Train(tr.id.clone()));
+                    }
+                }
+            }
+            for rs in &tele.rail_statuses {
+                if rs.severity < 10 {
+                    let g = geodetic_to_world_vec3(rs.lat_deg, rs.lon_deg, 4_450.0);
+                    let f = geodetic_to_flat_vec2(rs.lat_deg, rs.lon_deg);
+                    if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                        let d = screen.distance(click);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_target = Some(SelectedTarget::RailStatus(rs.id.clone()));
+                        }
                     }
                 }
             }

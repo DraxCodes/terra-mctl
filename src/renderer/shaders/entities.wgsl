@@ -32,8 +32,18 @@
 //  30 = Global Financial Hub (Stock Exchange OPEN/CLOSED pulse or Central Bank gold crest)
 //  31 = PeeringDB Tier-1 Datacenter (3-blade server-rack silhouette)
 //  32 = Subsea Cable Fault / Maintenance Alert (warning triangle + broken link)
-//  33 = Air Quality Sensor (OpenAQ v3 atmospheric ring, PM2.5 color-coded)
-//  34 = Near-Earth Asteroid (NASA NeoWs faceted asteroid + orbital halo)
+//  33 = Air Quality Sensor (OpenAQ v3 / Sensor.Community atmospheric ring, PM2.5 color-coded)
+//  34 = Near-Earth Asteroid (NASA NeoWs / JPL Sentry faceted asteroid + orbital halo)
+//  35 = Live Train / Locomotive (directional railcar capsule + headlight nose, category-coded)
+//  36 = SondeHub Weather Balloon / Radiosonde (balloon canopy + tether + sonde payload)
+//  37 = FAA NAS Airport Delay / Ground Stop (pulsing amber/crimson delay ring + runway bar)
+//  38 = IOC Coastal Sea-Level Tide Gauge (tidal crest reticle)
+//  39 = IMF PortWatch Maritime Chokepoint (strait gate chevrons)
+//  40 = Open-Meteo River Flood Gauge (hydrological surge diamond)
+//  41 = Regional Grid / Gas / BGP Routing Node (Energinet, UKPN fault, ENTSOG, RIPE RIS)
+//  42 = Deep-Space Event (JPL Bolide Fireball, LIGO/Virgo GW Quadrupole, Fink Transient)
+//  43 = Humanitarian / Outbreak Alert (IFRC GO emergency / WHO Disease Outbreak News)
+//  44 = Ground Mobility / City / Biosphere Sighting (CBP, GBFS, EV/Fuel, City, iNat/GBIF/OBIS/BirdWeather)
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -813,6 +823,156 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
             hex_rgb(255.0, 86.0, 138.0) * 1.32 * pulse,
             is_haz
         );
+    }
+    case 35u: {
+        // Live Train / Locomotive: sleek directional railcar capsule + illuminated headlight nose
+        // param0 = screen-space heading (rad), param1 = category (0=HighSpeed,1=InterCity,2=Regional,3=Commuter,4=Metro,5=Freight) + fract delay_flag
+        let rp = rot2d(p, in.param0);
+        let cat = i32(floor(in.param1 + 0.01));
+        let body = sd_box(rp, vec2<f32>(0.22, 0.56)) - 0.08;
+        let nose = length(rp - vec2<f32>(0.0, 0.52)) - 0.14;
+        let d_train = min(body, nose);
+        fill_mask = smoothstep(0.06, -0.03, d_train);
+        outline_mask = smoothstep(0.20, 0.04, d_train);
+        if (cat == 0)      { fill_col = hex_rgb(86.0, 236.0, 255.0) * 1.12; }  // High-Speed electric cyan
+        else if (cat == 1) { fill_col = hex_rgb(255.0, 204.0, 96.0) * 1.08; }  // InterCity luminous amber
+        else if (cat == 2) { fill_col = hex_rgb(245.0, 176.0, 86.0) * 0.96; }  // Regional warm gold
+        else if (cat == 3) { fill_col = hex_rgb(102.0, 245.0, 168.0) * 1.02; } // Commuter rail mint
+        else if (cat == 4) { fill_col = hex_rgb(168.0, 148.0, 255.0) * 1.05; } // Metro/Tram violet
+        else               { fill_col = hex_rgb(232.0, 142.0, 92.0) * 0.96; }  // Freight copper
+        // Crisp headlight glint at nose (+Y)
+        let d_lamp = length(rp - vec2<f32>(0.0, 0.50)) - 0.08;
+        extra_mask = smoothstep(0.05, -0.02, d_lamp) * 0.95;
+        extra_col = hex_rgb(255.0, 252.0, 232.0) * 1.30;
+    }
+    case 36u: {
+        // SondeHub Weather Balloon (Radiosonde): high-altitude canopy + tether + sonde payload
+        // param1 > 0.5 = descending (post-burst), else ascending
+        let canopy = length(p - vec2<f32>(0.0, 0.24)) - 0.36;
+        let tether = sd_segment(p, vec2<f32>(0.0, -0.10), vec2<f32>(0.0, -0.52)) - 0.04;
+        let sonde = sd_box(p - vec2<f32>(0.0, -0.60), vec2<f32>(0.12, 0.09));
+        let d = min(canopy, min(tether, sonde));
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.20, 0.05, d) * 0.85;
+        let desc = in.param1 > 0.5;
+        fill_col = select(
+            hex_rgb(122.0, 244.0, 255.0) * 1.15,
+            hex_rgb(255.0, 174.0, 96.0) * 1.12,
+            desc
+        );
+    }
+    case 37u: {
+        // FAA NAS Airport Delay / Ground Stop: pulsing delay ring + runway bar
+        let ring = abs(r - 0.72) - 0.11;
+        let bar = sd_box(rot2d(p, 0.785), vec2<f32>(0.42, 0.08));
+        let d = min(ring, bar);
+        let severe = in.param1 > 0.5;
+        let pulse = 0.82 + 0.18 * sin(time * 4.2 + in.param0);
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.18, 0.05, d) * 0.85;
+        fill_col = select(
+            hex_rgb(255.0, 198.0, 74.0) * 1.15 * pulse,
+            hex_rgb(255.0, 82.0, 96.0) * 1.30 * pulse,
+            severe
+        );
+    }
+    case 38u: {
+        // IOC Coastal Sea-Level Tide Gauge: crisp tidal crest inside coastal reticle
+        let ring = abs(r - 0.66) - 0.09;
+        let wave_y = 0.14 * sin(p.x * 7.5);
+        let wave = abs(p.y - wave_y) - 0.075;
+        let wave_clip = max(wave, r - 0.54);
+        let d = min(ring, wave_clip);
+        fill_mask = smoothstep(0.06, -0.03, d) * 0.92;
+        outline_mask = smoothstep(0.18, 0.05, d) * 0.72;
+        fill_col = hex_rgb(66.0, 232.0, 255.0) * 1.08;
+    }
+    case 39u: {
+        // IMF PortWatch Maritime Chokepoint: twin inward strait gate chevrons
+        let g1 = sd_segment(p, vec2<f32>(-0.62, 0.44), vec2<f32>(-0.18, 0.0)) - 0.08;
+        let g2 = sd_segment(p, vec2<f32>(-0.62, -0.44), vec2<f32>(-0.18, 0.0)) - 0.08;
+        let g3 = sd_segment(p, vec2<f32>(0.62, 0.44), vec2<f32>(0.18, 0.0)) - 0.08;
+        let g4 = sd_segment(p, vec2<f32>(0.62, -0.44), vec2<f32>(0.18, 0.0)) - 0.08;
+        let d = min(min(g1, g2), min(g3, g4));
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.18, 0.05, d) * 0.85;
+        let stress = clamp(in.param1, 0.0, 1.0);
+        fill_col = mix(
+            hex_rgb(76.0, 242.0, 198.0) * 1.05,
+            hex_rgb(255.0, 134.0, 76.0) * 1.22,
+            stress
+        );
+    }
+    case 40u: {
+        // Open-Meteo River Flood Gauge: hydro diamond + surge ring
+        let diam = (abs(p.x) + abs(p.y)) - 0.62;
+        let ring = abs(diam) - 0.09;
+        let core = length(p) - 0.22;
+        let d = min(ring, core);
+        let sev = clamp(in.param1, 0.0, 1.0);
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.18, 0.05, d) * 0.80;
+        fill_col = mix(
+            hex_rgb(76.0, 206.0, 255.0) * 1.02,
+            hex_rgb(255.0, 102.0, 82.0) * 1.24,
+            sev
+        );
+    }
+    case 41u: {
+        // Regional Grid / Gas / BGP Routing Node (0=Energinet, 1=UKPN fault, 2=ENTSOG gas, 3=RIPE RIS BGP)
+        let sub = i32(floor(in.param1 + 0.01));
+        let hex = max(abs(p.x) * 0.866 + abs(p.y) * 0.5, abs(p.y)) - 0.62;
+        let ring = abs(hex) - 0.10;
+        let dot_c = r - 0.22;
+        let d = min(ring, dot_c);
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.18, 0.05, d) * 0.82;
+        if (sub == 0)      { fill_col = hex_rgb(82.0, 246.0, 152.0) * 1.10; } // Energinet live grid
+        else if (sub == 1) { fill_col = hex_rgb(255.0, 96.0, 86.0) * 1.22; }  // UKPN fault
+        else if (sub == 2) { fill_col = hex_rgb(92.0, 218.0, 255.0) * 1.08; } // ENTSOG gas flow
+        else               { fill_col = hex_rgb(196.0, 134.0, 255.0) * 1.18; }// RIPE RIS BGP churn
+    }
+    case 42u: {
+        // Deep-Space Event (0=JPL Fireball bolide, 1=LIGO/Virgo GW ripple, 2=Fink optical transient)
+        let sub = i32(floor(in.param1 + 0.01));
+        let star_h = sd_box(p, vec2<f32>(0.68, 0.07));
+        let star_v = sd_box(p, vec2<f32>(0.07, 0.68));
+        let core = r - 0.24;
+        let wave = abs(r - (0.48 + 0.28 * fract(time * 0.6 + in.param0))) - 0.06;
+        let d = select(min(min(star_h, star_v), core), min(core, wave), sub == 1);
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.18, 0.05, core) * 0.80;
+        if (sub == 0)      { fill_col = hex_rgb(255.0, 182.0, 74.0) * 1.28; }  // Bolide fireball
+        else if (sub == 1) { fill_col = hex_rgb(174.0, 146.0, 255.0) * 1.24; } // Gravitational wave
+        else               { fill_col = hex_rgb(122.0, 242.0, 255.0) * 1.22; } // Fink transient
+    }
+    case 43u: {
+        // Humanitarian / Public Health Alert (IFRC GO / WHO DON): medical cross inside soft ring
+        let ring = abs(r - 0.70) - 0.09;
+        let hbar = sd_box(p, vec2<f32>(0.36, 0.11));
+        let vbar = sd_box(p, vec2<f32>(0.11, 0.36));
+        let d = min(ring, min(hbar, vbar));
+        fill_mask = smoothstep(0.06, -0.03, d);
+        outline_mask = smoothstep(0.18, 0.05, d) * 0.85;
+        let is_who = in.param1 > 0.5;
+        fill_col = select(
+            hex_rgb(255.0, 152.0, 76.0) * 1.15,
+            hex_rgb(255.0, 102.0, 128.0) * 1.20,
+            is_who
+        );
+    }
+    case 44u: {
+        // Ground Mobility / City / Biosphere (0=Border, 1=GBFS/EV/Fuel, 2=City/911, 3=Biosphere)
+        let sub = i32(floor(in.param1 + 0.01));
+        let ring = abs(r - 0.58) - 0.11;
+        let dot_c = r - 0.20;
+        let d = min(ring, dot_c);
+        fill_mask = smoothstep(0.06, -0.03, d) * 0.90;
+        outline_mask = smoothstep(0.18, 0.05, d) * 0.72;
+        if (sub == 0)      { fill_col = hex_rgb(255.0, 212.0, 96.0) * 1.10; } // CBP Border crossing
+        else if (sub == 1) { fill_col = hex_rgb(92.0, 236.0, 198.0) * 1.04; } // GBFS / EV / Fuel
+        else if (sub == 2) { fill_col = hex_rgb(255.0, 126.0, 92.0) * 1.14; } // Seattle 911 / Melbourne
+        else               { fill_col = hex_rgb(122.0, 246.0, 126.0) * 1.06; }// Biosphere sighting
     }
     default: {
         // kind == 26u: Animated Live Wind Streamline Streak (Zoom Earth style in TERRA-MCTL palette)

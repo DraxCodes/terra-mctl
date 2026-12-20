@@ -162,6 +162,16 @@ fn selection_position(telemetry: &TelemetryState, geo: &GeoDataset) -> Option<(P
             .ships
             .get(id)
             .map(|s| ((s.lat_deg, s.lon_deg), COAST)),
+        Train(id) => telemetry
+            .trains
+            .iter()
+            .find(|t| &t.id == id)
+            .map(|t| ((t.lat_deg, t.lon_deg), LOCAL)),
+        RailStatus(id) => telemetry
+            .rail_statuses
+            .iter()
+            .find(|r| &r.id == id)
+            .map(|r| ((r.lat_deg, r.lon_deg), CITY)),
         WeatherPoint => telemetry
             .selected_weather
             .as_ref()

@@ -15,6 +15,7 @@ pub const LAND_GEOJSON: &[u8] = include_bytes!("../assets/geo/land.geojson");
 pub const COASTLINE_GEOJSON: &[u8] = include_bytes!("../assets/geo/coastline.geojson");
 pub const BORDERS_GEOJSON: &[u8] = include_bytes!("../assets/geo/borders.geojson");
 pub const CABLES_GEOJSON: &[u8] = include_bytes!("../assets/geo/submarine_cables.geojson");
+pub const RAILWAYS_GEOJSON: &[u8] = include_bytes!("../assets/geo/railways.geojson");
 pub const LANDING_POINTS_GEOJSON: &[u8] = include_bytes!("../assets/geo/landing_points.geojson");
 pub const STATIONS_FALLBACK_JSON: &str = include_str!("../assets/geo/stations_fallback.json");
 
@@ -99,6 +100,7 @@ pub struct GeoDataset {
     pub graticule_vertices: Vec<LineVertex>,
     pub shipping_lane_vertices: Vec<LineVertex>,
     pub cable_vertices: Vec<LineVertex>,
+    pub railway_vertices: Vec<LineVertex>,
     pub landing_stations: Vec<LandingStation>,
     pub cables: Vec<CableInfo>,
     pub map_labels: Vec<MapLabel>,
@@ -113,16 +115,18 @@ impl GeoDataset {
         let graticule_vertices = build_graticule();
         let shipping_lane_vertices = build_shipping_lanes();
         let (cable_vertices, cables) = build_submarine_cables(CABLES_GEOJSON);
+        let railway_vertices = build_geojson_lines(RAILWAYS_GEOJSON, 13, 4_050.0);
         let landing_stations = build_landing_stations(LANDING_POINTS_GEOJSON);
         let map_labels = build_map_labels();
 
         log::info!(
-            "GeoDataset ready: ocean_tris={}, land_tris={}, coast_segs={}, border_segs={}, cable_segs={}, cables={}, stations={}, labels={}",
+            "GeoDataset ready: ocean_tris={}, land_tris={}, coast_segs={}, border_segs={}, cable_segs={}, rail_segs={}, cables={}, stations={}, labels={}",
             ocean_indices.len() / 3,
             land_indices.len() / 3,
             coastline_vertices.len() / 2,
             border_vertices.len() / 2,
             cable_vertices.len() / 2,
+            railway_vertices.len() / 2,
             cables.len(),
             landing_stations.len(),
             map_labels.len(),
@@ -138,6 +142,7 @@ impl GeoDataset {
             graticule_vertices,
             shipping_lane_vertices,
             cable_vertices,
+            railway_vertices,
             landing_stations,
             cables,
             map_labels,

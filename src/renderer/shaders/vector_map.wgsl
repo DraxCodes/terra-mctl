@@ -17,7 +17,7 @@ struct FrameUniforms {
 struct VectorMapUniforms {
     // [opacity, theme_id, pixel_scale, valid]
     params: vec4<f32>,
-    // [bldg_3d_alpha (0..1), is_hybrid (0/1), 0.0, 0.0]
+    // [bldg_3d_alpha (0..1), is_hybrid (0/1), rail_alpha (0..1), 0.0]
     building_params: vec4<f32>,
     water_col: vec4<f32>,
     park_col: vec4<f32>,
@@ -196,8 +196,14 @@ fn fs_vec_seg(in: SegOut) -> @location(0) vec4<f32> {
     } else if (in.kind == 3u) {
         col = vm.minor_col;
     } else if (in.kind == 4u) {
-        // Rail
-        col = vec4<f32>(vm.secondary_col.rgb * 0.65, vm.secondary_col.a * 0.60);
+        // High-detail MVT Rail tracks — crisp amber-gold rail accent gated by rail_alpha
+        let rail_a = vm.building_params.z;
+        if (rail_a < 0.02) {
+            discard;
+        }
+        let core = smoothstep(0.68, 0.25, ax);
+        let rail_rgb = mix(vm.secondary_col.rgb * 0.55, vm.runway_col.rgb * 0.92 + vec3<f32>(0.16, 0.09, 0.01), core);
+        col = vec4<f32>(rail_rgb, clamp(0.76 * rail_a, 0.0, 0.92));
     } else if (in.kind == 5u) {
         // Airport Runway — crisp center brightening without white blowout
         let core = smoothstep(0.60, 0.14, ax);

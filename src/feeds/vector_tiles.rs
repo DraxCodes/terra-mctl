@@ -1486,11 +1486,11 @@ fn decode_mvt_layer(
                         {
                             (3u32, 0.72_f32, 3_445.0)
                         }
-                        "rail" | "transit" if z >= 8 => (4u32, 0.90_f32, 3_460.0),
+                        "rail" | "transit" if z >= 6 => (4u32, 1.15_f32, 3_465.0),
                         _ if pmap_kind == "highway" => (0u32, 2.55_f32, 3_520.0),
                         _ if pmap_kind == "major_road" => (1u32, 1.85_f32, 3_500.0),
                         _ if pmap_kind == "medium_road" && z >= 10 => (2u32, 1.25_f32, 3_480.0),
-                        _ if pmap_kind == "rail" && z >= 8 => (4u32, 0.90_f32, 3_460.0),
+                        _ if pmap_kind == "rail" && z >= 6 => (4u32, 1.15_f32, 3_465.0),
                         _ => continue,
                     },
                 };

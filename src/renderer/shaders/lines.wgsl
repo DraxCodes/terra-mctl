@@ -6,6 +6,7 @@
 // - Kind 6/7/8/9: Secondary Orbits, ISS Priority Orbit, Footprint Ring, Altitude Stalk
 // - Kind 10/11: NASA Deep Space Network Uplink (#52E4FF outward ticks) & Downlink (#DCA5FF inward ticks)
 // - Kind 12: NOAA NWS Severe / Tornado Warning Polygon Perimeters (#FF49B2)
+// - Kind 13: Global Mainline Railway Corridors (Natural Earth 1:10m Public Domain, crisp tie-cadence track)
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -55,6 +56,7 @@ fn vs_line(in: LineIn) -> LineOut {
     else if (in.kind == 4u) { z_flat = 0.0020; }
     else if (in.kind == 3u) { z_flat = 0.0024; }
     else if (in.kind == 5u) { z_flat = 0.0028; }
+    else if (in.kind == 13u) { z_flat = 0.0029; }
     else if (in.kind == 12u) { z_flat = 0.0033; }
     else if (in.kind >= 6u) { z_flat = 0.0040; }
 
@@ -205,11 +207,24 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         let tip_fade = 1.0 - smoothstep(0.75, 1.0, in.phase);
         col = hex_rgb(220.0, 165.0, 255.0) * (0.65 + 1.10 * carrier);
         alpha = (0.35 + 0.60 * carrier) * tip_fade;
-    } else {
+    } else if (in.kind == 13u) {
+        // Global Mainline Railway Corridors — subtle continuous railbed with sleeper cadence
+        let tie = smoothstep(0.0, 0.12, fract(in.phase * 14.0)) * (1.0 - smoothstep(0.55, 0.68, fract(in.phase * 14.0)));
+        let cadence = 0.58 + 0.42 * tie;
+        if (theme == 0)      { col = hex_rgb(248.0, 198.0, 88.0) * 0.72; alpha = 0.42 * cadence; }
+        else if (theme == 1) { col = hex_rgb(255.0, 214.0, 118.0) * 0.78; alpha = 0.44 * cadence; }
+        else if (theme == 2) { col = hex_rgb(108.0, 255.0, 168.0) * 0.68; alpha = 0.40 * cadence; }
+        else if (theme == 3) { col = hex_rgb(255.0, 186.0, 92.0) * 0.76; alpha = 0.46 * cadence; }
+        else if (theme == 4) { col = hex_rgb(255.0, 196.0, 108.0) * 0.72; alpha = 0.42 * cadence; }
+        else                 { col = hex_rgb(255.0, 188.0, 104.0) * 0.78; alpha = 0.48 * cadence; }
+    } else if (in.kind == 12u) {
         // NOAA NWS Severe / Tornado Warning Polygon Perimeter (#FF49B2)
         let pulse = 0.82 + 0.18 * sin(time * 3.5 + in.seed * 6.28);
         col = hex_rgb(255.0, 73.0, 178.0) * 1.05 * pulse;
         alpha = 0.88;
+    } else {
+        col = hex_rgb(255.0, 190.0, 92.0) * 0.70;
+        alpha = 0.45;
     }
 
     let final_alpha = alpha * in.horizon_fade;

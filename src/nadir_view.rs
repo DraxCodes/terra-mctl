@@ -431,6 +431,31 @@ pub fn resolve_nadir_target(
                 is_moving: true,
             })
         }
+        SelectedTarget::Train(id) => {
+            let tr = telemetry.trains.iter().find(|t| &t.id == id)?;
+            let (lat, lon) = tr.current_position(now);
+            Some(NadirTargetInfo {
+                lat_deg: lat,
+                lon_deg: lon,
+                alt_km: 0.0,
+                heading_deg: Some(tr.heading_deg as f64),
+                base_swath_km: 0.35,
+                is_orbital: false,
+                is_moving: tr.speed_kmh > 2.0,
+            })
+        }
+        SelectedTarget::RailStatus(id) => {
+            let rs = telemetry.rail_statuses.iter().find(|r| &r.id == id)?;
+            Some(NadirTargetInfo {
+                lat_deg: rs.lat_deg,
+                lon_deg: rs.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                base_swath_km: 2.5,
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
     }
 }
 

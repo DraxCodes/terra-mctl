@@ -16,6 +16,7 @@ mod mesh;
 mod ships;
 pub mod solid_aircraft;
 mod space;
+pub mod trains;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -161,6 +162,10 @@ pub enum WireframeKind {
     SpaceLaunchRocket,
     DsnRadioDish,
     AsteroidNeo(u8),
+    // Rail / Trains (3)
+    TrainHighSpeed,
+    TrainCommuter,
+    TrainLocomotive,
 }
 
 /// Interactive CAD inspection display mode inside `draw_wireframe_viewport`.
@@ -768,6 +773,13 @@ pub fn get_wireframe(kind: WireframeKind) -> Arc<WireframeModel> {
 }
 
 pub fn build_wireframe(kind: WireframeKind) -> WireframeModel {
+    match kind {
+        WireframeKind::TrainHighSpeed => return trains::build_high_speed_train_wireframe(),
+        WireframeKind::TrainCommuter => return trains::build_commuter_metro_wireframe(),
+        WireframeKind::TrainLocomotive => return trains::build_locomotive_wireframe(),
+        _ => {}
+    }
+
     // 1. Prefer closed-surface metre-scale `ModelGeometry` for aircraft, ships, space, ocean science, buildings & nuclear
     if let Some(geo) = aircraft::build_aircraft_geometry(kind)
         .or_else(|| ships::build_ship_geometry(kind))

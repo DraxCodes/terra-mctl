@@ -1868,6 +1868,57 @@ fn draw_left_layer_browser(
                             );
                         });
 
+                        // ---- 2b. GLOBAL RAIL & TRANSIT (Phase 1) ----
+                        let tfl_disrupted = telemetry
+                            .rail_statuses
+                            .iter()
+                            .filter(|r| r.severity < 10)
+                            .count();
+                        let rail_hdr = format!(
+                            "GLOBAL RAIL  [{} TRAINS · {} TFL ALERTS]",
+                            telemetry.trains.len(),
+                            tfl_disrupted
+                        );
+                        CollapsingHeader::new(
+                            RichText::new(rail_hdr)
+                                .font(FontId::monospace(10.0_f32))
+                                .color(pal.accent_bright)
+                                .strong(),
+                        )
+                        .id_salt("grp_rail_transit")
+                        .default_open(config.layers.trains || config.layers.railways)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            layer_simple_row(
+                                ui,
+                                "Global Rail Lines",
+                                &mut config.layers.railways,
+                                Some("NE10M+MVT"),
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Live Trains (6 Feeds)",
+                                &mut config.layers.trains,
+                                &format_commas_u64(telemetry.trains.len() as u64),
+                                &telemetry.trains_meta,
+                                now,
+                                pal,
+                            );
+                            if !telemetry.rail_statuses.is_empty() {
+                                let label = if tfl_disrupted == 0 {
+                                    format!("TfL London: All {} lines Good Service", telemetry.rail_statuses.len())
+                                } else {
+                                    format!("TfL London: {} / {} lines disrupted", tfl_disrupted, telemetry.rail_statuses.len())
+                                };
+                                ui.label(
+                                    RichText::new(label)
+                                        .font(FontId::monospace(8.4_f32))
+                                        .color(if tfl_disrupted > 0 { pal.warn } else { pal.ok }),
+                                );
+                            }
+                        });
+
                         // ---- 3. OCEAN SCIENCE ----
                         let dart_cnt = telemetry.dart_count();
                         let ndbc_cnt = telemetry.buoys.len().saturating_sub(dart_cnt);
@@ -3340,6 +3391,8 @@ fn target_kind_header(sel: &SelectedTarget) -> &'static str {
         SelectedTarget::FinancialHub(_) => "TGT // GLOBAL FINANCE",
         SelectedTarget::Datacenter(_) => "TGT // PEERINGDB FACILITY",
         SelectedTarget::NearEarthObject(_) => "TGT // NEAR-EARTH ASTEROID",
+        SelectedTarget::Train(_) => "TGT // LIVE RAIL SERVICE",
+        SelectedTarget::RailStatus(_) => "TGT // LONDON TFL RAIL STATUS",
     }
 }
 
@@ -4414,6 +4467,65 @@ fn draw_target_details(
                 kv_row(ui, "REL VELOCITY", &format!("{:.2} km/s", n.velocity_kms), pal.info, pal);
                 kv_row(ui, "APPROACH", &n.close_approach_utc, pal.text, pal);
                 kv_row(ui, "SOURCE", "NASA JPL NeoWs", pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::Train(id) => {
+            let Some(tr) = telemetry.trains.iter().find(|t| &t.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let (lat, lon) = tr.current_position(now);
+            let badge = if tr.delay_secs.unwrap_or(0) >= 300 {
+                format!("DELAY +{}M", tr.delay_secs.unwrap_or(0) / 60)
+            } else {
+                tr.category.label().to_string()
+            };
+            let col = if tr.delay_secs.unwrap_or(0) >= 300 { pal.warn } else { pal.ok };
+            draw_inspector_title(ui, &format!("{} · {}", tr.number, tr.route_name), &badge, col, pal);
+            crate::dossier::draw_primary_metric_strip(
+                ui,
+                &[
+                    ("SPEED", format!("{:.0} km/h", tr.speed_kmh), pal.ok),
+                    ("HDG", format!("{:03.0}°", tr.heading_deg), pal.info),
+                    (
+                        "DELAY",
+                        tr.delay_secs
+                            .map(|d| format!("{:+}m", d / 60))
+                            .unwrap_or_else(|| "ON TIME".into()),
+                        col,
+                    ),
+                ],
+                pal,
+            );
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "OPERATOR", &format!("{} ({})", tr.operator, tr.country), pal.accent_bright, pal);
+                if let Some(ref dest) = tr.destination {
+                    kv_row(ui, "DESTINATION", &truncate_label(dest, 26), pal.text, pal);
+                }
+                if let Some(ref nxt) = tr.next_stop {
+                    kv_row(ui, "NEXT STOP", &truncate_label(nxt, 26), pal.info, pal);
+                }
+                if !tr.status_text.is_empty() {
+                    kv_row(ui, "STATUS", &truncate_label(&tr.status_text, 28), pal.text, pal);
+                }
+                kv_row(ui, "POSITION", &format!("{:.4}°, {:.4}°", lat, lon), pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &tr.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::RailStatus(id) => {
+            let Some(rs) = telemetry.rail_statuses.iter().find(|r| &r.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let col = if rs.severity <= 6 { pal.err } else if rs.severity < 10 { pal.warn } else { pal.ok };
+            draw_inspector_title(ui, &rs.line_name, &rs.status_desc.to_ascii_uppercase(), col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "MODE", &rs.mode_name.to_ascii_uppercase(), pal.info, pal);
+                if let Some(ref reason) = rs.reason {
+                    kv_row(ui, "DETAIL", &truncate_label(reason, 48), pal.text, pal);
+                }
+                kv_row(ui, "UPDATED", &rs.updated_at.format("%H:%M:%S UTC").to_string(), pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &rs.attribution, pal.text_dim, pal);
             });
         }
     }

@@ -2290,6 +2290,34 @@ fn draw_selected_target_callout<F>(
                 )),
             )
         }
+        SelectedTarget::Train(id) => {
+            let Some(tr) = telemetry.trains.iter().find(|t| &t.id == id) else {
+                return;
+            };
+            (
+                9.0_f32,
+                pal.warn,
+                format!("RAIL // {} ({})", truncate_label(&tr.number, 12), tr.country),
+                Some(format!(
+                    "{} · {:.0} km/h · {}",
+                    truncate_label(&tr.route_name, 18),
+                    tr.speed_kmh,
+                    tr.operator
+                )),
+            )
+        }
+        SelectedTarget::RailStatus(id) => {
+            let Some(rs) = telemetry.rail_statuses.iter().find(|r| &r.id == id) else {
+                return;
+            };
+            let col = if rs.severity <= 6 { pal.err } else { pal.warn };
+            (
+                9.0_f32,
+                col,
+                format!("TFL // {}", truncate_label(&rs.line_name, 18)),
+                Some(rs.status_desc.clone()),
+            )
+        }
     };
 
     draw_tactical_callout(
