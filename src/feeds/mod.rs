@@ -793,6 +793,26 @@ fn prune_stale_ships(ships: &mut HashMap<u64, Ship>) {
     ships.retain(|_, v| v.updated_utc > cutoff);
 }
 
+/// Route through self-hosted `terra-relay` when configured, falling back transparently to `direct`.
+#[allow(dead_code)]
+fn relay_or(relay: Option<&str>, path: &str, direct: impl Into<String>) -> String {
+    if let Some(base) = relay.filter(|s| !s.trim().is_empty()) {
+        format!("{}{path}", base.trim_end_matches('/'))
+    } else {
+        direct.into()
+    }
+}
+
+fn percent_encode_param(input: &str) -> String {
+    input
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Launch live background API tasks on Native Desktop (tokio multi-thread runtime).
 /// Automatically cancels any previous feed generation when restarted with new keys/relay.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1024,12 +1044,18 @@ async fn native_feed_supervisor(
     {
         let client = client.clone();
         let state = state.clone();
+        let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
             let mut cycle = 0u64;
             while is_active_gen(&gen_arc, my_gen) {
+                let r_opt = relay.as_deref();
                 // Fast tiny telemetry every 3 min: Solar Wind, IMF Bz, GOES X-Ray, NOAA Scales
-                let wind_speed = match client.get(space_weather::solar_wind_speed_url()).send().await {
+                let wind_speed = match client
+                    .get(relay_or(r_opt, "/api/space/solar-wind-speed", space_weather::solar_wind_speed_url()))
+                    .send()
+                    .await
+                {
                     Ok(r) if r.status().is_success() => r
                         .text()
                         .await
@@ -1037,7 +1063,11 @@ async fn native_feed_supervisor(
                         .and_then(|b| space_weather::parse_solar_wind_speed(&b)),
                     _ => None,
                 };
-                let wind_mag = match client.get(space_weather::solar_wind_mag_url()).send().await {
+                let wind_mag = match client
+                    .get(relay_or(r_opt, "/api/space/solar-wind-mag", space_weather::solar_wind_mag_url()))
+                    .send()
+                    .await
+                {
                     Ok(r) if r.status().is_success() => r
                         .text()
                         .await
@@ -1045,7 +1075,11 @@ async fn native_feed_supervisor(
                         .and_then(|b| space_weather::parse_solar_wind_mag(&b)),
                     _ => None,
                 };
-                let xray = match client.get(space_weather::xray_flares_url()).send().await {
+                let xray = match client
+                    .get(relay_or(r_opt, "/api/space/xray", space_weather::xray_flares_url()))
+                    .send()
+                    .await
+                {
                     Ok(r) if r.status().is_success() => r
                         .text()
                         .await
@@ -1053,7 +1087,11 @@ async fn native_feed_supervisor(
                         .and_then(|b| space_weather::parse_xray_flares_latest(&b)),
                     _ => None,
                 };
-                let scales = match client.get(space_weather::noaa_scales_url()).send().await {
+                let scales = match client
+                    .get(relay_or(r_opt, "/api/space/scales", space_weather::noaa_scales_url()))
+                    .send()
+                    .await
+                {
                     Ok(r) if r.status().is_success() => r
                         .text()
                         .await
@@ -1091,7 +1129,11 @@ async fn native_feed_supervisor(
                 // OVATION Aurora + Planetary Kp + SWPC Alerts (every 3-6 min)
                 if cycle % 2 == 0 {
                     let mut kp = state.lock().map(|g| g.aurora.kp_index).unwrap_or(1.0);
-                    if let Ok(resp) = client.get(space_weather::kp_index_url()).send().await {
+                    if let Ok(resp) = client
+                        .get(relay_or(r_opt, "/api/space/kp", space_weather::kp_index_url()))
+                        .send()
+                        .await
+                    {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
                                 if let Some(v) = space_weather::parse_kp_index(&body) {
@@ -1100,7 +1142,11 @@ async fn native_feed_supervisor(
                             }
                         }
                     }
-                    match client.get(space_weather::ovation_aurora_url()).send().await {
+                    match client
+                        .get(relay_or(r_opt, "/api/space/aurora", space_weather::ovation_aurora_url()))
+                        .send()
+                        .await
+                    {
                         Ok(resp) if resp.status().is_success() => {
                             if let Ok(body) = resp.text().await {
                                 let prev_v = state.lock().map(|g| g.aurora.version).unwrap_or(0);
@@ -1126,7 +1172,11 @@ async fn native_feed_supervisor(
                         }
                     }
 
-                    if let Ok(resp) = client.get(space_weather::swpc_alerts_url()).send().await {
+                    if let Ok(resp) = client
+                        .get(relay_or(r_opt, "/api/space/alerts", space_weather::swpc_alerts_url()))
+                        .send()
+                        .await
+                    {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
                                 let alerts = space_weather::parse_swpc_alerts(&body);
@@ -1149,10 +1199,15 @@ async fn native_feed_supervisor(
     {
         let client = client.clone();
         let state = state.clone();
+        let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
             while is_active_gen(&gen_arc, my_gen) {
-                match client.get(space_weather::nasa_dsn_url()).send().await {
+                match client
+                    .get(relay_or(relay.as_deref(), "/api/space/dsn", space_weather::nasa_dsn_url()))
+                    .send()
+                    .await
+                {
                     Ok(resp) if resp.status().is_success() => {
                         if let Ok(body) = resp.text().await {
                             let links = space_weather::parse_nasa_dsn_xml(&body);
@@ -1850,7 +1905,11 @@ async fn native_feed_supervisor(
                 }
 
                 // Argovis robotic ocean floats (24h rolling)
-                let mut argo_req = client.get(ocean::argovis_url(Utc::now()));
+                let mut argo_req = client.get(relay_or(
+                    relay.as_deref(),
+                    "/api/ocean/argovis",
+                    ocean::argovis_url(Utc::now()),
+                ));
                 if let Some(ref k) = argo_key {
                     argo_req = argo_req.header("x-argokey", k);
                 }
@@ -1879,7 +1938,15 @@ async fn native_feed_supervisor(
                 }
 
                 // IOOS underwater ocean gliders
-                if let Ok(resp) = client.get(ocean::ioos_gliders_url(Utc::now())).send().await {
+                if let Ok(resp) = client
+                    .get(relay_or(
+                        relay.as_deref(),
+                        "/api/ocean/gliders",
+                        ocean::ioos_gliders_url(Utc::now()),
+                    ))
+                    .send()
+                    .await
+                {
                     if resp.status().is_success() {
                         if let Ok(body) = resp.text().await {
                             let gliders = ocean::parse_ioos_gliders_json(&body);
@@ -1923,7 +1990,11 @@ async fn native_feed_supervisor(
             let mut cycle = 0u64;
             while is_active_gen(&gen_arc, my_gen) {
                 // USGS Earthquakes (every 60s)
-                match client.get(events::usgs_quakes_url()).send().await {
+                match client
+                    .get(relay_or(relay.as_deref(), "/api/events/quakes", events::usgs_quakes_url()))
+                    .send()
+                    .await
+                {
                     Ok(resp) if resp.status().is_success() => {
                         if let Ok(body) = resp.text().await {
                             let quakes = events::parse_usgs_earthquakes(&body);
@@ -1949,7 +2020,7 @@ async fn native_feed_supervisor(
                 // NOAA NWS Extreme/Severe Alerts (every 2 min)
                 if cycle % 2 == 0 {
                     match client
-                        .get(events::nws_alerts_url())
+                        .get(relay_or(relay.as_deref(), "/api/events/nws", events::nws_alerts_url()))
                         .header("Accept", "application/geo+json")
                         .send()
                         .await
@@ -2021,14 +2092,22 @@ async fn native_feed_supervisor(
                     }
 
                     let mut all_events = Vec::new();
-                    if let Ok(resp) = client.get(events::usgs_volcanoes_url()).send().await {
+                    if let Ok(resp) = client
+                        .get(relay_or(relay.as_deref(), "/api/events/volcanoes", events::usgs_volcanoes_url()))
+                        .send()
+                        .await
+                    {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
                                 all_events.extend(events::parse_usgs_volcanoes(&body));
                             }
                         }
                     }
-                    if let Ok(resp) = client.get(events::nasa_eonet_url()).send().await {
+                    if let Ok(resp) = client
+                        .get(relay_or(relay.as_deref(), "/api/events/eonet", events::nasa_eonet_url()))
+                        .send()
+                        .await
+                    {
                         if resp.status().is_success() {
                             if let Ok(body) = resp.text().await {
                                 all_events.extend(events::parse_nasa_eonet(&body));
@@ -2153,13 +2232,14 @@ async fn native_feed_supervisor(
                     }
 
                     // Live Geolocated World, Military & Subsea Cable Fault News RSS (5m)
+                    let r_opt = relay.as_deref();
                     let news_feeds = [
-                        (events::bbc_world_rss_url(relay.as_deref()), "BBC-WORLD"),
-                        (events::aljazeera_rss_url(relay.as_deref()), "AL-JAZEERA"),
-                        (events::dw_world_rss_url().to_string(), "DW-WORLD"),
-                        (events::france24_rss_url().to_string(), "FRANCE24"),
-                        (events::guardian_world_rss_url().to_string(), "GUARDIAN"),
-                        (global_intel::subtelforum_faults_rss_url().to_string(), "SUBTEL-CABLE"),
+                        (events::bbc_world_rss_url(r_opt), "BBC-WORLD"),
+                        (events::aljazeera_rss_url(r_opt), "AL-JAZEERA"),
+                        (relay_or(r_opt, "/api/news/dw", events::dw_world_rss_url()), "DW-WORLD"),
+                        (relay_or(r_opt, "/api/news/france24", events::france24_rss_url()), "FRANCE24"),
+                        (relay_or(r_opt, "/api/news/guardian", events::guardian_world_rss_url()), "GUARDIAN"),
+                        (relay_or(r_opt, "/api/news/subtelforum", global_intel::subtelforum_faults_rss_url()), "SUBTEL-CABLE"),
                     ];
                     let news_futs = news_feeds.into_iter().map(|(u, tag)| {
                         let c = client.clone();
@@ -2797,20 +2877,22 @@ async fn native_feed_supervisor(
             .or_else(|| std::env::var("FRED_API_KEY").ok())
             .filter(|s| !s.trim().is_empty());
 
+        let relay = relay_url.clone();
         tokio::spawn(async move {
             let mut cycle = 0u64;
             while is_active_gen(&gen_arc, my_gen) {
+                let r_opt = relay.as_deref();
                 // 12a. Global Finance & Macro: Frankfurter FX + CoinGecko (BTC/ETH/Gold) + US Treasury Debt + optional FRED
                 let fx_f = client
-                    .get(global_intel::frankfurter_fx_url())
+                    .get(relay_or(r_opt, "/api/intel/fx", global_intel::frankfurter_fx_url()))
                     .timeout(std::time::Duration::from_secs(8))
                     .send();
                 let cg_f = client
-                    .get(global_intel::coingecko_macro_url())
+                    .get(relay_or(r_opt, "/api/intel/crypto", global_intel::coingecko_macro_url()))
                     .timeout(std::time::Duration::from_secs(8))
                     .send();
                 let debt_f = client
-                    .get(global_intel::us_treasury_debt_url())
+                    .get(relay_or(r_opt, "/api/intel/debt", global_intel::us_treasury_debt_url()))
                     .timeout(std::time::Duration::from_secs(8))
                     .send();
                 let (fx_r, cg_r, debt_r) = tokio::join!(fx_f, cg_f, debt_f);
@@ -2903,7 +2985,11 @@ async fn native_feed_supervisor(
                 ];
                 let ec_futs = eu_grids.iter().map(|&(code, cname)| {
                     let c = client.clone();
-                    let u = global_intel::energy_charts_signal_url(code);
+                    let u = relay_or(
+                        r_opt,
+                        &format!("/api/intel/energy-charts?country={code}"),
+                        global_intel::energy_charts_signal_url(code),
+                    );
                     async move {
                         let res = match c.get(&u).timeout(std::time::Duration::from_secs(7)).send().await {
                             Ok(r) if r.status().is_success() => {
@@ -2934,7 +3020,7 @@ async fn native_feed_supervisor(
 
                 // 12c. Safecast Global Live Radiation Monitors (zero key, CC0)
                 match client
-                    .get(global_intel::safecast_measurements_url())
+                    .get(relay_or(r_opt, "/api/intel/safecast", global_intel::safecast_measurements_url()))
                     .timeout(std::time::Duration::from_secs(10))
                     .send()
                     .await
@@ -2970,7 +3056,7 @@ async fn native_feed_supervisor(
                         String::from_utf8(b).ok()
                     } else {
                         match client
-                            .get(global_intel::peeringdb_top_facilities_url())
+                            .get(relay_or(r_opt, "/api/intel/peeringdb", global_intel::peeringdb_top_facilities_url()))
                             .timeout(std::time::Duration::from_secs(12))
                             .send()
                             .await
@@ -3015,12 +3101,22 @@ async fn native_feed_supervisor(
                     };
                     let neo_txt = match neo_body {
                         Some(s) => Some(s),
-                        None => match client
-                            .get(global_intel::nasa_neows_today_url(nasa_key.as_deref()))
-                            .timeout(std::time::Duration::from_secs(10))
-                            .send()
-                            .await
-                        {
+                        None => {
+                            let neo_url = if let Some(base) = r_opt {
+                                if let Some(ref k) = nasa_key {
+                                    format!("{}/api/intel/neows?key={k}", base.trim_end_matches('/'))
+                                } else {
+                                    format!("{}/api/intel/neows", base.trim_end_matches('/'))
+                                }
+                            } else {
+                                global_intel::nasa_neows_today_url(nasa_key.as_deref())
+                            };
+                            match client
+                                .get(neo_url)
+                                .timeout(std::time::Duration::from_secs(10))
+                                .send()
+                                .await
+                            {
                             Ok(r) if r.status().is_success() => {
                                 if let Ok(txt) = r.text().await {
                                     crate::config::write_cache_file(
@@ -3033,7 +3129,8 @@ async fn native_feed_supervisor(
                                 }
                             }
                             _ => None,
-                        },
+                            }
+                        }
                     };
                     if let Some(txt) = neo_txt {
                         let neos = global_intel::parse_nasa_neows_json(&txt);
@@ -5836,8 +5933,9 @@ pub fn request_street_tiles(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, 
 /// Resolves exact street/landmark coordinates for a breaking news item via Photon search
 /// so users can pin breaking events down to the exact street on the zoomed-in OSM street map!
 pub fn request_news_street_geocode(state: SharedTelemetry, news_id: String) {
-    let (query, bias_lat, bias_lon) = {
+    let (query, bias_lat, bias_lon, active_relay) = {
         let Ok(mut g) = state.lock() else { return };
+        let r_opt = g.active_relay_url.clone();
         let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) else {
             return;
         };
@@ -5846,14 +5944,22 @@ pub fn request_news_street_geocode(state: SharedTelemetry, news_id: String) {
         }
         item.geocode_attempted = true;
         let q = events::extract_specific_location_query(&item.title, &item.summary, &item.region_label);
-        (q, item.lat_deg, item.lon_deg)
+        (q, item.lat_deg, item.lon_deg, r_opt)
     };
 
     #[cfg(not(target_arch = "wasm32"))]
     {
         shared_bg_runtime().spawn(async move {
             let client = shared_http_client();
-            let url = events::photon_search_url(&query, Some(bias_lat), Some(bias_lon));
+            let url = if let Some(ref base) = active_relay {
+                format!(
+                    "{}/api/geo/search?q={}&lat={bias_lat:.2}&lon={bias_lon:.2}",
+                    base.trim_end_matches('/'),
+                    percent_encode_param(&query)
+                )
+            } else {
+                events::photon_search_url(&query, Some(bias_lat), Some(bias_lon))
+            };
             if let Ok(resp) = client
                 .get(&url)
                 .timeout(std::time::Duration::from_secs(6))
@@ -5880,15 +5986,17 @@ pub fn request_news_street_geocode(state: SharedTelemetry, news_id: String) {
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (query, bias_lat, bias_lon);
+        let _ = (query, bias_lat, bias_lon, active_relay);
     }
 }
 
 /// Fetches and parses the full editorial text of a news article natively in Rust
-/// (stripping scripts/nav/ads) for display inside TERRA-MCTL's styled Article Reader modal.
+/// (via `terra-relay` `/api/news/article` cache when configured, or direct HTML fallback),
+/// unlocking Full Article Reader on both Native Desktop AND WASM!
 pub fn request_news_article_body(state: SharedTelemetry, news_id: String) {
-    let url = {
+    let (url, active_relay) = {
         let Ok(mut g) = state.lock() else { return };
+        let relay = g.active_relay_url.clone();
         let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) else {
             return;
         };
@@ -5896,15 +6004,25 @@ pub fn request_news_article_body(state: SharedTelemetry, news_id: String) {
             return;
         }
         item.article_fetching = true;
-        item.url.clone()
+        (item.url.clone(), relay)
+    };
+
+    let fetch_url = if let Some(ref base) = active_relay {
+        format!(
+            "{}/api/news/article?url={}",
+            base.trim_end_matches('/'),
+            percent_encode_param(&url)
+        )
+    } else {
+        url.clone()
     };
 
     #[cfg(not(target_arch = "wasm32"))]
     {
         shared_bg_runtime().spawn(async move {
             let client = shared_http_client();
-            let extracted = match client
-                .get(&url)
+            let mut extracted = match client
+                .get(&fetch_url)
                 .header("Accept", "text/html,application/xhtml+xml")
                 .timeout(std::time::Duration::from_secs(8))
                 .send()
@@ -5917,6 +6035,24 @@ pub fn request_news_article_body(state: SharedTelemetry, news_id: String) {
                     .and_then(|html| events::extract_article_body_from_html(&html)),
                 _ => None,
             };
+            // Fallback to direct article URL if relay rejected non-allowlisted domain
+            if extracted.is_none() && fetch_url != url {
+                if let Ok(resp) = client
+                    .get(&url)
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .timeout(std::time::Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        extracted = resp
+                            .text()
+                            .await
+                            .ok()
+                            .and_then(|html| events::extract_article_body_from_html(&html));
+                    }
+                }
+            }
             if let Ok(mut g) = state.lock() {
                 if let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) {
                     item.article_fetching = false;
@@ -5930,6 +6066,23 @@ pub fn request_news_article_body(state: SharedTelemetry, news_id: String) {
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = url;
+        wasm_bindgen_futures::spawn_local(async move {
+            let extracted = if active_relay.is_some() {
+                wasm_fetch_text(&fetch_url, &[])
+                    .await
+                    .ok()
+                    .and_then(|html| events::extract_article_body_from_html(&html))
+            } else {
+                None
+            };
+            if let Ok(mut g) = state.lock() {
+                if let Some(item) = g.news_items.iter_mut().find(|n| n.id == news_id) {
+                    item.article_fetching = false;
+                    if let Some(body) = extracted {
+                        item.article_body = Some(body);
+                    }
+                }
+            }
+        });
     }
 }

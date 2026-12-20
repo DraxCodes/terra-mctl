@@ -3069,6 +3069,230 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             extra_headers: vec![("Accept", "application/xml, text/xml")],
             persist_disk: true,
         }),
+        "/api/news/dw" => Ok(UpstreamSpec {
+            cache_key: "news:dw".into(),
+            url: "https://rss.dw.com/xml/rss-en-world".into(),
+            ttl: TTL_EVENTS,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: true,
+        }),
+        "/api/news/france24" => Ok(UpstreamSpec {
+            cache_key: "news:france24".into(),
+            url: "https://www.france24.com/en/rss".into(),
+            ttl: TTL_EVENTS,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: true,
+        }),
+        "/api/news/guardian" => Ok(UpstreamSpec {
+            cache_key: "news:guardian".into(),
+            url: "https://www.theguardian.com/world/rss".into(),
+            ttl: TTL_EVENTS,
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: true,
+        }),
+        "/api/news/article" => {
+            let params = parse_query_params(query);
+            let raw_url = params
+                .get("url")
+                .map(|s| s.trim())
+                .filter(|s| s.starts_with("https://") && s.len() <= 512)
+                .ok_or_else(|| (400, "Bad Request", "Missing or invalid HTTPS 'url'".into()))?;
+            let host = raw_url["https://".len()..]
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            const ALLOWED_NEWS_HOSTS: &[&str] = &[
+                "www.bbc.co.uk",
+                "www.bbc.com",
+                "bbc.co.uk",
+                "bbc.com",
+                "www.aljazeera.com",
+                "aljazeera.com",
+                "www.dw.com",
+                "dw.com",
+                "www.france24.com",
+                "france24.com",
+                "www.theguardian.com",
+                "theguardian.com",
+                "subtelforum.com",
+                "www.subtelforum.com",
+            ];
+            if !ALLOWED_NEWS_HOSTS.contains(&host.as_str()) {
+                return Err((403, "Forbidden", "Article host not in trusted news allowlist".into()));
+            }
+            let h = simple_fnv1a64(raw_url.as_bytes());
+            Ok(UpstreamSpec {
+                cache_key: format!("news:article:{h:016x}"),
+                url: raw_url.to_string(),
+                ttl: Duration::from_secs(1800),
+                content_type: "text/html; charset=utf-8",
+                extra_headers: vec![("Accept", "text/html,application/xhtml+xml")],
+                persist_disk: true,
+            })
+        }
+        "/api/space/aurora" => Ok(UpstreamSpec {
+            cache_key: "space:aurora".into(),
+            url: "https://services.swpc.noaa.gov/json/ovation_aurora_latest.json".into(),
+            ttl: Duration::from_secs(180),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/kp" => Ok(UpstreamSpec {
+            cache_key: "space:kp".into(),
+            url: "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json".into(),
+            ttl: Duration::from_secs(180),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/solar-wind-speed" => Ok(UpstreamSpec {
+            cache_key: "space:sw_speed".into(),
+            url: "https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json".into(),
+            ttl: Duration::from_secs(120),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/space/solar-wind-mag" => Ok(UpstreamSpec {
+            cache_key: "space:sw_mag".into(),
+            url: "https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json".into(),
+            ttl: Duration::from_secs(120),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/space/xray" => Ok(UpstreamSpec {
+            cache_key: "space:xray".into(),
+            url: "https://services.swpc.noaa.gov/json/goes/primary/xray-flares-latest.json".into(),
+            ttl: Duration::from_secs(120),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/space/scales" => Ok(UpstreamSpec {
+            cache_key: "space:scales".into(),
+            url: "https://services.swpc.noaa.gov/products/noaa-scales.json".into(),
+            ttl: Duration::from_secs(120),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: false,
+        }),
+        "/api/space/alerts" => Ok(UpstreamSpec {
+            cache_key: "space:alerts".into(),
+            url: "https://services.swpc.noaa.gov/products/alerts.json".into(),
+            ttl: Duration::from_secs(180),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/space/dsn" => Ok(UpstreamSpec {
+            cache_key: "space:dsn".into(),
+            url: "https://eyes.nasa.gov/dsn/data/dsn.xml".into(),
+            ttl: Duration::from_secs(15),
+            content_type: "application/xml; charset=utf-8",
+            extra_headers: vec![("Accept", "application/xml, text/xml")],
+            persist_disk: false,
+        }),
+        "/api/events/quakes" => Ok(UpstreamSpec {
+            cache_key: "events:quakes".into(),
+            url: "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson".into(),
+            ttl: Duration::from_secs(120),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/events/volcanoes" => Ok(UpstreamSpec {
+            cache_key: "events:volcanoes".into(),
+            url: "https://volcanoes.usgs.gov/vsc/api/volcanoApi/elevated".into(),
+            ttl: Duration::from_secs(900),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/events/eonet" => Ok(UpstreamSpec {
+            cache_key: "events:eonet".into(),
+            url: "https://eonet.gsfc.nasa.gov/api/v3/events?status=open&limit=100".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
+        "/api/events/nws" => Ok(UpstreamSpec {
+            cache_key: "events:nws".into(),
+            url: "https://api.weather.gov/alerts/active?status=actual&severity=Extreme,Severe,Moderate".into(),
+            ttl: Duration::from_secs(180),
+            content_type: "application/geo+json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/geo+json")],
+            persist_disk: true,
+        }),
+        "/api/ocean/argovis" => {
+            let now = Utc::now();
+            let start = (now - chrono::Duration::hours(24))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let end = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            Ok(UpstreamSpec {
+                cache_key: "ocean:argovis".into(),
+                url: format!(
+                    "https://argovis-api.colorado.edu/argo?startDate={start}&endDate={end}&compression=minimal"
+                ),
+                ttl: Duration::from_secs(900),
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: true,
+            })
+        }
+        "/api/ocean/gliders" => {
+            let cutoff = (Utc::now() - chrono::Duration::days(21))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            Ok(UpstreamSpec {
+                cache_key: "ocean:gliders".into(),
+                url: format!(
+                    "https://gliders.ioos.us/erddap/tabledap/allDatasets.json?datasetID%2Ctitle%2CminLatitude%2CmaxLatitude%2CminLongitude%2CmaxLongitude%2CmaxTime&maxTime%3E={cutoff}"
+                ),
+                ttl: Duration::from_secs(1800),
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: true,
+            })
+        }
+        "/api/geo/search" => {
+            let params = parse_query_params(query);
+            let q_raw = params
+                .get("q")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.len() <= 140)
+                .ok_or_else(|| (400, "Bad Request", "Missing or invalid 'q'".into()))?;
+            let encoded: String = q_raw
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                        (b as char).to_string()
+                    }
+                    b' ' => "+".to_string(),
+                    _ => format!("%{b:02X}"),
+                })
+                .collect();
+            let lat_opt = params.get("lat").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
+            let lon_opt = params.get("lon").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
+            let url = match (lat_opt, lon_opt) {
+                (Some(la), Some(lo)) => format!("https://photon.komoot.io/api/?q={encoded}&lat={la:.2}&lon={lo:.2}&limit=3"),
+                _ => format!("https://photon.komoot.io/api/?q={encoded}&limit=3"),
+            };
+            let h = simple_fnv1a64(format!("{}:{:?}:{:?}", q_raw.to_ascii_lowercase(), lat_opt.map(|v| v.round() as i32), lon_opt.map(|v| v.round() as i32)).as_bytes());
+            Ok(UpstreamSpec {
+                cache_key: format!("geo:search:{h:016x}"),
+                url,
+                ttl: Duration::from_secs(7 * 24 * 3600),
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: true,
+            })
+        }
         "/api/intel/fx" => Ok(UpstreamSpec {
             cache_key: "intel:fx".into(),
             url: "https://api.frankfurter.dev/v1/latest?base=USD".into(),
@@ -4039,5 +4263,22 @@ mod tests {
         assert!(wx_u.contains("-82.5"));
         assert!(wx_u.contains("82.5"));
         assert!(aq_u.contains("us_aqi"));
+    }
+
+    #[test]
+    fn phase3_routes_and_article_ssrf_allowlist_work() {
+        assert!(resolve_upstream("/api/space/aurora", "").is_ok());
+        assert!(resolve_upstream("/api/space/dsn", "").is_ok());
+        assert!(resolve_upstream("/api/events/quakes", "").is_ok());
+        assert!(resolve_upstream("/api/events/nws", "").is_ok());
+        assert!(resolve_upstream("/api/ocean/argovis", "").is_ok());
+        assert!(resolve_upstream("/api/news/guardian", "").is_ok());
+        assert!(resolve_upstream("/api/geo/search", "q=Manchester+Airport&lat=53.35&lon=-2.27").is_ok());
+
+        // Allowed trusted HTTPS news article succeeds
+        assert!(resolve_upstream("/api/news/article", "url=https%3A%2F%2Fwww.bbc.co.uk%2Fnews%2Fworld-123").is_ok());
+        // Localhost / non-allowlisted / HTTP SSRF attempts MUST be rejected!
+        assert!(resolve_upstream("/api/news/article", "url=http%3A%2F%2F127.0.0.1%3A8787%2Fhealth").is_err());
+        assert!(resolve_upstream("/api/news/article", "url=https%3A%2F%2F169.254.169.254%2Flatest").is_err());
     }
 }

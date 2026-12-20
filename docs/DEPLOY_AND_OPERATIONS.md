@@ -153,17 +153,38 @@ When ready to expose `terra-relay` on a public HTTPS domain via Nginx Proxy Mana
 
 ---
 
-## 7. Smart Caching Architecture & Rate-Limit Budget
+### Refreshing Static Aviation Databases (`~/terra-mctl/data/`, ~111 MB total)
+`terra-relay` loads **OpenSky Aircraft Database** (`~520k` airframes), **tar1090-db** (`~650k` airframes), and **OurAirports** (`~86k` airports) directly into RAM on startup from `/data/static` (`~/terra-mctl/data/`):
+```bash
+mkdir -p ~/terra-mctl/data
+curl -fsSL -o ~/terra-mctl/data/airports.csv https://davidmegginson.github.io/ourairports-data/airports.csv
+curl -fsSL -o ~/terra-mctl/data/aircraftDatabase.csv https://opensky-network.org/datasets/metadata/aircraftDatabase.csv
+curl -fsSL -o ~/terra-mctl/data/tar1090_aircraft.csv.gz https://raw.githubusercontent.com/wiedehopf/tar1090-db/csv/aircraft.csv.gz
+cd ~/terra-mctl/deploy && docker compose restart terra-relay
+```
 
-To guarantee zero upstream `429` errors and minimal bandwidth across all feeds:
+---
+
+## 7. Smart Caching Architecture, Storage Budget (< 250 GiB) & Rate-Limit Matrix
+
+### Total `antax` Storage Budget (Hard-Capped Well Below 250 GiB)
+- **`planet.pmtiles`** (`~/terra-mctl/tiles/`): **130.8 GiB** (full planet z=0..15)
+- **Static Aviation DBs** (`~/terra-mctl/data/`): **~0.11 GiB** (OpenSky + tar1090-db + OurAirports)
+- **Persistent NVMe Feed/Radar/GIBS/Article Cache** (`~/terra-mctl/cache/`): **Hard-capped at 2.0 GiB** by hourly background LRU eviction sweeper in `terra-relay`
+- **Valkey + TimescaleDB Docker Volumes**: **~2–5 GiB** (bounded retention policies: 14d tracks, 30d snapshots, 90d radiation, 365d macro)
+- **Grand Total:** **~133–138 GiB** (>110 GiB headroom below the 250 GiB ceiling!)
+
+### Complete Cache Matrix (Zero Direct Client Rate-Limit Hammering)
 
 | Data Layer | Client Cache (Windows / WASM) | Server Cache (`antax` `terra-relay`) | Why This Never Hits Rate Limits |
 |---|---|---|---|
-| **Vector Map Tiles (`.pbf`)** | RAM (180 tiles, viewport-aware LRU) + SSD `%LOCALAPPDATA%\terra-mctl\vcache\` | Local 130.8 GiB `planet.pmtiles` on NVMe (`<1 ms`, zero external calls!) + OpenFreeMap NVMe disk cache | Infinite-sharpness z=0..15 worldwide maps with zero upstream API dependency |
-| **Aircraft Flight Plans & Airframe Specs (HexDB)** | RAM + Disk `%LOCALAPPDATA%\terra-mctl\cache\aircraft_enrichment.json` + `airport_cache.json` | N/A (lazy on-click only) | **30-day airframe TTL** (registration/model never change) + **12-hour per-callsign flight plan TTL** (a 10-hour flight is queried **once**, never reloaded!) + **90-day airport coords TTL** |
-| **Global ADS-B Aircraft** | 1 GET every 20s to `/api/aircraft/global` + 60 FPS dead-reckoning (90s clamp) | Active collector sweeps 20 hubs politely (1.1s spacing, OpenSky 60s w/ 5m 429 cooldown, 240s merge) | Clients make **0** direct OpenSky/ADSB.lol/ADSB.fi requests when relay is set |
-| **Viewport ADS-B Point Queries** | 25s–45s per 2° cell | Snapped to 0.5° grid cell, 30s RAM cache, `adsb.lol` → `adsb.fi` fallback | Neighboring views share one cached server entry |
-| **Satellites (SGP4 Orbital Elements)** | Disk `satellites_gp.json` (3h fresh / 48h warm startup) + 60 FPS local SGP4 | Active collector refreshes every 2h + NVMe `satellites_all.json` | 600+ satellites load in 1 tiny gzipped request; 0 CelesTrak hits on restarts |
-| **Global Weather & Sat IR/IMERG** | Disk `open_meteo_global_wx.json` (6h), `gibs_imerg_global.bin` (3h), shared Open-Meteo 429 cooldown | Proxy cached | Zooming/panning never triggers burst weather calls |
-| **Global Intel (PeeringDB, NeoWs, FX, Debt, Safecast)** | Disk cache (3h–24h) | RAM + NVMe disk cache (5m–24h) with STALE-DISK fallback | Survives restarts & upstream outages warm |
+| **Vector Map Tiles (`.pbf`)** | RAM (180 tiles, viewport LRU) + SSD `%LOCALAPPDATA%\terra-mctl\vcache\` | Local 130.8 GiB `planet.pmtiles` on NVMe (`2–4 ms`, zero external calls!) | Infinite-sharpness z=0..15 worldwide maps with zero internet dependency |
+| **Aircraft Specs, Airports & Routes** | Disk `aircraft_enrichment.json` (30d spec / 12h route) + `airport_cache.json` (90d) | **~700k local airframes** (OpenSky + tar1090-db) + **86k local airports** (OurAirports) in RAM (`<1 ms`) + shared 12h NVMe route cache | **0** HexDB calls for airframes & airports; multi-hour flight plans queried once across all devices |
+| **Global ADS-B Aircraft** | 1 GET every 20s to `/api/aircraft/global` + 60 FPS dead-reckoning (90s clamp) | Active collector sweeps 20 hubs politely (1.1s spacing, OpenSky 60s w/ 5m cooldown, 240s merge) | Clients make **0** direct OpenSky/ADSB.lol/ADSB.fi requests |
+| **Global Maritime AIS Ships** | 1 GET every 30s to `/api/ships/global` (skips client WS) | 24/7 Digitraffic REST + Open Waters AIS WS rotating 8 global chokepoints (25m retention) | Instant worldwide vessels on frame 1; zero duplicate WebSockets |
+| **Global & Pinpoint Weather / AQ** | Disk `open_meteo_global_wx.json` + local METAR/NDBC merge | 30m active global 24×12 collector + 0.1° (~11 km) snapped pinpoint/batch cache (15m TTL + NVMe STALE) | Eliminates Open-Meteo `429` bursts across zoom/pan and multiple devices |
+| **Doppler Radar & NASA GIBS Sat** | RAM frame cache + disk `gibs_*.bin` | NVMe PNG cache: RainViewer (15m TTL) + NASA GIBS IR/IMERG (45m TTL) | Instant startup radar & cloud composites |
+| **Space Weather, Quakes, Disasters & Ocean** | Standard feed cadence | RAM + NVMe disk cache (15s DSN · 2–3m SWPC/Quakes/NWS · 15–30m Volcanoes/Argovis/Gliders) | Collapses all clients onto one shared polite upstream pull |
+| **World News, Photon & Article Reader** | In-memory reader cache | 5m RSS cache + 7-day NVMe Photon geocode cache + 30m SSRF-allowlisted HTML article proxy | Unlocks Full Article Reader on WASM + zero repeat geocoding |
+| **Global Intel (FX, Crypto, Debt, Grid, Rad, PeeringDB, NeoWs)** | Disk cache (3h–24h) | RAM + NVMe disk cache (5m–24h) with STALE-DISK fallback | Survives restarts & upstream outages warm |
 | **Transport Compression** | `reqwest` gzip enabled | Automatic `Content-Encoding: gzip` on all responses > 1 KiB | Cuts Tailscale/Wi-Fi transfer size by 4x–8x |
