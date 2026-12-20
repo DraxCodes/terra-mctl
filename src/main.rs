@@ -1,6 +1,6 @@
 use clap::Parser;
 
-use terra_mctl::config::{AppConfig, LayerPreset, ProjectionMode, StyleTheme};
+use terra_mctl::config::{AppConfig, LayerPreset, MapStyle, ProjectionMode, StyleTheme};
 
 /// TERRA-MCTL — 1:1 WGS-84 Real-Time Planetary & Oceanic Observatory
 #[derive(Parser, Debug)]
@@ -13,6 +13,14 @@ struct Cli {
     /// Projection mode: globe | flat
     #[arg(short, long)]
     projection: Option<String>,
+
+    /// Surface map imagery style: vector | satellite | hybrid
+    #[arg(long)]
+    map_style: Option<String>,
+
+    /// Initial headless camera view: orbital | cockpit | chase
+    #[arg(long)]
+    camera_view: Option<String>,
 
     /// Layer preset: all | weather | storms | aviation | maritime | defense | orbital | energy | finance | infra | seismic | clean
     #[arg(long)]
@@ -145,6 +153,13 @@ fn main() {
             _ => ProjectionMode::Globe3D,
         };
     }
+    if let Some(ref ms) = cli.map_style {
+        config.map_style = match ms.trim().to_ascii_lowercase().as_str() {
+            "sat" | "satellite" => MapStyle::Satellite,
+            "hyb" | "hybrid" => MapStyle::Hybrid,
+            _ => MapStyle::Vector,
+        };
+    }
     if let Some(ref p) = cli.preset {
         if let Some(pr) = LayerPreset::from_name(p) {
             config.layers.apply_preset(pr);
@@ -199,6 +214,7 @@ fn main() {
     config.screenshot_width = cli.width;
     config.screenshot_height = cli.height;
     config.screenshot_select_target = cli.select_target;
+    config.screenshot_camera_view = cli.camera_view;
     config.screenshot_open_dossier = cli.open_dossier;
 
     if let Some(path) = cli.screenshot {

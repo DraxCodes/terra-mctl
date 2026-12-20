@@ -2,13 +2,57 @@
 //! non-collapsing 3D<->2D projection transition, ellipsoid ray occlusion, high-altitude
 //! satellite framing (e.g. GPS at 20,200 km), and ENU screen-space heading projection.
 
-use glam::{DMat4, DVec3, Mat4, Vec2, Vec3};
+use glam::{DMat3, DMat4, DVec3, Mat4, Vec2, Vec3};
 
 use crate::config::ProjectionMode;
 use crate::geodesy::{
     enu_basis, geodetic_to_flat_vec2, geodetic_to_world_dvec3, FLAT_MAP_HALF_HEIGHT,
-    FLAT_MAP_HALF_WIDTH, WGS84_A_KM, WGS84_B_NORM,
+    FLAT_MAP_HALF_WIDTH, WGS84_A_KM, WGS84_A_M, WGS84_B_NORM,
 };
+use crate::wireframe::solid_aircraft::aircraft_basis;
+
+/// Active camera framing mode: standard planetary orbit, pilot's-eye cockpit view,
+/// or trailing 3D chase camera with skinned airframe rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CameraViewMode {
+    #[default]
+    Orbital,
+    Cockpit(String),
+    Chase(String),
+}
+
+impl CameraViewMode {
+    pub fn followed_aircraft(&self) -> Option<&str> {
+        match self {
+            CameraViewMode::Cockpit(id) | CameraViewMode::Chase(id) => Some(id.as_str()),
+            CameraViewMode::Orbital => None,
+        }
+    }
+
+    pub fn is_flight_view(&self) -> bool {
+        !matches!(self, CameraViewMode::Orbital)
+    }
+}
+
+/// Real-time double-precision flight camera pose & aircraft body frame for Cockpit / Chase views.
+#[derive(Debug, Clone, Copy)]
+pub struct FlightCameraPose {
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub real_alt_m: f64,
+    pub visual_alt_m: f64,
+    pub body: DMat3,
+    pub origin_world: DVec3,
+    pub eye_world: DVec3,
+    pub target_world: DVec3,
+    pub up_world: DVec3,
+    pub fov_y_rad: f64,
+    pub near_m: f64,
+    pub is_cockpit: bool,
+    pub heading_deg: f64,
+    pub pitch_deg: f64,
+    pub roll_deg: f64,
+}
 
 /// Shared physical anchor used consistently across GPU rendering, mouse picking, HUD callouts, and Fly-To.
 #[derive(Debug, Clone, Copy)]
@@ -191,11 +235,23 @@ pub struct PlanetCamera {
     pub target_flat_center: Vec2,
     pub flat_zoom: f64,
     pub target_flat_zoom: f64,
+
+    /// Active flight camera mode (Orbital / Cockpit / Chase) + smoothed flight pose
+    pub view_mode: CameraViewMode,
+    pub flight_pose: Option<FlightCameraPose>,
+    pub look_yaw_rad: f64,
+    pub look_pitch_rad: f64,
+    pub chase_dist_mul: f64,
+    smooth_flight_hdg_deg: Option<f64>,
+    smooth_flight_pitch_deg: f64,
+    smooth_flight_roll_deg: f64,
 }
 
 impl PlanetCamera {
     pub const MIN_ALTITUDE_KM: f64 = 0.8;
     pub const MAX_ALTITUDE_KM: f64 = 72_000.0;
+    /// Visual ground datum matching the 3,470m vector airport runways (+15m clearance)
+    pub const FLIGHT_GROUND_DATUM_M: f64 = 3_485.0;
 
     pub fn new(lat_deg: f64, lon_deg: f64, altitude_km: f64, aspect: f64) -> Self {
         let alt = altitude_km.clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
@@ -217,7 +273,162 @@ impl PlanetCamera {
             target_flat_center: Vec2::ZERO,
             flat_zoom: 1.0,
             target_flat_zoom: 1.0,
+            view_mode: CameraViewMode::Orbital,
+            flight_pose: None,
+            look_yaw_rad: 0.0,
+            look_pitch_rad: 0.0,
+            chase_dist_mul: 1.0,
+            smooth_flight_hdg_deg: None,
+            smooth_flight_pitch_deg: 0.0,
+            smooth_flight_roll_deg: 0.0,
         }
+    }
+
+    pub fn set_view_mode(&mut self, mode: CameraViewMode) {
+        if mode == self.view_mode {
+            return;
+        }
+        if mode.is_flight_view() {
+            // Flight views are always 3D globe perspective
+            self.morph = 0.0;
+            self.morph_linear = 0.0;
+            self.target_morph = 0.0;
+            self.look_yaw_rad = 0.0;
+            self.look_pitch_rad = 0.0;
+            self.chase_dist_mul = 1.0;
+            if self.view_mode.followed_aircraft() != mode.followed_aircraft() {
+                self.smooth_flight_hdg_deg = None;
+                self.smooth_flight_pitch_deg = 0.0;
+                self.smooth_flight_roll_deg = 0.0;
+            }
+        } else {
+            if let Some(fp) = self.flight_pose {
+                self.focus_on(
+                    fp.lat_deg,
+                    fp.lon_deg,
+                    Some((fp.real_alt_m / 1000.0 * 3.5).clamp(25.0, 220.0)),
+                );
+            }
+            self.flight_pose = None;
+            self.smooth_flight_hdg_deg = None;
+        }
+        self.view_mode = mode;
+    }
+
+    pub fn exit_flight_view(&mut self) {
+        self.set_view_mode(CameraViewMode::Orbital);
+    }
+
+    pub fn reset_flight_look(&mut self) {
+        self.look_yaw_rad = 0.0;
+        self.look_pitch_rad = 0.0;
+        self.chase_dist_mul = 1.0;
+    }
+
+    /// Update the smoothed Cockpit or Chase camera pose from live aircraft kinematics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_flight_pose(
+        &mut self,
+        dt_sec: f32,
+        lat_deg: f64,
+        lon_deg: f64,
+        real_alt_m: f64,
+        heading_deg: f64,
+        pitch_deg: f64,
+        roll_deg: f64,
+        cockpit_eye_local: Vec3,
+        chase_offset_local: Vec3,
+    ) {
+        let is_cockpit = matches!(self.view_mode, CameraViewMode::Cockpit(_));
+        if !self.view_mode.is_flight_view() {
+            self.flight_pose = None;
+            return;
+        }
+        let dt = dt_sec.clamp(0.001, 0.1) as f64;
+        let k = 1.0 - (-(if is_cockpit { 7.0 } else { 5.5 }) * dt).exp();
+
+        let sm_hdg = match self.smooth_flight_hdg_deg {
+            Some(prev) => {
+                let diff = ((heading_deg - prev + 540.0).rem_euclid(360.0)) - 180.0;
+                (prev + diff * k).rem_euclid(360.0)
+            }
+            None => heading_deg.rem_euclid(360.0),
+        };
+        self.smooth_flight_hdg_deg = Some(sm_hdg);
+        self.smooth_flight_pitch_deg += (pitch_deg - self.smooth_flight_pitch_deg) * k;
+        self.smooth_flight_roll_deg += (roll_deg - self.smooth_flight_roll_deg) * k;
+
+        let visual_alt_m = Self::FLIGHT_GROUND_DATUM_M + real_alt_m.max(0.0);
+        let origin_world = geodetic_to_world_dvec3(lat_deg, lon_deg, visual_alt_m);
+        let body = aircraft_basis(
+            lat_deg,
+            lon_deg,
+            sm_hdg.to_radians(),
+            self.smooth_flight_pitch_deg.to_radians(),
+            self.smooth_flight_roll_deg.to_radians(),
+        );
+
+        let (eye_world, target_world, up_world, fov_y_rad, near_m) = if is_cockpit {
+            // Place pilot eye slightly forward of windshield so exterior fuselage never occludes view
+            let eye_local = cockpit_eye_local.as_dvec3();
+            let eye = origin_world + body * eye_local / WGS84_A_M;
+            let (sy, cy) = self.look_yaw_rad.sin_cos();
+            let (sp, cp) = self.look_pitch_rad.sin_cos();
+            // Local +X forward, +Y up, +Z starboard
+            let look_local = DVec3::new(cy * cp, sp, sy * cp);
+            let look_world = (body * look_local).normalize();
+            let target = eye + look_world * (500.0 / WGS84_A_M);
+            (eye, target, body.y_axis, 68.0_f64.to_radians(), 12.0)
+        } else {
+            // Orbitable chase camera behind & slightly above the 3D skinned aircraft
+            let base = chase_offset_local.as_dvec3() * self.chase_dist_mul.clamp(0.55, 3.2);
+            let dist_xz = base.x.hypot(base.z).max(12.0);
+            let base_pitch = (base.y / dist_xz).atan();
+            let orb_pitch = (base_pitch + self.look_pitch_rad).clamp(-0.65, 1.15);
+            let orb_yaw = self.look_yaw_rad;
+            let total_dist = base.length().max(16.0);
+            let (sy, cy) = orb_yaw.sin_cos();
+            let (sp, cp) = orb_pitch.sin_cos();
+            // Behind aircraft at yaw=0 -> local (-X, +Y, 0)
+            let local_off = DVec3::new(-cy * cp * total_dist, sp * total_dist, sy * cp * total_dist);
+            // Keep chase camera upright with local ENU up blended with gentle bank feel
+            let (_, _, enu_up) = enu_basis(lat_deg, lon_deg);
+            let eye = origin_world + body * local_off / WGS84_A_M;
+            let target = origin_world + body.x_axis * (6.0 / WGS84_A_M);
+            let up = enu_up.lerp(body.y_axis, 0.35).normalize();
+            let near_m = (total_dist * 0.12).clamp(3.0, 20.0);
+            (eye, target, up, 52.0_f64.to_radians(), near_m)
+        };
+
+        // Keep orbital/tile-streaming lat/lon/altitude synced to the aircraft!
+        self.lat_deg = lat_deg.clamp(-85.0, 85.0);
+        self.lon_deg = lon_deg;
+        self.target_lat_deg = self.lat_deg;
+        self.target_lon_deg = self.lon_deg;
+        self.altitude_km = (real_alt_m / 1000.0).max(Self::MIN_ALTITUDE_KM);
+        self.target_altitude_km = self.altitude_km;
+        self.distance = 1.0 + self.altitude_km / WGS84_A_KM;
+        self.morph = 0.0;
+        self.morph_linear = 0.0;
+        self.target_morph = 0.0;
+
+        self.flight_pose = Some(FlightCameraPose {
+            lat_deg,
+            lon_deg,
+            real_alt_m,
+            visual_alt_m,
+            body,
+            origin_world,
+            eye_world,
+            target_world,
+            up_world,
+            fov_y_rad,
+            near_m,
+            is_cockpit,
+            heading_deg: sm_hdg,
+            pitch_deg: self.smooth_flight_pitch_deg,
+            roll_deg: self.smooth_flight_roll_deg,
+        });
     }
 
     pub fn set_projection(&mut self, mode: ProjectionMode) {
@@ -295,6 +506,21 @@ impl PlanetCamera {
 
     pub fn orbit_drag(&mut self, dx_px: f32, dy_px: f32, viewport_h: f32) {
         let vh = viewport_h.max(1.0) as f64;
+        if self.view_mode.is_flight_view() {
+            let sens = 2.6 / vh;
+            if matches!(self.view_mode, CameraViewMode::Cockpit(_)) {
+                self.look_yaw_rad =
+                    (self.look_yaw_rad + dx_px as f64 * sens).clamp(-1.45, 1.45);
+                self.look_pitch_rad =
+                    (self.look_pitch_rad - dy_px as f64 * sens).clamp(-0.65, 0.55);
+            } else {
+                self.look_yaw_rad =
+                    (self.look_yaw_rad + dx_px as f64 * sens).rem_euclid(std::f64::consts::TAU);
+                self.look_pitch_rad =
+                    (self.look_pitch_rad + dy_px as f64 * sens).clamp(-0.55, 0.95);
+            }
+            return;
+        }
         if self.morph > 0.5 {
             let world_per_px = (2.0 * self.flat_half_height()) / vh;
             self.target_flat_center.x = (self.target_flat_center.x
@@ -318,6 +544,14 @@ impl PlanetCamera {
 
     pub fn zoom(&mut self, delta: f32) {
         let clamped_delta = delta.clamp(-4.0, 4.0) as f64;
+        if matches!(self.view_mode, CameraViewMode::Chase(_)) {
+            let factor = (-clamped_delta * 0.12).exp();
+            self.chase_dist_mul = (self.chase_dist_mul * factor).clamp(0.55, 3.2);
+            return;
+        }
+        if matches!(self.view_mode, CameraViewMode::Cockpit(_)) {
+            return;
+        }
         if self.morph > 0.5 {
             let factor = (clamped_delta * 0.14).exp();
             self.target_flat_zoom = (self.target_flat_zoom * factor).clamp(0.95, 4_000.0);
@@ -438,7 +672,25 @@ impl PlanetCamera {
         DVec3::ZERO.lerp(flat_target, self.morph as f64)
     }
 
-    pub fn view_proj_mat4(&self) -> (Mat4, Vec3, Vec3, Vec3) {
+    pub fn view_proj_mat4_and_proj(&self) -> (Mat4, DMat4, Vec3, Vec3, Vec3) {
+        if let Some(fp) = self.flight_pose {
+            let view = DMat4::look_at_rh(fp.eye_world, fp.target_world, fp.up_world);
+            let near = (fp.near_m / WGS84_A_M).max(1e-7);
+            let far = 48.0;
+            let proj = DMat4::perspective_rh(fp.fov_y_rad, self.aspect, near, far);
+            let vp = (proj * view).as_mat4();
+            let fwd = (fp.target_world - fp.eye_world).normalize();
+            let right = fwd.cross(fp.up_world).normalize();
+            let up = right.cross(fwd).normalize();
+            return (
+                vp,
+                proj,
+                fp.eye_world.as_vec3(),
+                right.as_vec3(),
+                up.as_vec3(),
+            );
+        }
+
         let eye = self.eye_world_dvec3();
         let target = self.target_world_dvec3();
         let view = DMat4::look_at_rh(eye, target, DVec3::Y);
@@ -459,7 +711,12 @@ impl PlanetCamera {
         let right = fwd.cross(DVec3::Y).normalize();
         let up = right.cross(fwd).normalize();
 
-        (vp, eye.as_vec3(), right.as_vec3(), up.as_vec3())
+        (vp, proj, eye.as_vec3(), right.as_vec3(), up.as_vec3())
+    }
+
+    pub fn view_proj_mat4(&self) -> (Mat4, Vec3, Vec3, Vec3) {
+        let (vp, _, eye, right, up) = self.view_proj_mat4_and_proj();
+        (vp, eye, right, up)
     }
 
     /// Precompute a reusable per-frame camera projection & occlusion handle.

@@ -12,13 +12,17 @@
 
 use bytemuck::{Pod, Zeroable};
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use wgpu::util::DeviceExt;
 
-use crate::camera::PlanetCamera;
-use crate::config::AppConfig;
+use crate::camera::{CameraFrame, CameraViewMode, PlanetCamera};
+use crate::config::{AppConfig, MapStyle};
 use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
+use crate::feeds::satellite_tiles::{
+    SatAtlasAllocator, SatTileUniforms, SatelliteTileQueue, SAT_ATLAS_LAYERS,
+    SAT_MAX_UPLOADS_PER_FRAME, SAT_TILE_PX,
+};
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
 use crate::feeds::vector_tiles::{VecPolyVertex, VecSegInstance};
@@ -32,6 +36,11 @@ use crate::geodesy::{
     dead_reckon, enu_basis, geodetic_to_flat_vec2, geodetic_to_world_dvec3,
     geodetic_to_world_vec3, subsolar_point, FLAT_MAP_HALF_HEIGHT, FLAT_MAP_HALF_WIDTH,
 };
+use crate::wireframe::solid_aircraft::{
+    get_solid_aircraft, resolve_aircraft_livery, Aircraft3DUniforms, AircraftVertex,
+    SHADER as AIRCRAFT_3D_SHADER,
+};
+use crate::wireframe::{classify_aircraft_wireframe, WireframeKind};
 
 #[cfg(not(target_arch = "wasm32"))]
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -113,6 +122,116 @@ pub struct WindSegInstance {
     pub params: [f32; 3],
 }
 
+/// Screen-space hit record captured for each aircraft actually rendered during `prepare_frame`,
+/// ensuring mouse picking matches the exact visible silhouette (altitude compression, clustering,
+/// camera frame, and timestamp) with zero parallax or culled-aircraft mismatch.
+#[derive(Debug, Clone)]
+pub struct RenderedAircraftHit {
+    pub icao24: String,
+    pub screen_pos: glam::Vec2,
+    pub heading_rad: f32,
+    pub size_px: f32,
+    pub is_military: bool,
+}
+
+/// Shared visual altitude compression for aircraft across GPU rendering, mouse picking,
+/// selection brackets, HUD callouts, and flight-path anchoring so cruising airliners at
+/// 11 km never clip behind the camera and grounded planes sit flush on airport runways/aprons.
+#[inline]
+pub fn aircraft_visual_alt_m(alt_m: f64, on_ground: bool, camera_alt_km: f64) -> f64 {
+    // Vector runways sit at 3,470m and taxiways at 3,455m; placing grounded aircraft at 3,485m
+    // (+15m above runway) prevents z-fighting and eliminates street-zoom perspective parallax.
+    const RUNWAY_DATUM_M: f64 = 3_485.0;
+    if on_ground {
+        return RUNWAY_DATUM_M;
+    }
+    let max_vis_alt_m =
+        (RUNWAY_DATUM_M + camera_alt_km * 180.0).clamp(RUNWAY_DATUM_M + 40.0, 22_000.0);
+    alt_m.max(3_535.0).min(max_vis_alt_m)
+}
+
+/// Maps a physical screen pixel coordinate `(px, py)` through the exact CRT barrel warp used
+/// in `postprocess.wgsl` so mouse picking lands on the exact rendered scene texel.
+pub fn map_screen_click_to_scene(
+    px: f32,
+    py: f32,
+    vw: f32,
+    vh: f32,
+    config: &AppConfig,
+) -> glam::Vec2 {
+    let theme = config.theme as u32;
+    let crt_on = config.layers.crt_fx && theme != 3 && theme != 4 && theme != 5;
+    if !crt_on {
+        return glam::Vec2::new(px, py);
+    }
+    let crt_amt = if theme == 2 {
+        config.crt_intensity.min(0.35)
+    } else {
+        config.crt_intensity
+    };
+    let k = 0.012 * crt_amt;
+    if k <= 1e-6 || vw <= 1.0 || vh <= 1.0 {
+        return glam::Vec2::new(px, py);
+    }
+    let p_x = (px / vw) * 2.0 - 1.0;
+    let p_y = (py / vh) * 2.0 - 1.0;
+    let scale = 1.0 + k * (p_x * p_x + p_y * p_y);
+    let warped_u = (p_x * scale) * 0.5 + 0.5;
+    let warped_v = (p_y * scale) * 0.5 + 0.5;
+    glam::Vec2::new(warped_u * vw, warped_v * vh)
+}
+
+#[inline]
+fn dist_point_to_segment(p: glam::Vec2, a: glam::Vec2, b: glam::Vec2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq < 1e-6 {
+        p.distance(a)
+    } else {
+        let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+        p.distance(a + ab * t)
+    }
+}
+
+/// Computes `(silhouette_dist_px, center_dist_px)` from a scene-space click point to a rendered
+/// aircraft's oriented fuselage + wingbar silhouette (matching `entities.wgsl` cases 0 and 21).
+pub fn distance_to_aircraft_silhouette(
+    click: glam::Vec2,
+    hit: &RenderedAircraftHit,
+) -> (f32, f32) {
+    let (sin_h, cos_h) = hit.heading_rad.sin_cos();
+    // In screen pixels (+X right, +Y down), heading 0 (North) points up (0, -1) and East points (+1, 0).
+    let nose_dir = glam::Vec2::new(sin_h, -cos_h);
+    let right_dir = glam::Vec2::new(-nose_dir.y, nose_dir.x);
+    let sz = hit.size_px.max(1.0);
+
+    let tail = hit.screen_pos - nose_dir * (0.44 * sz);
+    let nose = hit.screen_pos + nose_dir * (0.56 * sz);
+    let wing_center = hit.screen_pos + nose_dir * (0.04 * sz);
+    let wing_l = wing_center - right_dir * (0.58 * sz);
+    let wing_r = wing_center + right_dir * (0.58 * sz);
+
+    let d_fuse = dist_point_to_segment(click, tail, nose);
+    let d_wing = dist_point_to_segment(click, wing_l, wing_r);
+    (d_fuse.min(d_wing), click.distance(hit.screen_pos))
+}
+
+/// Exact per-frame projection + rendered aircraft hit list snapshot from the last frame
+/// presented on screen, used by mouse picking so clicks land 1:1 on visible pixels.
+#[derive(Debug, Clone)]
+pub struct PickFrameSnapshot {
+    pub cam: CameraFrame,
+    pub cam_alt_km: f64,
+    pub now: DateTime<Utc>,
+    pub rendered_aircraft: Vec<RenderedAircraftHit>,
+}
+
+struct AircraftGpuMesh {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    index_count: u32,
+}
+
 pub struct PlanetRenderer {
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
@@ -150,6 +269,13 @@ pub struct PlanetRenderer {
     aurora_bind_group: wgpu::BindGroup,
     uploaded_aurora_version: u64,
 
+    // Multi-Zoom Satellite Imagery Texture2DArray (192x 256x256 sRGB + O(1) GPU hash table)
+    sat_uniform_buf: wgpu::Buffer,
+    sat_texture: wgpu::Texture,
+    sat_bind_group: wgpu::BindGroup,
+    sat_atlas: SatAtlasAllocator,
+    last_sat_params: [f32; 4],
+
     // Live Global Atmospheric Field + RainViewer Doppler Radar GPU textures
     weather_uniform_buf: wgpu::Buffer,
     atmos_texture: wgpu::Texture,
@@ -183,6 +309,11 @@ pub struct PlanetRenderer {
     line_pipeline: wgpu::RenderPipeline,
     wind_ribbon_pipeline: wgpu::RenderPipeline,
     entity_pipeline: wgpu::RenderPipeline,
+    aircraft_3d_pipeline: wgpu::RenderPipeline,
+    aircraft_3d_uniform_buf: wgpu::Buffer,
+    aircraft_3d_bind_group: wgpu::BindGroup,
+    aircraft_gpu_meshes: HashMap<WireframeKind, AircraftGpuMesh>,
+    active_3d_aircraft: Option<WireframeKind>,
     post_pipeline: wgpu::RenderPipeline,
 
     // Animated live curved wind streamline particles
@@ -203,6 +334,11 @@ pub struct PlanetRenderer {
     // Reusable CPU staging vectors & clustering scratch sets (zero per-frame heap allocs)
     line_scratch: Vec<LineVertex>,
     entity_scratch: Vec<EntityInstance>,
+    rendered_aircraft: Vec<RenderedAircraftHit>,
+    last_frame_cam: Option<CameraFrame>,
+    last_frame_alt_km: f64,
+    last_frame_now: Option<DateTime<Utc>>,
+    has_rendered_frame: bool,
     jam_cells: HashSet<(i32, i32)>,
     ocean_cells: HashSet<(i32, i32)>,
     occupied_cells: HashSet<(i32, i32)>,
@@ -420,6 +556,95 @@ impl PlanetRenderer {
                 push_constant_ranges: &[],
             });
 
+        // Multi-Zoom Satellite Imagery Texture2DArray + O(1) GPU Tile Lookup Table (@group(1) of earth.wgsl)
+        let sat_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("SatTileUniforms"),
+            contents: bytemuck::bytes_of(&SatTileUniforms::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let sat_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("SatImageryAtlas2DArray"),
+            size: wgpu::Extent3d {
+                width: SAT_TILE_PX,
+                height: SAT_TILE_PX,
+                depth_or_array_layers: SAT_ATLAS_LAYERS as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let sat_view = sat_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let sat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("SatImagerySampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let sat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("SatImageryBGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sat_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("SatImageryBG"),
+            layout: &sat_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: sat_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&sat_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sat_sampler),
+                },
+            ],
+        });
+        let surface_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("SurfaceSatPipelineLayout"),
+                bind_group_layouts: &[&uniform_bgl, &sat_bgl],
+                push_constant_ranges: &[],
+            });
+
         // Global Atmospheric + RainViewer Doppler Radar GPU textures & bind group
         let weather_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("WeatherUniforms"),
@@ -463,7 +688,7 @@ impl PlanetRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -580,7 +805,7 @@ impl PlanetRenderer {
 
         let surface_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("SurfacePipeline"),
-            layout: Some(&scene_layout),
+            layout: Some(&surface_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &earth_shader,
                 entry_point: Some("vs_surface"),
@@ -650,6 +875,7 @@ impl PlanetRenderer {
             cache: None,
         });
 
+
         let aurora_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("OvationAuroraPipeline"),
             layout: Some(&textured_scene_layout),
@@ -685,6 +911,7 @@ impl PlanetRenderer {
             multiview: None,
             cache: None,
         });
+
 
         let weather_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("WeatherOverlayPipeline"),
@@ -1021,6 +1248,7 @@ impl PlanetRenderer {
             cache: None,
         });
 
+
         let wind_ribbon_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<WindSegInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -1060,6 +1288,80 @@ impl PlanetRenderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+
+        // Opaque 3D Skinned Aircraft & Helicopter Pipeline (Chase Camera View, camera-relative f64->f32!)
+        let aircraft_3d_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aircraft_3d.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(AIRCRAFT_3D_SHADER.into()),
+        });
+        let aircraft_3d_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Aircraft3DBGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let aircraft_3d_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Aircraft3DUniforms"),
+            contents: bytemuck::bytes_of(&Aircraft3DUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let aircraft_3d_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Aircraft3DBG"),
+            layout: &aircraft_3d_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: aircraft_3d_uniform_buf.as_entire_binding(),
+            }],
+        });
+        let aircraft_3d_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Aircraft3DLayout"),
+            bind_group_layouts: &[&uniform_bgl, &aircraft_3d_bgl],
+            push_constant_ranges: &[],
+        });
+        let aircraft_3d_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Aircraft3DPipeline"),
+            layout: Some(&aircraft_3d_layout),
+            vertex: wgpu::VertexState {
+                module: &aircraft_3d_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[AircraftVertex::LAYOUT],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &aircraft_3d_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: Default::default(),
                 bias: Default::default(),
@@ -1129,6 +1431,11 @@ impl PlanetRenderer {
             aurora_texture,
             aurora_bind_group,
             uploaded_aurora_version: 0,
+            sat_uniform_buf,
+            sat_texture,
+            sat_bind_group,
+            sat_atlas: SatAtlasAllocator::new(),
+            last_sat_params: [-1.0; 4],
             weather_uniform_buf,
             atmos_texture,
             aux_texture,
@@ -1157,6 +1464,11 @@ impl PlanetRenderer {
             line_pipeline,
             wind_ribbon_pipeline,
             entity_pipeline,
+            aircraft_3d_pipeline,
+            aircraft_3d_uniform_buf,
+            aircraft_3d_bind_group,
+            aircraft_gpu_meshes: HashMap::with_capacity(8),
+            active_3d_aircraft: None,
             post_pipeline,
             wind_particles: (0..WIND_STREAMLINE_COUNT)
                 .map(|i| {
@@ -1181,6 +1493,11 @@ impl PlanetRenderer {
             height,
             line_scratch: Vec::with_capacity(24_000),
             entity_scratch: Vec::with_capacity(24_000),
+            rendered_aircraft: Vec::with_capacity(4_096),
+            last_frame_cam: None,
+            last_frame_alt_km: 14_500.0,
+            last_frame_now: None,
+            has_rendered_frame: false,
             jam_cells: HashSet::with_capacity(512),
             ocean_cells: HashSet::with_capacity(2048),
             occupied_cells: HashSet::with_capacity(4096),
@@ -1211,8 +1528,78 @@ impl PlanetRenderer {
         self.post_bind_group = post_bind_group;
     }
 
+    pub fn rendered_aircraft(&self) -> &[RenderedAircraftHit] {
+        &self.rendered_aircraft
+    }
+
+    pub fn has_rendered_frame(&self) -> bool {
+        self.has_rendered_frame
+    }
+
+    /// Drain up to `SAT_MAX_UPLOADS_PER_FRAME` decoded satellite tiles from the async queue
+    /// and upload them directly into slices of the GPU `Texture2DArray` (zero frame hitches!).
+    pub fn upload_satellite_tiles(
+        &mut self,
+        queue: &wgpu::Queue,
+        sat_q: &mut SatelliteTileQueue,
+    ) {
+        let mut uploaded = 0usize;
+        while uploaded < SAT_MAX_UPLOADS_PER_FRAME {
+            let Some(tile) = sat_q.ready_uploads.pop_front() else {
+                break;
+            };
+            if tile.rgba.len() != (SAT_TILE_PX * SAT_TILE_PX * 4) as usize {
+                continue;
+            }
+            let (layer, evicted) = self.sat_atlas.insert(tile.key);
+            if let Some(old_k) = evicted {
+                sat_q.resident.remove(&old_k);
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.sat_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &tile.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SAT_TILE_PX * 4),
+                    rows_per_image: Some(SAT_TILE_PX),
+                },
+                wgpu::Extent3d {
+                    width: SAT_TILE_PX,
+                    height: SAT_TILE_PX,
+                    depth_or_array_layers: 1,
+                },
+            );
+            sat_q.resident.insert(tile.key);
+            if !tile.attribution.is_empty() {
+                sat_q.active_attribution = tile.attribution.to_string();
+            }
+            uploaded += 1;
+        }
+    }
+
+    pub fn capture_pick_snapshot(&self) -> Option<PickFrameSnapshot> {
+        let cam = self.last_frame_cam?;
+        let now = self.last_frame_now?;
+        Some(PickFrameSnapshot {
+            cam,
+            cam_alt_km: self.last_frame_alt_km,
+            now,
+            rendered_aircraft: self.rendered_aircraft.clone(),
+        })
+    }
+
     pub fn prepare_frame(
         &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera: &PlanetCamera,
         config: &AppConfig,
@@ -1225,6 +1612,8 @@ impl PlanetRenderer {
         let vw = self.width as f32;
         let vh = self.height as f32;
         let cam = camera.frame(vw, vh);
+        let (_, proj_dmat4, _, _, _) = camera.view_proj_mat4_and_proj();
+        let followed_icao = camera.view_mode.followed_aircraft();
 
         // Upload live 360x181 NOAA OVATION Aurora texture whenever a fresh forecast arrives
         if telemetry.aurora.version != self.uploaded_aurora_version
@@ -1402,17 +1791,55 @@ impl PlanetRenderer {
             self.uploaded_vector_version = telemetry.vector_scene.version;
         }
 
+        // Update Satellite Imagery uniform hash table whenever tiles upload or map style / flight mode changes
+        let is_flight_view = camera.view_mode.is_flight_view();
+        let sat_blend = if config.map_style.uses_satellite() {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let is_hybrid = config.map_style == MapStyle::Hybrid;
+        let sat_params = [
+            sat_blend,
+            self.sat_atlas.max_zoom_loaded as f32,
+            if is_hybrid { 1.0 } else { 0.0 },
+            if is_flight_view { 1.0 } else { 0.0 },
+        ];
+        if self.sat_atlas.table_dirty || sat_params != self.last_sat_params {
+            let sat_u = self
+                .sat_atlas
+                .build_uniforms(sat_blend, is_hybrid, is_flight_view);
+            queue.write_buffer(&self.sat_uniform_buf, 0, bytemuck::bytes_of(&sat_u));
+            self.sat_atlas.table_dirty = false;
+            self.last_sat_params = sat_params;
+        }
+
         let alt_km_wx = camera.altitude_km();
         let eff_alt_vec = camera.effective_ground_alt_km();
-        let vec_opacity = if config.layers.street_detail && telemetry.vector_scene.valid {
-            ((1_420.0 - eff_alt_vec) / 460.0).clamp(0.0, 1.0) as f32
+        let vec_opacity = if config.map_style == MapStyle::Satellite {
+            0.0
+        } else if config.layers.street_detail && telemetry.vector_scene.valid {
+            if is_flight_view {
+                if is_hybrid {
+                    0.82
+                } else {
+                    1.0
+                }
+            } else {
+                let base = ((1_420.0 - eff_alt_vec) / 460.0).clamp(0.0, 1.0) as f32;
+                if is_hybrid {
+                    base * 0.85
+                } else {
+                    base
+                }
+            }
         } else {
             0.0
         };
         // Smooth altitude-adaptive line width: crisp fine motorways at 750 km regional view (0.58x),
         // rich detailed streets & buildings at 2-30 km metro zoom (0.95-1.40x).
         let px_scale = ((20.0 / eff_alt_vec.max(1.8)).powf(0.24)).clamp(0.56, 1.42) as f32;
-        let vec_uniforms = match config.theme {
+        let mut vec_uniforms = match config.theme {
             crate::config::StyleTheme::MctlGreen => VectorMapUniforms {
                 params: [vec_opacity, 0.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
                 water_col: [0.012, 0.052, 0.068, 0.92],
@@ -1492,6 +1919,14 @@ impl PlanetRenderer {
                 outline_col: [0.64, 0.74, 0.52, 0.48],
             },
         };
+        // In Hybrid mode, let real satellite imagery show through by zeroing opaque polygon fills
+        // while keeping luminous roads, motorways, runways, and outlines crisp on top!
+        if is_hybrid {
+            vec_uniforms.water_col[3] = 0.0;
+            vec_uniforms.park_col[3] = 0.0;
+            vec_uniforms.apron_col[3] = 0.0;
+            vec_uniforms.building_col[3] = 0.0;
+        }
         queue.write_buffer(&self.vec_uniform_buf, 0, bytemuck::bytes_of(&vec_uniforms));
 
         let local_blend = if telemetry.local_radar.valid {
@@ -1501,7 +1936,7 @@ impl PlanetRenderer {
         };
         let zoom_wx = ((15_000.0_f32 / (alt_km_wx.max(200.0) as f32)).ln() / 75.0_f32.ln())
             .clamp(0.0, 1.0);
-        self.draw_weather_shell = alt_km_wx >= 9.0;
+        self.draw_weather_shell = alt_km_wx >= 9.0 && !camera.view_mode.is_flight_view();
         let street_cloud_fade = ((alt_km_wx - 12.0) / 35.0).clamp(0.0, 1.0) as f32;
         let street_radar_fade = ((alt_km_wx - 9.0) / 16.0).clamp(0.0, 1.0) as f32;
         let wx_uniforms = WeatherUniforms {
@@ -1625,7 +2060,9 @@ impl PlanetRenderer {
             // Selected Aircraft Live Flight Path (historical trail + great-circle Origin->Aircraft->Dest or 25m projected track!)
             if let Some(ref air_id) = selected_air_id {
                 if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == air_id) {
+                    let cam_alt_km = camera.altitude_km();
                     let (cur_lat, cur_lon, cur_alt) = ac.current_position(now);
+                    let cur_vis_alt = aircraft_visual_alt_m(cur_alt, ac.on_ground, cam_alt_km);
                     let kind_trail = if ac.is_military { 12u32 } else { 7u32 };
                     let kind_route = if ac.is_military { 10u32 } else { 8u32 };
 
@@ -1641,14 +2078,24 @@ impl PlanetRenderer {
                                 continue;
                             }
                             self.line_scratch.push(LineVertex {
-                                pos_globe: geodetic_to_world_vec3(la0, lo0, al0.max(5_000.0)).to_array(),
+                                pos_globe: geodetic_to_world_vec3(
+                                    la0,
+                                    lo0,
+                                    aircraft_visual_alt_m(al0, al0 <= 1.0, cam_alt_km),
+                                )
+                                .to_array(),
                                 pos_flat: geodetic_to_flat_vec2(la0, lo0).to_array(),
                                 phase: 0.2,
                                 kind: kind_trail,
                                 seed: 0.5,
                             });
                             self.line_scratch.push(LineVertex {
-                                pos_globe: geodetic_to_world_vec3(la1, lo1, al1.max(5_000.0)).to_array(),
+                                pos_globe: geodetic_to_world_vec3(
+                                    la1,
+                                    lo1,
+                                    aircraft_visual_alt_m(al1, al1 <= 1.0, cam_alt_km),
+                                )
+                                .to_array(),
                                 pos_flat: geodetic_to_flat_vec2(la1, lo1).to_array(),
                                 phase: 0.9,
                                 kind: kind_trail,
@@ -1675,7 +2122,11 @@ impl PlanetRenderer {
                                     v0.lerp(v1, t).normalize()
                                 };
                                 let (la, lo, _) = crate::geodesy::world_to_geodetic(dir);
-                                let cruise_alt = (cur_alt.max(9_000.0)) * (t * std::f64::consts::PI).sin().sqrt().max(0.15);
+                                let cruise_alt = aircraft_visual_alt_m(
+                                    (cur_alt.max(9_000.0)) * (t * std::f64::consts::PI).sin().sqrt().max(0.15),
+                                    false,
+                                    cam_alt_km,
+                                );
                                 let pg = geodetic_to_world_vec3(la, lo, cruise_alt);
                                 let pf = geodetic_to_flat_vec2(la, lo);
                                 if let Some((ppg, ppf, plo)) = prev {
@@ -1718,14 +2169,14 @@ impl PlanetRenderer {
                             let next = dead_reckon(cur_lat, cur_lon, ac.velocity_mps, ac.heading_deg, dt_s);
                             if (next.1 - prev.1).abs() < 160.0 && self.line_scratch.len() + 2 <= MAX_DYNAMIC_LINE_VERTS {
                                 self.line_scratch.push(LineVertex {
-                                    pos_globe: geodetic_to_world_vec3(prev.0, prev.1, cur_alt.max(5_000.0)).to_array(),
+                                    pos_globe: geodetic_to_world_vec3(prev.0, prev.1, cur_vis_alt).to_array(),
                                     pos_flat: geodetic_to_flat_vec2(prev.0, prev.1).to_array(),
                                     phase: (s - 1) as f32 / steps as f32,
                                     kind: kind_route,
                                     seed: 0.7,
                                 });
                                 self.line_scratch.push(LineVertex {
-                                    pos_globe: geodetic_to_world_vec3(next.0, next.1, cur_alt.max(5_000.0)).to_array(),
+                                    pos_globe: geodetic_to_world_vec3(next.0, next.1, cur_vis_alt).to_array(),
                                     pos_flat: geodetic_to_flat_vec2(next.0, next.1).to_array(),
                                     phase: s as f32 / steps as f32,
                                     kind: kind_route,
@@ -1835,8 +2286,67 @@ impl PlanetRenderer {
             }
         }
 
+        // 1c. Skinned 3D Aircraft / Helicopter Mesh Update (Chase Camera View — 1 draw call, lazy GPU cache!)
+        self.active_3d_aircraft = None;
+        if let (CameraViewMode::Chase(ref chase_icao), Some(fp)) =
+            (&camera.view_mode, camera.flight_pose)
+        {
+            if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == chase_icao) {
+                let enrich = telemetry.aircraft_enrichment.get(chase_icao);
+                let icao_type = enrich
+                    .filter(|e| !e.icao_type.is_empty())
+                    .map(|e| e.icao_type.as_str())
+                    .unwrap_or(ac.aircraft_type.as_str());
+                let operator = enrich
+                    .filter(|e| !e.owner_operator.is_empty())
+                    .map(|e| e.owner_operator.as_str())
+                    .unwrap_or(ac.origin_country.as_str());
+                let wf_kind = classify_aircraft_wireframe(
+                    icao_type,
+                    &ac.emitter_category,
+                    ac.is_military,
+                );
+                if let Some(mesh) = get_solid_aircraft(wf_kind) {
+                    self.aircraft_gpu_meshes.entry(wf_kind).or_insert_with(|| {
+                        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("Aircraft3DVB"),
+                            contents: bytemuck::cast_slice(&mesh.vertices),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        });
+                        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("Aircraft3DIB"),
+                            contents: bytemuck::cast_slice(&mesh.indices),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                        AircraftGpuMesh {
+                            vb,
+                            ib,
+                            index_count: mesh.indices.len() as u32,
+                        }
+                    });
+                    let livery =
+                        resolve_aircraft_livery(&ac.callsign, operator, ac.is_military, wf_kind);
+                    let u3d = mesh.uniforms(
+                        fp.body,
+                        fp.origin_world,
+                        fp.eye_world,
+                        proj_dmat4,
+                        elapsed_sec as f64,
+                        livery,
+                    );
+                    queue.write_buffer(&self.aircraft_3d_uniform_buf, 0, bytemuck::bytes_of(&u3d));
+                    self.active_3d_aircraft = Some(wf_kind);
+                }
+            }
+        }
+
         // 2. Instanced SDF Entities & Live Event Effects (logarithmic altitude sizing + density clustering)
         self.entity_scratch.clear();
+        self.rendered_aircraft.clear();
+        self.last_frame_cam = Some(cam);
+        self.last_frame_alt_km = camera.altitude_km();
+        self.last_frame_now = Some(now);
+        self.has_rendered_frame = true;
         let altitude_km = camera.altitude_km().max(200.0) as f32;
         let zoom = ((15_000.0_f32 / altitude_km).ln() / 75.0_f32.ln()).clamp(0.0, 1.0);
 
@@ -2098,31 +2608,47 @@ impl PlanetRenderer {
                     if !ac.is_military && !config.layers.aircraft {
                         continue;
                     }
+                    // Hide flat 2D SDF dart for the plane currently followed in Cockpit / Chase 3D view!
+                    if followed_icao == Some(ac.icao24.as_str()) {
+                        continue;
+                    }
                     let subtype = classify_aircraft(ac);
                     let is_priority = ac.is_military || subtype == 1.0 || ac.alt_m >= 9_000.0;
                     if (pass == 0 && !is_priority) || (pass == 1 && is_priority) {
                         continue;
                     }
-                    let (lat, lon, alt_m) = ac.current_position(now);
-                    // Compress visual aircraft height smoothly below 35 km camera altitude so cruising airliners
-                    // at 11 km never fly behind the camera's near plane when scrolled in to street/city level!
-                    let max_vis_alt_m = (camera.altitude_km() * 420.0).clamp(3_500.0, 22_000.0);
-                    let vis_alt_m = alt_m.max(3_600.0).min(max_vis_alt_m);
+                    let kin = ac.current_kinematics(now);
+                    let (lat, lon, alt_m) = (kin.lat_deg, kin.lon_deg, kin.alt_m);
+                    // In Cockpit / Chase 3D view, place nearby airborne traffic at true physical altitude
+                    // above the 3,485m runway datum so passing airliners appear at their real horizon elevation!
+                    let vis_alt_m = if is_flight_view {
+                        if ac.on_ground {
+                            PlanetCamera::FLIGHT_GROUND_DATUM_M
+                        } else {
+                            PlanetCamera::FLIGHT_GROUND_DATUM_M + alt_m.max(25.0)
+                        }
+                    } else {
+                        aircraft_visual_alt_m(alt_m, ac.on_ground, camera.altitude_km())
+                    };
                     let p = geodetic_to_world_vec3(lat, lon, vis_alt_m);
                     let f = geodetic_to_flat_vec2(lat, lon);
                     if let Some((scr, _)) = cam.project_to_screen(p, f) {
                         let cell = ((scr.x / air_cell_px) as i32, (scr.y / air_cell_px) as i32);
-                        // Military flights always bypass routine density clustering!
-                        if !ac.is_military && zoom < 0.80 && !self.occupied_cells.insert(cell) {
+                        // Military flights and flight-view traffic bypass tight orbital clustering!
+                        if !ac.is_military
+                            && !is_flight_view
+                            && zoom < 0.80
+                            && !self.occupied_cells.insert(cell)
+                        {
                             continue;
                         }
-                        let h = cam.project_heading_rad(lat, lon, ac.heading_deg, p, f);
+                        let h = cam.project_heading_rad(lat, lon, kin.fuselage_heading_deg, p, f);
                         let alt_norm = if ac.on_ground {
                             0.04_f32
                         } else {
                             (alt_m as f32 / 12_500.0).clamp(0.08, 0.95)
                         };
-                        let sz = if ac.is_military {
+                        let base_sz = if ac.is_military {
                             mil_air_px * if subtype >= 1.0 { 1.12 } else { 1.0 }
                         } else {
                             let sub_mul = if subtype == 1.0 {
@@ -2134,6 +2660,18 @@ impl PlanetRenderer {
                             };
                             air_px * sub_mul * (0.86 + 0.22 * alt_norm)
                         };
+                        let sz = if is_flight_view {
+                            base_sz.max(7.2)
+                        } else {
+                            base_sz
+                        };
+                        self.rendered_aircraft.push(RenderedAircraftHit {
+                            icao24: ac.icao24.clone(),
+                            screen_pos: scr,
+                            heading_rad: h,
+                            size_px: sz,
+                            is_military: ac.is_military,
+                        });
                         self.entity_scratch.push(EntityInstance {
                             pos_globe: p.to_array(),
                             pos_flat: f.to_array(),
@@ -2559,8 +3097,16 @@ impl PlanetRenderer {
 
         // 2l. Live SGP4 Satellites + ISS Priority Station (category-filtered & color-coded!)
         if config.layers.satellites {
-            let iss_px = 10.5 + zoom * 7.5;
-            let sat_px = 4.2 + zoom * 3.8;
+            let iss_px = if is_flight_view {
+                (10.5 + zoom * 7.5).max(14.0)
+            } else {
+                10.5 + zoom * 7.5
+            };
+            let sat_px = if is_flight_view {
+                (4.2 + zoom * 3.8).max(6.2)
+            } else {
+                4.2 + zoom * 3.8
+            };
             for sat in &telemetry.satellites {
                 if !sat.valid || !sat.category.is_enabled(&config.layers) {
                     continue;
@@ -2760,17 +3306,25 @@ impl PlanetRenderer {
             );
         }
 
-        // 2m. Selected target corner brackets (always drawn on top!)
+        // 2m. Selected target corner brackets (always drawn on top — suppressed for active Cockpit/Chase plane!)
         if let Some(sel) = &telemetry.selected {
-            if let Some((pg, pf)) = resolve_selected_pos(sel, telemetry, geo, now) {
-                self.entity_scratch.push(EntityInstance {
-                    pos_globe: pg.to_array(),
-                    pos_flat: pf.to_array(),
-                    param0: 0.0,
-                    size_px: 15.5,
-                    kind: 6,
-                    param1: 1.0,
-                });
+            let hide_followed = matches!(
+                sel,
+                SelectedTarget::Aircraft(id) if followed_icao == Some(id.as_str())
+            );
+            if !hide_followed {
+                if let Some((pg, pf)) =
+                    resolve_selected_pos(sel, telemetry, geo, now, camera.altitude_km())
+                {
+                    self.entity_scratch.push(EntityInstance {
+                        pos_globe: pg.to_array(),
+                        pos_flat: pf.to_array(),
+                        param0: 0.0,
+                        size_px: 15.5,
+                        kind: 6,
+                        param1: 1.0,
+                    });
+                }
             }
         }
 
@@ -2816,21 +3370,30 @@ impl PlanetRenderer {
 
             rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
 
-            // 1. Opaque WGS-84 Ocean & Subdivided Continents
+            // 1. Opaque WGS-84 Ocean & Subdivided Continents (with Multi-Zoom Satellite Imagery Atlas!)
             rpass.set_pipeline(&self.surface_pipeline);
+            rpass.set_bind_group(1, &self.sat_bind_group, &[]);
             rpass.set_vertex_buffer(0, self.ocean_vb.slice(..));
             rpass.set_index_buffer(self.ocean_ib.slice(..), wgpu::IndexFormat::Uint32);
             rpass.draw_indexed(0..self.ocean_index_count, 0, 0..1);
 
-            if config.layers.continents && self.land_index_count > 0 {
+            // In Satellite / Hybrid mode once global tiles are resident, the seamless continuous WGS-84
+            // sphere carries photorealistic coastlines/terrain at exact runway datum with zero 110m land steps!
+            let skip_land_for_sat =
+                config.map_style.uses_satellite() && self.sat_atlas.max_zoom_loaded >= 2;
+            if config.layers.continents && self.land_index_count > 0 && !skip_land_for_sat {
                 rpass.set_vertex_buffer(0, self.land_vb.slice(..));
                 rpass.set_index_buffer(self.land_ib.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..self.land_index_count, 0, 0..1);
             }
 
             // 1b. Native GPU Vector Map (MVT / PMTiles): Triangulated Polygons + Screen-Space AA Roads & CAD Buildings
-            if config.layers.street_detail && self.uploaded_vector_version > 0 {
-                if self.vec_poly_count > 0 {
+            // Pure Satellite mode skips vector map; Hybrid mode skips opaque fills and draws crisp roads/runways!
+            if config.layers.street_detail
+                && self.uploaded_vector_version > 0
+                && config.map_style != MapStyle::Satellite
+            {
+                if self.vec_poly_count > 0 && config.map_style == MapStyle::Vector {
                     rpass.set_pipeline(&self.vec_poly_pipeline);
                     rpass.set_bind_group(1, &self.vec_bind_group, &[]);
                     rpass.set_vertex_buffer(0, self.vec_poly_vb.slice(..));
@@ -2841,6 +3404,18 @@ impl PlanetRenderer {
                     rpass.set_bind_group(1, &self.vec_bind_group, &[]);
                     rpass.set_vertex_buffer(0, self.vec_seg_vb.slice(..));
                     rpass.draw(0..6, 0..self.vec_seg_count);
+                }
+            }
+
+            // 1c. Skinned 3D Aircraft / Helicopter Exterior (Chase Camera View)
+            if let Some(wf_kind) = self.active_3d_aircraft {
+                if let Some(mesh) = self.aircraft_gpu_meshes.get(&wf_kind) {
+                    rpass.set_pipeline(&self.aircraft_3d_pipeline);
+                    rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                    rpass.set_bind_group(1, &self.aircraft_3d_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, mesh.vb.slice(..));
+                    rpass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    rpass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
             }
 
@@ -2945,6 +3520,7 @@ pub fn resolve_selected_pos(
     telemetry: &TelemetryState,
     geo: &GeoDataset,
     now: chrono::DateTime<Utc>,
+    camera_alt_km: f64,
 ) -> Option<(glam::Vec3, glam::Vec2)> {
     match sel {
         SelectedTarget::Satellite(id) => telemetry
@@ -2957,8 +3533,9 @@ pub fn resolve_selected_pos(
             .find(|a| a.icao24 == *icao)
             .map(|a| {
                 let (lat, lon, alt) = a.current_position(now);
+                let vis_alt_m = aircraft_visual_alt_m(alt, a.on_ground, camera_alt_km);
                 (
-                    geodetic_to_world_vec3(lat, lon, alt.max(4_500.0)),
+                    geodetic_to_world_vec3(lat, lon, vis_alt_m),
                     geodetic_to_flat_vec2(lat, lon),
                 )
             }),
@@ -3194,4 +3771,133 @@ fn create_offscreen_targets(
     });
 
     (hdr_view, depth_view, post_bind_group)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::StyleTheme;
+    use crate::feeds::aircraft::Aircraft;
+
+    #[test]
+    fn aircraft_visual_altitude_prevents_low_zoom_parallax_and_matches_selected_anchor() {
+        let now = Utc::now();
+        let mut tele = TelemetryState::new();
+        let geo = GeoDataset::build_embedded();
+        tele.aircraft.push(Aircraft {
+            icao24: "406A91".into(),
+            callsign: "BAW117".into(),
+            origin_country: "United Kingdom".into(),
+            registration: "G-ZBKA".into(),
+            aircraft_type: "B789".into(),
+            emitter_category: "A5".into(),
+            emergency: String::new(),
+            is_military: false,
+            lat_deg: 51.50,
+            lon_deg: -0.10,
+            alt_m: 11_200.0,
+            velocity_mps: 240.0,
+            heading_deg: 90.0,
+            vertical_rate_mps: 0.0,
+            squawk: "1234".into(),
+            on_ground: false,
+            updated_utc: now,
+            source: "TEST",
+            trail: vec![(51.50, -0.10, 11_200.0)],
+            track_rate_dps: 0.0,
+            roll_deg: 0.0,
+            true_heading_deg: None,
+            nav_heading_deg: None,
+            nav_altitude_m: None,
+            source_tier: 4,
+            nac_p: 10,
+            blend_offset_lat: 0.0,
+            blend_offset_lon: 0.0,
+            blend_offset_alt_m: 0.0,
+            blend_start_utc: now,
+        });
+
+        // At 12 km camera altitude, a cruising airliner at 11.2 km compresses smoothly
+        // and resolve_selected_pos must produce the exact same 3D anchor as prepare_frame!
+        let cam_alt_km = 12.0;
+        let expected_vis_alt = aircraft_visual_alt_m(11_200.0, false, cam_alt_km);
+        assert!((expected_vis_alt - 5_645.0).abs() < 1e-3);
+
+        // Grounded aircraft sit flush at the 3,485m runway datum (zero street-zoom parallax!)
+        assert!((aircraft_visual_alt_m(0.0, true, 1.5) - 3_485.0).abs() < 1e-3);
+        assert!((aircraft_visual_alt_m(0.0, true, 50.0) - 3_485.0).abs() < 1e-3);
+
+        let (pg, pf) = resolve_selected_pos(
+            &SelectedTarget::Aircraft("406A91".into()),
+            &tele,
+            &geo,
+            now,
+            cam_alt_km,
+        )
+        .unwrap();
+        let expected_pg = geodetic_to_world_vec3(51.50, -0.10, expected_vis_alt);
+        let expected_pf = geodetic_to_flat_vec2(51.50, -0.10);
+        assert!((pg - expected_pg).length() < 1e-6);
+        assert!((pf - expected_pf).length() < 1e-6);
+
+        // And projecting from a 12 km camera slightly off-center must stay cleanly in front of camera
+        let cam = PlanetCamera::new(51.48, -0.12, cam_alt_km, 16.0 / 9.0);
+        let frame = cam.frame(1920.0, 1080.0);
+        let rendered = frame.project_to_screen(pg, pf).expect("visible rendered aircraft");
+        // Without compression (11.2 km raw), screen position would be massively drifted!
+        let raw_pg = geodetic_to_world_vec3(51.50, -0.10, 11_200.0);
+        if let Some((raw_scr, _)) = frame.project_to_screen(raw_pg, pf) {
+            assert!(
+                raw_scr.distance(rendered.0) > 100.0,
+                "expected large parallax without shared visual altitude compression"
+            );
+        }
+    }
+
+    #[test]
+    fn crt_barrel_click_mapping_matches_postprocess_shader() {
+        let mut cfg = AppConfig::default();
+        cfg.theme = StyleTheme::MctlGreen;
+        cfg.layers.crt_fx = true;
+        cfg.crt_intensity = 0.72;
+
+        // Center pixel is invariant under barrel distortion
+        let center = map_screen_click_to_scene(960.0, 540.0, 1920.0, 1080.0, &cfg);
+        assert!((center - glam::Vec2::new(960.0, 540.0)).length() < 1e-4);
+
+        // Near top-right corner, scene UV is warped outward (matching fs_post crt_barrel)
+        let corner = map_screen_click_to_scene(1824.0, 54.0, 1920.0, 1080.0, &cfg);
+        assert!(corner.x > 1830.0 && corner.y < 50.0);
+
+        // CrispModern disables CRT barrel distortion even when crt_fx flag is true
+        cfg.theme = StyleTheme::CrispModern;
+        let unwarped = map_screen_click_to_scene(1824.0, 54.0, 1920.0, 1080.0, &cfg);
+        assert!((unwarped - glam::Vec2::new(1824.0, 54.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn aircraft_silhouette_hit_test_covers_nose_wings_and_tail_for_all_headings() {
+        // Heading East (+PI/2): nose points right (+X), wings run vertically (±Y)
+        let hit = RenderedAircraftHit {
+            icao24: "TEST01".into(),
+            screen_pos: glam::Vec2::new(500.0, 300.0),
+            heading_rad: std::f32::consts::FRAC_PI_2,
+            size_px: 16.0,
+            is_military: false,
+        };
+        let (d_nose, _) = distance_to_aircraft_silhouette(glam::Vec2::new(508.0, 300.0), &hit);
+        let (d_tail, _) = distance_to_aircraft_silhouette(glam::Vec2::new(493.0, 300.0), &hit);
+        let (d_wing, _) = distance_to_aircraft_silhouette(glam::Vec2::new(500.6, 308.0), &hit);
+        assert!(d_nose < 0.25, "nose should hit silhouette cleanly: {d_nose}");
+        assert!(d_tail < 0.25, "tail should hit silhouette cleanly: {d_tail}");
+        assert!(d_wing < 0.25, "wing should hit silhouette cleanly: {d_wing}");
+
+        // Heading North (0): nose points up (-Y)
+        let hit_n = RenderedAircraftHit {
+            heading_rad: 0.0,
+            ..hit
+        };
+        let (d_n_nose, _) = distance_to_aircraft_silhouette(glam::Vec2::new(500.0, 292.0), &hit_n);
+        assert!(d_n_nose < 0.25, "north nose should hit silhouette cleanly: {d_n_nose}");
+    }
 }

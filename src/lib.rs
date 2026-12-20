@@ -16,7 +16,6 @@ pub mod wireframe;
 use std::sync::Arc;
 
 use chrono::Utc;
-use glam::Vec2;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -24,9 +23,12 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
-use crate::camera::PlanetCamera;
+use crate::camera::{CameraViewMode, PlanetCamera};
 use crate::config::{AppConfig, ProjectionMode, StyleTheme};
+use crate::wireframe::classify_aircraft_wireframe;
+use crate::wireframe::solid_aircraft::get_solid_aircraft;
 use crate::feeds::events::DisasterKind;
+use crate::feeds::satellite_tiles::request_satellite_tiles;
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
 use crate::feeds::{
@@ -37,8 +39,11 @@ use crate::feeds::{
     SharedTelemetry, TelemetryState, WeatherTargetSlot,
 };
 use crate::geo_data::GeoDataset;
-use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
-use crate::renderer::PlanetRenderer;
+use crate::geodesy::{dead_reckon, geodetic_to_flat_vec2, geodetic_to_world_vec3};
+use crate::renderer::{
+    aircraft_visual_alt_m, distance_to_aircraft_silhouette, map_screen_click_to_scene,
+    PickFrameSnapshot, PlanetRenderer,
+};
 use crate::wallpaper::take_wallpaper_updates;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,7 +68,9 @@ struct TerraApp {
     camera: PlanetCamera,
     gpu: Option<GpuState>,
     dragging: bool,
-    drag_moved: f32,
+    press_dragging: bool,
+    press_cursor: Option<(f64, f64)>,
+    press_snapshot: Option<PickFrameSnapshot>,
     last_cursor: Option<(f64, f64)>,
     elapsed_sec: f32,
     fps_smooth: f32,
@@ -115,7 +122,9 @@ impl TerraApp {
             camera,
             gpu: None,
             dragging: false,
-            drag_moved: 0.0,
+            press_dragging: false,
+            press_cursor: None,
+            press_snapshot: None,
             last_cursor: None,
             elapsed_sec: 0.0,
             fps_smooth: 60.0,
@@ -329,19 +338,45 @@ impl TerraApp {
         }
     }
 
-    fn pick_entity_at(&mut self, px: f32, py: f32) {
+    fn pick_entity_at(&mut self, px: f32, py: f32, snapshot: Option<PickFrameSnapshot>) {
         let Some(gpu) = &self.gpu else { return };
         let vw = gpu.surface_config.width as f32;
         let vh = gpu.surface_config.height as f32;
-        let cam = self.camera.frame(vw, vh);
-        let click = Vec2::new(px, py);
-        let now = Utc::now();
+        let scale_factor = (gpu.window.scale_factor() as f32).max(1.0);
+        let (cam, cam_alt_km, now, rendered_aircraft, has_rendered_frame) =
+            if let Some(snap) = snapshot {
+                (
+                    snap.cam,
+                    snap.cam_alt_km,
+                    snap.now,
+                    snap.rendered_aircraft,
+                    true,
+                )
+            } else if let Some(snap) = gpu.renderer.capture_pick_snapshot() {
+                (
+                    snap.cam,
+                    snap.cam_alt_km,
+                    snap.now,
+                    snap.rendered_aircraft,
+                    true,
+                )
+            } else {
+                (
+                    self.camera.frame(vw, vh),
+                    self.camera.altitude_km(),
+                    Utc::now(),
+                    Vec::new(),
+                    false,
+                )
+            };
+        let click = map_screen_click_to_scene(px, py, vw, vh, &self.config);
 
         let Ok(mut tele) = self.telemetry.lock() else {
             return;
         };
 
-        let mut best_dist = 22.0_f32;
+        let base_pick_px = (22.0 * scale_factor).clamp(22.0, 44.0);
+        let mut best_dist = base_pick_px;
         let mut best_target: Option<SelectedTarget> = None;
 
         // Priority 1: Satellites & ISS (filtered by active mission categories)
@@ -440,7 +475,7 @@ impl TerraApp {
         let mut clicked_regional_wx: Option<(String, f64, f64)> = None;
         if self.config.layers.weather_badges {
             let pts: &[crate::feeds::weather::RegionalWeatherPoint] =
-                if self.camera.altitude_km() > 7_500.0 {
+                if cam_alt_km > 7_500.0 {
                     &tele.global_weather.zone_badges
                 } else {
                     &tele.regional_weather
@@ -625,21 +660,44 @@ impl TerraApp {
 
         // Priority 4: Aircraft (Civil + Military), Ships (Civil + Military + Fishing), Landing Stations / IXPs
         if self.config.layers.aircraft || self.config.layers.military_aircraft {
-            for ac in &tele.aircraft {
-                if ac.is_military && !self.config.layers.military_aircraft {
-                    continue;
+            if has_rendered_frame {
+                // Match against the exact rendered aircraft silhouettes from the presented frame
+                // (exact altitude compression, clustering, camera frame, heading, and size).
+                for hit in &rendered_aircraft {
+                    if hit.is_military && !self.config.layers.military_aircraft {
+                        continue;
+                    }
+                    if !hit.is_military && !self.config.layers.aircraft {
+                        continue;
+                    }
+                    let (hull_dist, center_dist) = distance_to_aircraft_silhouette(click, hit);
+                    let max_radius = base_pick_px.max(hit.size_px * 1.15);
+                    if hull_dist <= max_radius {
+                        let score = hull_dist + center_dist * 0.15;
+                        if score < best_dist {
+                            best_dist = score;
+                            best_target = Some(SelectedTarget::Aircraft(hit.icao24.clone()));
+                        }
+                    }
                 }
-                if !ac.is_military && !self.config.layers.aircraft {
-                    continue;
-                }
-                let (lat, lon, alt) = ac.current_position(now);
-                let g = geodetic_to_world_vec3(lat, lon, alt.max(4_500.0));
-                let f = geodetic_to_flat_vec2(lat, lon);
-                if let Some((screen, _)) = cam.project_to_screen(g, f) {
-                    let d = screen.distance(click);
-                    if d < best_dist {
-                        best_dist = d;
-                        best_target = Some(SelectedTarget::Aircraft(ac.icao24.clone()));
+            } else {
+                for ac in &tele.aircraft {
+                    if ac.is_military && !self.config.layers.military_aircraft {
+                        continue;
+                    }
+                    if !ac.is_military && !self.config.layers.aircraft {
+                        continue;
+                    }
+                    let (lat, lon, alt) = ac.current_position(now);
+                    let vis_alt_m = aircraft_visual_alt_m(alt, ac.on_ground, cam_alt_km);
+                    let g = geodetic_to_world_vec3(lat, lon, vis_alt_m);
+                    let f = geodetic_to_flat_vec2(lat, lon);
+                    if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                        let d = screen.distance(click);
+                        if d < best_dist {
+                            best_dist = d;
+                            best_target = Some(SelectedTarget::Aircraft(ac.icao24.clone()));
+                        }
                     }
                 }
             }
@@ -753,6 +811,7 @@ impl TerraApp {
             KeyCode::Digit5 => self.set_theme(StyleTheme::UltraOrbital),
             KeyCode::Digit6 => self.set_theme(StyleTheme::NostromoBlueprint),
             KeyCode::Tab | KeyCode::KeyP => {
+                self.camera.exit_flight_view();
                 self.config.projection = match self.config.projection {
                     ProjectionMode::Globe3D => ProjectionMode::FlatMctl,
                     ProjectionMode::FlatMctl => ProjectionMode::Globe3D,
@@ -760,6 +819,7 @@ impl TerraApp {
                 self.camera.set_projection(self.config.projection);
             }
             KeyCode::Home => {
+                self.camera.exit_flight_view();
                 if let Ok(mut tele) = self.telemetry.lock() {
                     tele.track_iss = false;
                 }
@@ -842,6 +902,39 @@ impl TerraApp {
                 self.config.layers.news_events = next;
             }
             KeyCode::F6 => self.config.layers.crt_fx = !self.config.layers.crt_fx,
+            KeyCode::F7 => {
+                self.config.map_style = self.config.map_style.next();
+                self.config.save_persisted();
+            }
+            KeyCode::KeyR => {
+                if self.camera.view_mode.is_flight_view() {
+                    self.camera.reset_flight_look();
+                }
+            }
+            KeyCode::KeyC => {
+                // Quick-cycle Orbital -> Cockpit View -> Chase Cam 3D -> Orbital on selected aircraft
+                let sel_icao = self
+                    .telemetry
+                    .lock()
+                    .ok()
+                    .and_then(|t| match &t.selected {
+                        Some(SelectedTarget::Aircraft(id)) => Some(id.clone()),
+                        _ => None,
+                    });
+                if let Some(icao) = sel_icao {
+                    let next = match &self.camera.view_mode {
+                        CameraViewMode::Orbital => CameraViewMode::Cockpit(icao),
+                        CameraViewMode::Cockpit(_) => CameraViewMode::Chase(icao),
+                        CameraViewMode::Chase(_) => CameraViewMode::Orbital,
+                    };
+                    if next.is_flight_view() {
+                        self.config.projection = ProjectionMode::Globe3D;
+                    }
+                    self.camera.set_view_mode(next);
+                } else if self.camera.view_mode.is_flight_view() {
+                    self.camera.exit_flight_view();
+                }
+            }
             _ => {}
         }
     }
@@ -879,6 +972,9 @@ impl TerraApp {
 
         let utc_now = Utc::now();
         let propagate_sats = self.config.layers.satellites;
+        let followed_icao = self.camera.view_mode.followed_aircraft().map(str::to_string);
+        let mut flight_update: Option<(f64, f64, f64, f64, f64, f64, glam::Vec3, glam::Vec3)> =
+            None;
         let iss_track_pos = if let Ok(mut tele) = self.telemetry.lock() {
             tele.elapsed_sec = self.elapsed_sec;
             if self.config.layers.weather_radar {
@@ -889,6 +985,34 @@ impl TerraApp {
             }
             if propagate_sats || tele.track_iss {
                 tele.propagate_satellites(utc_now);
+            }
+            if let Some(ref icao) = followed_icao {
+                if let Some(ac) = tele.aircraft.iter().find(|a| &a.icao24 == icao) {
+                    let kin = ac.current_kinematics(utc_now);
+                    let enrich = tele.aircraft_enrichment.get(icao);
+                    let icao_type = enrich
+                        .filter(|e| !e.icao_type.is_empty())
+                        .map(|e| e.icao_type.as_str())
+                        .unwrap_or(ac.aircraft_type.as_str());
+                    let wf_kind = classify_aircraft_wireframe(
+                        icao_type,
+                        &ac.emitter_category,
+                        ac.is_military,
+                    );
+                    let (cockpit_eye, chase_off) = get_solid_aircraft(wf_kind)
+                        .map(|m| (m.anchors.cockpit_eye_local, m.anchors.chase_offset_local))
+                        .unwrap_or((glam::vec3(16.0, 1.8, 0.0), glam::vec3(-48.0, 14.0, 0.0)));
+                    flight_update = Some((
+                        kin.lat_deg,
+                        kin.lon_deg,
+                        kin.alt_m,
+                        kin.fuselage_heading_deg,
+                        kin.pitch_deg,
+                        kin.roll_deg,
+                        cockpit_eye,
+                        chase_off,
+                    ));
+                }
             }
             if tele.track_iss {
                 tele.iss()
@@ -901,14 +1025,39 @@ impl TerraApp {
             None
         };
 
-        if let Some((lat, lon)) = iss_track_pos {
-            self.camera.focus_on(lat, lon, None);
+        if let Some((lat, lon, alt_m, hdg, pitch, roll, cockpit_eye, chase_off)) = flight_update {
+            self.camera.update_flight_pose(
+                dt,
+                lat,
+                lon,
+                alt_m,
+                hdg,
+                pitch,
+                roll,
+                cockpit_eye,
+                chase_off,
+            );
+            // Keep fast 6-8s live ADS-B viewport updates streaming around the followed aircraft!
+            request_viewport_aircraft(
+                self.telemetry.clone(),
+                lat,
+                lon,
+                (alt_m / 1000.0).min(30.0),
+                self.config.relay_url.clone(),
+            );
+        } else {
+            if followed_icao.is_some() {
+                self.camera.exit_flight_view();
+            }
+            if let Some((lat, lon)) = iss_track_pos {
+                self.camera.focus_on(lat, lon, None);
+            }
+            self.camera.update(
+                dt,
+                self.config.auto_rotate && !self.dragging && iss_track_pos.is_none(),
+                self.config.auto_rotate_speed,
+            );
         }
-        self.camera.update(
-            dt,
-            self.config.auto_rotate && !self.dragging && iss_track_pos.is_none(),
-            self.config.auto_rotate_speed,
-        );
 
         // Debounced zoom-in detail triggers for quota-sensitive external APIs,
         // PLUS live zero-wait vector tile streaming during pan/zoom!
@@ -930,23 +1079,71 @@ impl TerraApp {
         self.pan_vel_lat = self.pan_vel_lat * 0.78 + step_dlat * 0.22;
         self.pan_vel_lon = self.pan_vel_lon * 0.78 + step_dlon * 0.22;
 
-        // Live streaming vector tiles (20 Hz check, key-deduped in microseconds — ZERO 220ms drag stall!)
+        // Live streaming vector + satellite tiles (20 Hz check, key-deduped in microseconds — ZERO drag stall!)
         self.vtile_poll_accum += dt;
-        if self.config.layers.street_detail
-            && eff_ground_alt_km < 1_450.0
-            && self.vtile_poll_accum >= 0.045
-        {
+        if self.vtile_poll_accum >= 0.045 {
             self.vtile_poll_accum = 0.0;
-            request_vector_map_tiles(
-                self.telemetry.clone(),
-                focus_lat,
-                focus_lon,
-                eff_ground_alt_km,
-                self.camera.aspect,
-                self.pan_vel_lat,
-                self.pan_vel_lon,
-                self.config.relay_url.clone(),
-            );
+            let flight_look = self.camera.flight_pose.map(|fp| {
+                let view_hdg = (fp.heading_deg + self.camera.look_yaw_rad.to_degrees()).rem_euclid(360.0);
+                let lookahead_km = (fp.real_alt_m / 1000.0 * 3.8).clamp(8.0, 55.0);
+                let (la, lo) = dead_reckon(fp.lat_deg, fp.lon_deg, 1_000.0, view_hdg, lookahead_km);
+                let stream_alt_km = (fp.real_alt_m / 1000.0 * 7.5).clamp(24.0, 220.0);
+                (fp, view_hdg, la, lo, stream_alt_km)
+            });
+
+            if self.config.layers.street_detail
+                && self.config.map_style != crate::config::MapStyle::Satellite
+            {
+                if let Some((_, _, la, lo, stream_alt_km)) = flight_look {
+                    request_vector_map_tiles(
+                        self.telemetry.clone(),
+                        la,
+                        lo,
+                        stream_alt_km,
+                        self.camera.aspect,
+                        0.0,
+                        0.0,
+                        self.config.relay_url.clone(),
+                    );
+                } else if eff_ground_alt_km < 1_450.0 {
+                    request_vector_map_tiles(
+                        self.telemetry.clone(),
+                        focus_lat,
+                        focus_lon,
+                        eff_ground_alt_km,
+                        self.camera.aspect,
+                        self.pan_vel_lat,
+                        self.pan_vel_lon,
+                        self.config.relay_url.clone(),
+                    );
+                }
+            }
+
+            if self.config.map_style.uses_satellite() {
+                if let Some((fp, view_hdg, _, _, _)) = flight_look {
+                    request_satellite_tiles(
+                        self.telemetry.clone(),
+                        fp.lat_deg,
+                        fp.lon_deg,
+                        (fp.real_alt_m / 1000.0).max(0.5),
+                        self.camera.aspect,
+                        Some(view_hdg),
+                        self.config.relay_url.clone(),
+                        self.config.satellite_highres_esri,
+                    );
+                } else {
+                    request_satellite_tiles(
+                        self.telemetry.clone(),
+                        focus_lat,
+                        focus_lon,
+                        eff_ground_alt_km,
+                        self.camera.aspect,
+                        None,
+                        self.config.relay_url.clone(),
+                        self.config.satellite_highres_esri,
+                    );
+                }
+            }
         }
 
         let moved = (focus_lat - self.last_focus_lat).abs() > 0.08
@@ -963,10 +1160,23 @@ impl TerraApp {
 
         if self.cam_settled_sec >= 0.22 {
             if self.config.layers.street_detail && cam_alt_km < 250.0 {
+                let (lbl_lat, lbl_lon) = if let Some(fp) = self.camera.flight_pose {
+                    let view_hdg =
+                        (fp.heading_deg + self.camera.look_yaw_rad.to_degrees()).rem_euclid(360.0);
+                    dead_reckon(
+                        fp.lat_deg,
+                        fp.lon_deg,
+                        1_000.0,
+                        view_hdg,
+                        (fp.real_alt_m / 1000.0 * 3.0).clamp(6.0, 35.0),
+                    )
+                } else {
+                    (focus_lat, focus_lon)
+                };
                 request_street_labels(
                     self.telemetry.clone(),
-                    focus_lat,
-                    focus_lon,
+                    lbl_lat,
+                    lbl_lon,
                     self.config.relay_url.clone(),
                 );
             }
@@ -1052,8 +1262,11 @@ impl TerraApp {
         let vh = gpu.surface_config.height as f32;
         self.camera.aspect = (vw / vh.max(1.0)) as f64;
 
-        if let Ok(tele) = self.telemetry.lock() {
+        if let Ok(mut tele) = self.telemetry.lock() {
+            gpu.renderer
+                .upload_satellite_tiles(&gpu.queue, &mut tele.sat_tiles);
             gpu.renderer.prepare_frame(
+                &gpu.device,
                 &gpu.queue,
                 &self.camera,
                 &self.config,
@@ -1063,7 +1276,16 @@ impl TerraApp {
             );
         }
 
-        let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+        #[allow(unused_mut)]
+        let mut raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+        #[cfg(target_arch = "wasm32")]
+        {
+            WASM_PASTE_QUEUE.with(|q| {
+                for text in q.borrow_mut().drain(..) {
+                    raw_input.events.push(egui::Event::Paste(text));
+                }
+            });
+        }
         let mut hud_action = hud::HudAction::default();
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
             if let Ok(mut tele) = self.telemetry.lock() {
@@ -1081,6 +1303,13 @@ impl TerraApp {
         });
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
+        if let Some(field) = hud_action.paste_key_field {
+            if let Some(raw) = gpu.egui_state.clipboard_text() {
+                if let Some(cleaned) = config::sanitize_pasted_key(&raw) {
+                    *self.config.api_key_slot_mut(field) = Some(cleaned);
+                }
+            }
+        }
 
         let tris = gpu
             .egui_ctx
@@ -1140,24 +1369,53 @@ impl TerraApp {
         if let Some(theme) = hud_action.theme_changed {
             self.set_theme(theme);
         }
+        if let Some(style) = hud_action.map_style_changed {
+            self.config.map_style = style;
+            self.config.save_persisted();
+        }
+        if hud_action.satellite_highres_toggled {
+            self.config.save_persisted();
+            if let Ok(mut tele) = self.telemetry.lock() {
+                tele.sat_tiles.failed.clear();
+                tele.sat_tiles.last_plan_key = None;
+            }
+        }
+        if hud_action.reset_flight_look {
+            self.camera.reset_flight_look();
+        }
         if let Some(proj) = hud_action.projection_changed {
+            if proj == ProjectionMode::FlatMctl {
+                self.camera.exit_flight_view();
+            }
             self.config.projection = proj;
             self.camera.set_projection(proj);
+        }
+        if let Some(view_mode) = hud_action.set_camera_view {
+            if view_mode.is_flight_view() {
+                self.config.projection = ProjectionMode::Globe3D;
+                if let Ok(mut tele) = self.telemetry.lock() {
+                    tele.track_iss = false;
+                }
+            }
+            self.camera.set_view_mode(view_mode);
         }
         if let Some(preset) = hud_action.preset_applied {
             self.config.layers.apply_preset(preset);
             self.config.active_preset = Some(preset);
         }
         if hud_action.focus_iss {
+            self.camera.exit_flight_view();
             if let Ok(mut tele) = self.telemetry.lock() {
                 tele.selected = Some(SelectedTarget::Satellite(ISS_NORAD_ID));
             }
             self.fly_to_target(&SelectedTarget::Satellite(ISS_NORAD_ID));
         }
         if let Some(target) = hud_action.fly_to {
+            self.camera.exit_flight_view();
             self.fly_to_target(&target);
         }
         if hud_action.reset_view {
+            self.camera.exit_flight_view();
             if let Ok(mut tele) = self.telemetry.lock() {
                 tele.track_iss = false;
             }
@@ -1303,8 +1561,12 @@ impl ApplicationHandler<GpuState> for TerraApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 if !consumed_by_hud && event.state == ElementState::Pressed {
                     if let PhysicalKey::Code(code) = event.physical_key {
-                        if code == KeyCode::Escape && !self.config.wallpaper_mode {
-                            event_loop.exit();
+                        if code == KeyCode::Escape {
+                            if self.camera.view_mode.is_flight_view() {
+                                self.camera.exit_flight_view();
+                            } else if !self.config.wallpaper_mode {
+                                event_loop.exit();
+                            }
                         } else {
                             self.handle_key(code);
                         }
@@ -1316,18 +1578,27 @@ impl ApplicationHandler<GpuState> for TerraApp {
                     match state {
                         ElementState::Pressed if !consumed_by_hud => {
                             self.dragging = true;
-                            self.drag_moved = 0.0;
+                            self.press_dragging = false;
+                            self.press_cursor = self.last_cursor;
+                            self.press_snapshot = self
+                                .gpu
+                                .as_ref()
+                                .and_then(|g| g.renderer.capture_pick_snapshot());
                             if let Ok(mut tele) = self.telemetry.lock() {
                                 tele.track_iss = false;
                             }
                         }
                         ElementState::Released => {
-                            if self.dragging && self.drag_moved < 5.0 && !consumed_by_hud {
-                                if let Some((x, y)) = self.last_cursor {
-                                    self.pick_entity_at(x as f32, y as f32);
+                            let click_pos = self.press_cursor.or(self.last_cursor);
+                            let snap = self.press_snapshot.take();
+                            if self.dragging && !self.press_dragging && !consumed_by_hud {
+                                if let Some((x, y)) = click_pos {
+                                    self.pick_entity_at(x as f32, y as f32, snap);
                                 }
                             }
                             self.dragging = false;
+                            self.press_dragging = false;
+                            self.press_cursor = None;
                         }
                         _ => {}
                     }
@@ -1335,16 +1606,34 @@ impl ApplicationHandler<GpuState> for TerraApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.dragging {
-                    if let Some((lx, ly)) = self.last_cursor {
-                        let dx = (position.x - lx) as f32;
-                        let dy = (position.y - ly) as f32;
-                        self.drag_moved += (dx * dx + dy * dy).sqrt();
-                        let vh = self
-                            .gpu
-                            .as_ref()
-                            .map(|g| g.surface_config.height as f32)
-                            .unwrap_or(960.0);
-                        self.camera.orbit_drag(dx, dy, vh);
+                    if self.press_cursor.is_none() {
+                        self.press_cursor = Some((position.x, position.y));
+                    }
+                    let (vh, scale_factor) = self
+                        .gpu
+                        .as_ref()
+                        .map(|g| {
+                            (
+                                g.surface_config.height as f32,
+                                (g.window.scale_factor() as f32).max(1.0),
+                            )
+                        })
+                        .unwrap_or((960.0, 1.0));
+                    if !self.press_dragging {
+                        if let Some((px, py)) = self.press_cursor {
+                            let dist = ((position.x - px).hypot(position.y - py)) as f32;
+                            let deadzone = (6.0 * scale_factor).clamp(6.0, 14.0);
+                            if dist >= deadzone {
+                                self.press_dragging = true;
+                            }
+                        }
+                    }
+                    if self.press_dragging {
+                        if let Some((lx, ly)) = self.last_cursor {
+                            let dx = (position.x - lx) as f32;
+                            let dy = (position.y - ly) as f32;
+                            self.camera.orbit_drag(dx, dy, vh);
+                        }
                     }
                 }
                 self.last_cursor = Some((position.x, position.y));
@@ -1488,6 +1777,7 @@ pub fn run_app(config: AppConfig) {
     {
         let proxy = event_loop.create_proxy();
         WASM_PROXY.with(|p| *p.borrow_mut() = Some(proxy));
+        install_wasm_paste_listener();
     }
 
     let mut app = TerraApp::new(config);
@@ -1547,6 +1837,18 @@ pub fn render_headless_screenshot(
                 config.initial_altitude_km,
             );
         }
+        if config.map_style.uses_satellite() {
+            request_satellite_tiles(
+                telemetry.clone(),
+                config.initial_lat_deg,
+                config.initial_lon_deg,
+                config.initial_altitude_km,
+                config.screenshot_width as f64 / config.screenshot_height.max(1) as f64,
+                None,
+                config.relay_url.clone(),
+                config.satellite_highres_esri,
+            );
+        }
         if (config.layers.aircraft || config.layers.military_aircraft)
             && config.initial_altitude_km < 3_800.0
         {
@@ -1561,11 +1863,24 @@ pub fn render_headless_screenshot(
         log::info!(
             "Waiting {wait_live_secs}s for live API telemetry (Space, Ocean, Seismic, Disasters, ADS-B, AIS, Aurora, Weather/Radar/GIBS, DSN, Lightning)..."
         );
-        // Tick elapsed_sec so live lightning arrivals get fresh timestamps
+        // Tick elapsed_sec so live lightning arrivals get fresh timestamps, and pump tile batches
+        let aspect_hs = config.screenshot_width as f64 / config.screenshot_height.max(1) as f64;
         for step in 0..(wait_live_secs * 5) {
             std::thread::sleep(std::time::Duration::from_millis(200));
             if let Ok(mut g) = telemetry.lock() {
                 g.elapsed_sec = step as f32 * 0.2;
+            }
+            if config.map_style.uses_satellite() {
+                request_satellite_tiles(
+                    telemetry.clone(),
+                    config.initial_lat_deg,
+                    config.initial_lon_deg,
+                    config.initial_altitude_km,
+                    aspect_hs,
+                    None,
+                    config.relay_url.clone(),
+                    config.satellite_highres_esri,
+                );
             }
             if config.layers.weather_radar && config.initial_altitude_km < 3_000.0 {
                 request_local_radar(
@@ -1601,11 +1916,41 @@ pub fn render_headless_screenshot(
                         tele.selected = Some(SelectedTarget::PowerPlant(p.id.clone()));
                     }
                 }
+        // Prefer an airborne aircraft near the requested lat/lon for headless cockpit/chase testing!
                 "aircraft" | "plane" | "b737" => {
-                    if let Some(ac) = tele
-                        .aircraft
-                        .iter()
-                        .find(|a| a.aircraft_type.starts_with("B73") || a.aircraft_type.starts_with("A32"))
+                    let want_flight = config
+                        .screenshot_camera_view
+                        .as_deref()
+                        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "cockpit" | "chase"))
+                        .unwrap_or(false);
+                    let best = if want_flight {
+                        tele.aircraft
+                            .iter()
+                            .filter(|a| !a.on_ground && a.alt_m >= 1_500.0 && a.velocity_mps >= 80.0)
+                            .min_by(|a, b| {
+                                let da = crate::geodesy::haversine_km(
+                                    config.initial_lat_deg,
+                                    config.initial_lon_deg,
+                                    a.lat_deg,
+                                    a.lon_deg,
+                                );
+                                let db = crate::geodesy::haversine_km(
+                                    config.initial_lat_deg,
+                                    config.initial_lon_deg,
+                                    b.lat_deg,
+                                    b.lon_deg,
+                                );
+                                da.total_cmp(&db)
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(ac) = best
+                        .or_else(|| {
+                            tele.aircraft
+                                .iter()
+                                .find(|a| a.aircraft_type.starts_with("B73") || a.aircraft_type.starts_with("A32"))
+                        })
                         .or_else(|| tele.aircraft.iter().find(|a| !a.aircraft_type.is_empty()))
                         .or_else(|| tele.aircraft.first())
                     {
@@ -1722,6 +2067,95 @@ pub fn render_headless_screenshot(
         camera.flat_zoom = camera.target_flat_zoom;
     }
 
+    // Optional headless Cockpit / Chase 3D flight view: bind to selected aircraft & stream forward tiles!
+    if let Some(ref view_str) = config.screenshot_camera_view {
+        let mode_str = view_str.trim().to_ascii_lowercase();
+        if mode_str == "cockpit" || mode_str == "chase" {
+            let ac_info = telemetry.lock().ok().and_then(|tele| {
+                let icao = match &tele.selected {
+                    Some(SelectedTarget::Aircraft(id)) => id.clone(),
+                    _ => return None,
+                };
+                let ac = tele.aircraft.iter().find(|a| a.icao24 == icao)?;
+                let kin = ac.current_kinematics(utc_now);
+                let enrich = tele.aircraft_enrichment.get(&icao);
+                let icao_type = enrich
+                    .filter(|e| !e.icao_type.is_empty())
+                    .map(|e| e.icao_type.as_str())
+                    .unwrap_or(ac.aircraft_type.as_str());
+                let wf_kind =
+                    classify_aircraft_wireframe(icao_type, &ac.emitter_category, ac.is_military);
+                let (cockpit_eye, chase_off) = get_solid_aircraft(wf_kind)
+                    .map(|m| (m.anchors.cockpit_eye_local, m.anchors.chase_offset_local))
+                    .unwrap_or((glam::vec3(16.0, 1.8, 0.0), glam::vec3(-48.0, 14.0, 0.0)));
+                Some((
+                    icao,
+                    kin.lat_deg,
+                    kin.lon_deg,
+                    kin.alt_m,
+                    kin.fuselage_heading_deg,
+                    kin.pitch_deg,
+                    kin.roll_deg,
+                    cockpit_eye,
+                    chase_off,
+                ))
+            });
+            if let Some((icao, lat, lon, alt_m, hdg, pitch, roll, cockpit_eye, chase_off)) = ac_info
+            {
+                config.projection = ProjectionMode::Globe3D;
+                let vm = if mode_str == "cockpit" {
+                    CameraViewMode::Cockpit(icao)
+                } else {
+                    CameraViewMode::Chase(icao)
+                };
+                camera.set_view_mode(vm);
+                camera.update_flight_pose(
+                    1.0,
+                    lat,
+                    lon,
+                    alt_m,
+                    hdg,
+                    pitch,
+                    roll,
+                    cockpit_eye,
+                    chase_off,
+                );
+                // Stream forward-looking vector & satellite tiles ahead of the aircraft!
+                let aspect = width as f64 / height as f64;
+                if config.layers.street_detail && config.map_style != crate::config::MapStyle::Satellite {
+                    let lookahead_km = (alt_m / 1000.0 * 3.8).clamp(8.0, 55.0);
+                    let (la, lo) = dead_reckon(lat, lon, 1_000.0, hdg, lookahead_km);
+                    let stream_alt_km = (alt_m / 1000.0 * 7.5).clamp(24.0, 220.0);
+                    request_vector_map_tiles(
+                        telemetry.clone(),
+                        la,
+                        lo,
+                        stream_alt_km,
+                        aspect,
+                        0.0,
+                        0.0,
+                        config.relay_url.clone(),
+                    );
+                }
+                for _ in 0..24 {
+                    if config.map_style.uses_satellite() {
+                        request_satellite_tiles(
+                            telemetry.clone(),
+                            lat,
+                            lon,
+                            (alt_m / 1000.0).max(0.5),
+                            aspect,
+                            Some(hdg),
+                            config.relay_url.clone(),
+                            config.satellite_highres_esri,
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                }
+            }
+        }
+    }
+
     pollster::block_on(async move {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: default_wgpu_backends(),
@@ -1743,8 +2177,12 @@ pub fn render_headless_screenshot(
 
         let target_format = wgpu::TextureFormat::Rgba8Unorm;
         let mut renderer = PlanetRenderer::new(&device, target_format, width, height, &geo);
-        if let Ok(tele) = telemetry.lock() {
-            renderer.prepare_frame(&queue, &camera, &config, &tele, &geo, final_sec);
+        if let Ok(mut tele) = telemetry.lock() {
+            // Drain all decoded satellite tiles for headless screenshots (no per-frame 6-tile throttle!)
+            while !tele.sat_tiles.ready_uploads.is_empty() {
+                renderer.upload_satellite_tiles(&queue, &mut tele.sat_tiles);
+            }
+            renderer.prepare_frame(&device, &queue, &camera, &config, &tele, &geo, final_sec);
         }
 
         let target_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -1898,6 +2336,32 @@ pub fn render_headless_screenshot(
 thread_local! {
     static WASM_PROXY: std::cell::RefCell<Option<winit::event_loop::EventLoopProxy<GpuState>>> =
         const { std::cell::RefCell::new(None) };
+    static WASM_PASTE_QUEUE: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn install_wasm_paste_listener() {
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let cb = Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(
+        move |event: web_sys::ClipboardEvent| {
+            if let Some(data) = event.clipboard_data() {
+                if let Ok(text) = data.get_data("text/plain") {
+                    let text = text.replace("\r\n", "\n");
+                    if !text.is_empty() {
+                        WASM_PASTE_QUEUE.with(|q| q.borrow_mut().push(text));
+                    }
+                }
+            }
+        },
+    );
+    let _ = window.add_event_listener_with_callback("paste", cb.as_ref().unchecked_ref());
+    cb.forget();
 }
 
 #[cfg(target_arch = "wasm32")]

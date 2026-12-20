@@ -15,10 +15,10 @@ use egui::{
     Sense, Slider, Stroke, StrokeKind, TextEdit, TopBottomPanel, Ui, Vec2, Visuals,
 };
 
-use crate::camera::PlanetCamera;
+use crate::camera::{CameraViewMode, PlanetCamera};
 use crate::config::{
-    AppConfig, LayerPreset, ProjectionMode, StyleTheme, WeatherBadgeMetric, WeatherHeatmapMode,
-    API_KEY_SPECS,
+    ApiKeyField, AppConfig, LayerPreset, MapStyle, ProjectionMode, StyleTheme, WeatherBadgeMetric,
+    WeatherHeatmapMode, API_KEY_SPECS,
 };
 use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
@@ -27,7 +27,7 @@ use crate::feeds::ships::ShipCategory;
 use crate::feeds::{FeedMeta, FeedStatus, SelectedTarget, TelemetryState};
 use crate::geo_data::GeoDataset;
 use crate::geodesy::{
-    geodetic_to_flat_vec2, geodetic_to_world_vec3, julian_date, subsolar_point,
+    geodetic_to_flat_vec2, geodetic_to_world_vec3, haversine_km, julian_date, subsolar_point,
 };
 use crate::renderer::resolve_selected_pos;
 
@@ -38,10 +38,15 @@ pub struct HudAction {
     pub reset_view: bool,
     pub theme_changed: Option<StyleTheme>,
     pub projection_changed: Option<ProjectionMode>,
+    pub map_style_changed: Option<MapStyle>,
+    pub satellite_highres_toggled: bool,
+    pub reset_flight_look: bool,
     pub preset_applied: Option<LayerPreset>,
     pub reconnect_feeds: bool,
+    pub paste_key_field: Option<ApiKeyField>,
     pub query_weather: Option<(String, f64, f64)>,
     pub fetch_news_detail: Option<String>,
+    pub set_camera_view: Option<CameraViewMode>,
 }
 
 #[derive(Clone, Copy)]
@@ -341,6 +346,7 @@ pub fn draw_hud(
         draw_right_target_inspector(
             ctx,
             config.theme,
+            camera,
             telemetry,
             geo,
             &pal,
@@ -350,8 +356,22 @@ pub fn draw_hud(
         );
     }
 
+    // 7b. Active Flight Camera HUD (Compass Tape, Cockpit Horizon/Speed/Alt, Bottom Control Dock)
+    if camera.view_mode.is_flight_view() && !config.wallpaper_mode {
+        draw_flight_camera_hud(ctx, config, camera, telemetry, &pal, now, hud_w, hud_h, &mut action);
+    }
+
+    // 7c. Satellite Imagery Attribution Badge (bottom-right when Satellite / Hybrid mode active)
+    if config.map_style.uses_satellite() && !config.wallpaper_mode {
+        draw_satellite_attribution(ctx, config, telemetry, &pal);
+    }
+
     // 8. Pinpoint Aggregated Local Weather Banner when zoomed into neighborhood/street scale (< 320 km)
-    if config.layers.weather_badges && camera.altitude_km() < 320.0 && !config.wallpaper_mode {
+    if config.layers.weather_badges
+        && camera.altitude_km() < 320.0
+        && !camera.view_mode.is_flight_view()
+        && !config.wallpaper_mode
+    {
         if let Some(pin) = telemetry.pinpoint_weather.clone() {
             if draw_pinpoint_weather_banner(ctx, &pin, &pal) {
                 telemetry.selected_weather = Some(pin);
@@ -377,8 +397,8 @@ pub fn draw_hud(
         }
     }
 
-    // 9. Compact Doppler Radar Playback Bar (bottom-center floating pill when radar is enabled)
-    if config.layers.weather_radar && !config.wallpaper_mode {
+    // 9. Compact Doppler Radar Playback Bar (bottom-center floating pill when radar is enabled & not in flight view)
+    if config.layers.weather_radar && !camera.view_mode.is_flight_view() && !config.wallpaper_mode {
         draw_radar_playback_bar(ctx, camera, telemetry, &pal, now);
     }
 
@@ -530,6 +550,7 @@ fn draw_screen_callouts(
                 telemetry,
                 geo,
                 now,
+                camera.altitude_km(),
                 pal,
                 bounds,
                 &project_pt,
@@ -814,6 +835,12 @@ fn draw_screen_callouts(
                 painter.circle_filled(pt, 1.5_f32, col);
             }
             if capsule_alpha > 0 {
+                // Boost contrast over bright daytime satellite imagery so place labels stay razor-sharp
+                let eff_alpha = if config.map_style.uses_satellite() {
+                    capsule_alpha.max(212)
+                } else {
+                    capsule_alpha
+                };
                 painter.rect_filled(
                     rect,
                     CornerRadius::same(2),
@@ -821,7 +848,7 @@ fn draw_screen_callouts(
                         pal.bg_deep.r(),
                         pal.bg_deep.g(),
                         pal.bg_deep.b(),
-                        capsule_alpha,
+                        eff_alpha,
                     ),
                 );
                 if let Some(bc) = border_col {
@@ -829,6 +856,13 @@ fn draw_screen_callouts(
                         rect,
                         CornerRadius::same(2),
                         Stroke::new(0.8_f32, bc),
+                        StrokeKind::Inside,
+                    );
+                } else if config.map_style.uses_satellite() {
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(2),
+                        Stroke::new(0.7_f32, pal.border_dim),
                         StrokeKind::Inside,
                     );
                 }
@@ -1138,6 +1172,166 @@ fn draw_screen_callouts(
                     200,
                     None,
                 );
+            }
+        }
+    }
+
+    // Priority 4a (Flight View Bonus): Legible In-World Nearby Aircraft Traffic & Overhead Satellites!
+    if let Some(fp) = camera.flight_pose {
+        let followed_icao = camera.view_mode.followed_aircraft();
+        let draw_flight_tag = |placed: &mut Vec<Rect>,
+                               pt: Pos2,
+                               accent: Color32,
+                               line1: &str,
+                               line2: &str| {
+            let g1 = painter.layout_no_wrap(line1.to_string(), FontId::monospace(9.0_f32), accent);
+            let g2 = painter.layout_no_wrap(
+                line2.to_string(),
+                FontId::monospace(8.0_f32),
+                Color32::from_rgb(218, 236, 245),
+            );
+            let w = g1.size().x.max(g2.size().x);
+            let h = g1.size().y + g2.size().y + 1.0_f32;
+            let pad = Vec2::new(5.0_f32, 2.5_f32);
+            let box_sz = Vec2::new(w, h) + pad * 2.0_f32;
+            let rect = Rect::from_min_size(
+                Pos2::new(pt.x + 10.0_f32, pt.y - box_sz.y * 0.5_f32),
+                box_sz,
+            );
+            if !bounds.contains_rect(rect)
+                || placed.iter().any(|r| r.expand(4.0_f32).intersects(rect))
+            {
+                return false;
+            }
+            placed.push(rect);
+            // Crisp dark-haloed leader tick + reticle dot
+            painter.circle_filled(pt, 3.2_f32, Color32::from_rgba_unmultiplied(4, 9, 14, 220));
+            painter.circle_filled(pt, 2.0_f32, accent);
+            painter.line_segment(
+                [Pos2::new(pt.x + 3.0, pt.y), Pos2::new(rect.left(), pt.y)],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 175)),
+            );
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(6, 12, 18, 214),
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 155)),
+                StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(rect.min, Pos2::new(rect.left() + 2.0, rect.bottom())),
+                CornerRadius::ZERO,
+                accent,
+            );
+            let tx = rect.left() + pad.x + 1.0;
+            let ty = rect.top() + pad.y;
+            painter.galley(Pos2::new(tx, ty), g1, accent);
+            painter.galley(Pos2::new(tx, ty + 10.0), g2, Color32::from_rgb(218, 236, 245));
+            true
+        };
+
+        // 1) Nearest visible airborne aircraft traffic (up to 8 crisp non-overlapping callouts)
+        if config.layers.aircraft || config.layers.military_aircraft {
+            let mut nearby_air: Vec<(f64, Pos2, String, String, Color32)> = Vec::new();
+            for ac in &telemetry.aircraft {
+                if followed_icao == Some(ac.icao24.as_str()) {
+                    continue;
+                }
+                if ac.is_military && !config.layers.military_aircraft {
+                    continue;
+                }
+                if !ac.is_military && !config.layers.aircraft {
+                    continue;
+                }
+                let kin = ac.current_kinematics(now);
+                let dist_km = haversine_km(fp.lat_deg, fp.lon_deg, kin.lat_deg, kin.lon_deg);
+                if dist_km > 240.0 {
+                    continue;
+                }
+                let vis_alt_m = if ac.on_ground {
+                    PlanetCamera::FLIGHT_GROUND_DATUM_M
+                } else {
+                    PlanetCamera::FLIGHT_GROUND_DATUM_M + kin.alt_m.max(25.0)
+                };
+                let g = geodetic_to_world_vec3(kin.lat_deg, kin.lon_deg, vis_alt_m);
+                let f = geodetic_to_flat_vec2(kin.lat_deg, kin.lon_deg);
+                let Some(pt) = project_pt(g, f) else { continue };
+                let cs = if ac.callsign.is_empty() {
+                    ac.icao24.to_uppercase()
+                } else {
+                    ac.callsign.clone()
+                };
+                let fl_str = if ac.on_ground {
+                    "GND".to_string()
+                } else {
+                    let ft = (kin.alt_m * 3.280_84).round() as i64;
+                    if ft >= 18_000 {
+                        format!("FL{:03}", ft / 100)
+                    } else {
+                        format!("{} FT", format_commas_i64(ft))
+                    }
+                };
+                let col = if ac.is_military { pal.warn } else { pal.air_col };
+                nearby_air.push((dist_km, pt, cs, format!("{fl_str} · {:.0} KM", dist_km), col));
+            }
+            nearby_air.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut placed_air = 0usize;
+            for (_, pt, l1, l2, col) in nearby_air {
+                if placed_air >= 8 {
+                    break;
+                }
+                if draw_flight_tag(&mut placed_labels, pt, col, &l1, &l2) {
+                    placed_air += 1;
+                }
+            }
+        }
+
+        // 2) Visible overhead satellites & ISS passing across the stratosphere sky dome!
+        if config.layers.satellites {
+            let mut overhead_sats: Vec<(u8, f64, Pos2, String, String, Color32)> = Vec::new();
+            for sat in &telemetry.satellites {
+                if !sat.valid || !sat.category.is_enabled(&config.layers) {
+                    continue;
+                }
+                let g = sat.world_pos.as_vec3();
+                let f = geodetic_to_flat_vec2(sat.lat_deg, sat.lon_deg);
+                let Some(pt) = project_pt(g, f) else { continue };
+                // Keep overhead sky passes crisp (top 65% of viewport so they stay distinct from ground cities)
+                if pt.y > hud_h * 0.68 {
+                    continue;
+                }
+                let dist_km = haversine_km(fp.lat_deg, fp.lon_deg, sat.lat_deg, sat.lon_deg);
+                let prio = if sat.norad_id == ISS_NORAD_ID {
+                    0
+                } else if sat.norad_id == TIANGONG_NORAD_ID || sat.norad_id == HUBBLE_NORAD_ID {
+                    1
+                } else {
+                    2
+                };
+                let col = if prio == 0 {
+                    pal.iss_col
+                } else if prio == 1 {
+                    pal.accent_bright
+                } else {
+                    pal.info
+                };
+                let name = truncate_label(&sat.name, 16);
+                let sub = format!("ALT {:.0} KM · {:.0} KM", sat.alt_km, dist_km);
+                overhead_sats.push((prio, dist_km, pt, format!("SAT {name}"), sub, col));
+            }
+            overhead_sats.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            let mut placed_sats = 0usize;
+            for (_, _, pt, l1, l2, col) in overhead_sats {
+                if placed_sats >= 6 {
+                    break;
+                }
+                if draw_flight_tag(&mut placed_labels, pt, col, &l1, &l2) {
+                    placed_sats += 1;
+                }
             }
         }
     }
@@ -1463,6 +1657,7 @@ fn draw_selected_target_callout<F>(
     telemetry: &TelemetryState,
     geo: &GeoDataset,
     now: DateTime<Utc>,
+    camera_alt_km: f64,
     pal: &HudPalette,
     bounds: Rect,
     project_pt: &F,
@@ -1472,7 +1667,9 @@ fn draw_selected_target_callout<F>(
     F: Fn(glam::Vec3, glam::Vec2) -> Option<Pos2>,
 {
     // Single shared WGS-84 world anchor for BOTH GPU corner brackets and HUD reticle (zero parallax!)
-    let Some((pos_globe, pos_flat)) = resolve_selected_pos(target, telemetry, geo, now) else {
+    let Some((pos_globe, pos_flat)) =
+        resolve_selected_pos(target, telemetry, geo, now, camera_alt_km)
+    else {
         return;
     };
     let Some(pt) = project_pt(pos_globe, pos_flat) else {
@@ -1505,15 +1702,20 @@ fn draw_selected_target_callout<F>(
             } else {
                 ac.callsign.clone()
             };
-            let alt_ft = (alt_m * 3.280_84_f64).round() as i64;
+            let alt_str = if ac.on_ground {
+                "GND".to_string()
+            } else {
+                let alt_ft = (alt_m * 3.280_84_f64).round() as i64;
+                format!("{alt_ft} ft")
+            };
             let spd_kt = (ac.velocity_mps / 0.514_444_f64).round() as i64;
             (
                 8.0_f32,
                 if ac.is_military { pal.err } else { pal.air_col },
                 title,
                 Some(format!(
-                    "{} ft  {} kt  HDG {:03.0}°",
-                    alt_ft, spd_kt, ac.heading_deg
+                    "{alt_str}  {spd_kt} kt  HDG {:03.0}°",
+                    ac.heading_deg
                 )),
             )
         }
@@ -2148,6 +2350,42 @@ fn draw_top_bar(
                         let next_theme = StyleTheme::from_index(next_idx);
                         config.theme = next_theme;
                         action.theme_changed = Some(next_theme);
+                    }
+
+                    // Clickable Map Surface Style Pill [MAP | SAT | HYB] (F7)
+                    let style_pill = Button::new(
+                        RichText::new(format!("{} [F7]", config.map_style.label()))
+                            .font(FontId::monospace(10.0_f32))
+                            .color(if config.map_style.uses_satellite() {
+                                pal.accent_bright
+                            } else {
+                                pal.text
+                            })
+                            .strong(),
+                    )
+                    .fill(if config.map_style.uses_satellite() {
+                        pal.bg_active
+                    } else {
+                        pal.bg_deep
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if config.map_style.uses_satellite() {
+                            pal.accent
+                        } else {
+                            pal.border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(1))
+                    .min_size(Vec2::new(0.0_f32, 18.0_f32));
+                    if ui
+                        .add(style_pill)
+                        .on_hover_text("Cycle Surface Mode: MAP (Vector) -> SAT (Satellite) -> HYB (Satellite + Roads) [F7]")
+                        .clicked()
+                    {
+                        let next = config.map_style.next();
+                        config.map_style = next;
+                        action.map_style_changed = Some(next);
                     }
 
                     // Clickable 3D WGS-84 / 2D MCTL Projection Pill
@@ -3304,6 +3542,43 @@ fn draw_left_layer_browser(
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0_f32;
 
+                            // Surface Mode Selector: Vector / Satellite / Hybrid [F7]
+                            ui.label(
+                                RichText::new("SURFACE IMAGERY [F7]")
+                                    .font(FontId::monospace(9.0_f32))
+                                    .color(pal.text_dim),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                for style in MapStyle::ALL {
+                                    let active = config.map_style == style;
+                                    if compact_toggle_btn(ui, style.label(), active, 77.0_f32, pal)
+                                        && !active
+                                    {
+                                        config.map_style = style;
+                                        action.map_style_changed = Some(style);
+                                    }
+                                }
+                            });
+                            if config.map_style.uses_satellite() {
+                                let mut esri = config.satellite_highres_esri;
+                                if ui
+                                    .checkbox(
+                                        &mut esri,
+                                        RichText::new("Esri Hi-Res z14-16 (client RAM only)")
+                                            .font(FontId::monospace(8.5_f32))
+                                            .color(pal.text_dim),
+                                    )
+                                    .on_hover_text(
+                                        "Optional direct client-only Esri World Imagery for sub-meter close-up detail (never cached to disk or server)",
+                                    )
+                                    .changed()
+                                {
+                                    config.satellite_highres_esri = esri;
+                                    action.satellite_highres_toggled = true;
+                                }
+                            }
+
                             // Geography toggles
                             Grid::new("terra_geo_grid")
                                 .num_columns(2)
@@ -3469,42 +3744,104 @@ fn draw_left_layer_browser(
                             for spec in API_KEY_SPECS {
                                 match spec.id {
                                     "openweather" => draw_spec_key_card(
-                                        ui, spec, &mut config.openweather_api_key, None, pal,
+                                        ui,
+                                        spec,
+                                        ApiKeyField::OpenWeather,
+                                        &mut config.openweather_api_key,
+                                        None,
+                                        pal,
+                                        action,
                                     ),
                                     "openwaters" => draw_spec_key_card(
-                                        ui, spec, &mut config.openwaters_api_key, None, pal,
+                                        ui,
+                                        spec,
+                                        ApiKeyField::OpenWaters,
+                                        &mut config.openwaters_api_key,
+                                        None,
+                                        pal,
+                                        action,
                                     ),
                                     "nasa_api" => draw_spec_key_card(
-                                        ui, spec, &mut config.nasa_api_key, None, pal,
+                                        ui,
+                                        spec,
+                                        ApiKeyField::NasaApi,
+                                        &mut config.nasa_api_key,
+                                        None,
+                                        pal,
+                                        action,
                                     ),
                                     "nasa_firms" => draw_spec_key_card(
-                                        ui, spec, &mut config.nasa_firms_key, None, pal,
+                                        ui,
+                                        spec,
+                                        ApiKeyField::NasaFirms,
+                                        &mut config.nasa_firms_key,
+                                        None,
+                                        pal,
+                                        action,
                                     ),
                                     "openaq" => draw_spec_key_card(
-                                        ui, spec, &mut config.openaq_api_key, None, pal,
+                                        ui,
+                                        spec,
+                                        ApiKeyField::OpenAq,
+                                        &mut config.openaq_api_key,
+                                        None,
+                                        pal,
+                                        action,
                                     ),
                                     "cloudflare_radar" => draw_spec_key_card(
-                                        ui, spec, &mut config.cloudflare_radar_token, None, pal,
+                                        ui,
+                                        spec,
+                                        ApiKeyField::CloudflareRadar,
+                                        &mut config.cloudflare_radar_token,
+                                        None,
+                                        pal,
+                                        action,
                                     ),
                                     "fred" => draw_spec_key_card(
-                                        ui, spec, &mut config.fred_api_key, None, pal,
+                                        ui,
+                                        spec,
+                                        ApiKeyField::Fred,
+                                        &mut config.fred_api_key,
+                                        None,
+                                        pal,
+                                        action,
                                     ),
                                     "acled" => draw_spec_key_card(
                                         ui,
                                         spec,
+                                        ApiKeyField::AcledKey,
                                         &mut config.acled_api_key,
-                                        Some(("ACLED Email", &mut config.acled_email)),
+                                        Some((
+                                            "ACLED Email",
+                                            ApiKeyField::AcledEmail,
+                                            &mut config.acled_email,
+                                        )),
                                         pal,
+                                        action,
                                     ),
                                     "argovis" => draw_spec_key_card(
-                                        ui, spec, &mut config.argovis_api_key, None, pal,
+                                        ui,
+                                        spec,
+                                        ApiKeyField::Argovis,
+                                        &mut config.argovis_api_key,
+                                        None,
+                                        pal,
+                                        action,
                                     ),
                                     _ => {}
                                 }
                             }
 
                             ui.separator();
-                            draw_opt_key_input(ui, "Local Relay URL", &mut config.relay_url, false, pal);
+                            draw_opt_key_input(
+                                ui,
+                                "Local Relay URL",
+                                ApiKeyField::RelayUrl,
+                                &mut config.relay_url,
+                                false,
+                                pal,
+                                action,
+                            );
 
                             if compact_toggle_btn(ui, "SAVE KEYS & RELOAD FEEDS", true, 244.0_f32, pal) {
                                 action.reconnect_feeds = true;
@@ -3582,14 +3919,16 @@ fn layer_feed_row_meta(
 fn draw_spec_key_card(
     ui: &mut Ui,
     spec: &crate::config::ApiKeySpec,
+    field: ApiKeyField,
     slot: &mut Option<String>,
-    extra_field: Option<(&str, &mut Option<String>)>,
+    extra_field: Option<(&str, ApiKeyField, &mut Option<String>)>,
     pal: &HudPalette,
+    action: &mut HudAction,
 ) {
     let has_key = slot.is_some()
         && extra_field
             .as_ref()
-            .map_or(true, |(_, extra)| extra.is_some());
+            .map_or(true, |(_, _, extra)| extra.is_some());
     Frame::new()
         .fill(pal.bg_deep)
         .stroke(Stroke::new(
@@ -3630,9 +3969,9 @@ fn draw_spec_key_card(
                     .font(FontId::monospace(7.5_f32))
                     .color(pal.text_dim),
             );
-            draw_opt_key_input(ui, "API Key", slot, true, pal);
-            if let Some((extra_lbl, extra_slot)) = extra_field {
-                draw_opt_key_input(ui, extra_lbl, extra_slot, false, pal);
+            draw_opt_key_input(ui, "API Key", field, slot, true, pal, action);
+            if let Some((extra_lbl, extra_key_field, extra_slot)) = extra_field {
+                draw_opt_key_input(ui, extra_lbl, extra_key_field, extra_slot, false, pal, action);
             }
         });
 }
@@ -3640,25 +3979,62 @@ fn draw_spec_key_card(
 fn draw_opt_key_input(
     ui: &mut Ui,
     label: &str,
+    field: ApiKeyField,
     slot: &mut Option<String>,
     is_secret: bool,
     pal: &HudPalette,
+    action: &mut HudAction,
 ) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = action;
     let mut buf = slot.clone().unwrap_or_default();
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0_f32;
         ui.label(
             RichText::new(label)
                 .font(FontId::monospace(8.5_f32))
                 .color(pal.text_dim),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0_f32;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let paste_btn = Button::new(
+                    RichText::new("PASTE")
+                        .font(FontId::monospace(7.5_f32))
+                        .color(pal.accent_bright),
+                )
+                .fill(pal.bg)
+                .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                .corner_radius(CornerRadius::same(1));
+                if ui
+                    .add(paste_btn)
+                    .on_hover_text("Paste from clipboard (Ctrl+V)")
+                    .clicked()
+                {
+                    action.paste_key_field = Some(field);
+                }
+            }
+            let te_w = ui.available_width().clamp(72.0_f32, 136.0_f32);
             let te = TextEdit::singleline(&mut buf)
+                .id_salt(field.id_salt())
                 .password(is_secret)
-                .desired_width(136.0_f32)
+                .desired_width(te_w)
                 .font(FontId::monospace(9.0_f32));
-            if ui.add(te).changed() {
-                let trimmed = buf.trim().to_string();
-                *slot = if trimmed.is_empty() { None } else { Some(trimmed) };
+            let resp = ui.add(te);
+            resp.context_menu(|ui| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if ui.button("Paste").clicked() {
+                    action.paste_key_field = Some(field);
+                    ui.close_menu();
+                }
+                if ui.button("Clear").clicked() {
+                    *slot = None;
+                    ui.close_menu();
+                }
+            });
+            if resp.changed() {
+                *slot = crate::config::sanitize_pasted_key(&buf);
             }
         });
     });
@@ -3828,6 +4204,7 @@ fn draw_compact_slider(
 fn draw_right_target_inspector(
     ctx: &Context,
     theme: StyleTheme,
+    camera: &PlanetCamera,
     telemetry: &mut TelemetryState,
     geo: &GeoDataset,
     pal: &HudPalette,
@@ -3926,7 +4303,7 @@ fn draw_right_target_inspector(
                                 false,
                             );
                         }
-                        draw_target_details(ui, &sel, telemetry, geo, pal, now, action);
+                        draw_target_details(ui, &sel, camera, telemetry, geo, pal, now, action);
                     });
 
                 draw_hsep(ui, pal);
@@ -4002,9 +4379,11 @@ fn target_kind_header(sel: &SelectedTarget) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_target_details(
     ui: &mut Ui,
     sel: &SelectedTarget,
+    camera: &PlanetCamera,
     telemetry: &mut TelemetryState,
     geo: &GeoDataset,
     pal: &HudPalette,
@@ -4112,17 +4491,73 @@ fn draw_target_details(
                 });
 
             let alt_ft = (alt_m * 3.280_84_f64).round() as i64;
+            let alt_metric = if ac.on_ground {
+                "GND".to_string()
+            } else {
+                format!("{} ft", format_commas_i64(alt_ft))
+            };
+            let alt_detail = if ac.on_ground {
+                "ON GROUND".to_string()
+            } else {
+                format!("{} ft ({:.0} m)", format_commas_i64(alt_ft), alt_m)
+            };
             let spd_kt = ac.velocity_mps / 0.514_444_f64;
             let vs_fpm = (ac.vertical_rate_mps * 196.850_39_f64).round() as i64;
             crate::dossier::draw_primary_metric_strip(
                 ui,
                 &[
-                    ("ALTITUDE", format!("{} ft", format_commas_i64(alt_ft)), pal.accent_bright),
+                    ("ALTITUDE", alt_metric, pal.accent_bright),
                     ("GND SPEED", format!("{:.0} kt", spd_kt), pal.ok),
                     ("TRACK", format!("{:03.0}°", ac.heading_deg), pal.info),
                 ],
                 pal,
             );
+            // Cockpit View & 3D Skinned Chase Camera controls
+            let in_cockpit = camera.view_mode == CameraViewMode::Cockpit(ac.icao24.clone());
+            let in_chase = camera.view_mode == CameraViewMode::Chase(ac.icao24.clone());
+            ui.add_space(4.0_f32);
+            ui.columns(2, |cols| {
+                let cockpit_btn = egui::Button::new(
+                    RichText::new(if in_cockpit { "■ EXIT COCKPIT" } else { "✈ COCKPIT VIEW" })
+                        .font(FontId::monospace(9.0_f32))
+                        .strong()
+                        .color(if in_cockpit { pal.bg_deep } else { pal.accent_bright }),
+                )
+                .fill(if in_cockpit { pal.accent_bright } else { pal.bg_active })
+                .stroke(Stroke::new(1.0_f32, if in_cockpit { pal.accent_bright } else { pal.border }))
+                .corner_radius(CornerRadius::same(2));
+                if cols[0]
+                    .add_sized(Vec2::new(cols[0].available_width(), 22.0_f32), cockpit_btn)
+                    .clicked()
+                {
+                    action.set_camera_view = Some(if in_cockpit {
+                        CameraViewMode::Orbital
+                    } else {
+                        CameraViewMode::Cockpit(ac.icao24.clone())
+                    });
+                }
+
+                let chase_btn = egui::Button::new(
+                    RichText::new(if in_chase { "■ EXIT CHASE" } else { "◎ CHASE CAM 3D" })
+                        .font(FontId::monospace(9.0_f32))
+                        .strong()
+                        .color(if in_chase { pal.bg_deep } else { pal.info }),
+                )
+                .fill(if in_chase { pal.info } else { pal.bg_active })
+                .stroke(Stroke::new(1.0_f32, if in_chase { pal.info } else { pal.border }))
+                .corner_radius(CornerRadius::same(2));
+                if cols[1]
+                    .add_sized(Vec2::new(cols[1].available_width(), 22.0_f32), chase_btn)
+                    .clicked()
+                {
+                    action.set_camera_view = Some(if in_chase {
+                        CameraViewMode::Orbital
+                    } else {
+                        CameraViewMode::Chase(ac.icao24.clone())
+                    });
+                }
+            });
+            ui.add_space(4.0_f32);
             draw_kv_box(ui, pal, |ui| {
                 kv_row(ui, "CALLSIGN", callsign, pal.accent_bright, pal);
                 kv_row(ui, "ICAO24", &ac.icao24, pal.text, pal);
@@ -4152,7 +4587,7 @@ fn draw_target_details(
                 kv_row(
                     ui,
                     "ALTITUDE",
-                    &format!("{} ft ({:.0} m)", format_commas_i64(alt_ft), alt_m),
+                    &alt_detail,
                     pal.accent_bright,
                     pal,
                 );
@@ -5595,6 +6030,18 @@ fn draw_bottom_fkey_bar(
                 if fkey_pill(ui, "[F6]", "CRT", config.layers.crt_fx, pal) {
                     config.layers.crt_fx = !config.layers.crt_fx;
                 }
+
+                if fkey_pill(
+                    ui,
+                    "[F7]",
+                    config.map_style.label(),
+                    config.map_style.uses_satellite(),
+                    pal,
+                ) {
+                    let next = config.map_style.next();
+                    config.map_style = next;
+                    action.map_style_changed = Some(next);
+                }
             });
         });
 
@@ -5863,6 +6310,505 @@ fn format_weather_badge_value(
             Some((format!("{h:.0}%"), col))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_flight_camera_hud(
+    ctx: &Context,
+    config: &mut AppConfig,
+    camera: &PlanetCamera,
+    telemetry: &TelemetryState,
+    pal: &HudPalette,
+    now: DateTime<Utc>,
+    hud_w: f32,
+    hud_h: f32,
+    action: &mut HudAction,
+) {
+    let Some(icao) = camera.view_mode.followed_aircraft() else {
+        return;
+    };
+    let is_cockpit = matches!(camera.view_mode, CameraViewMode::Cockpit(_));
+    let ac = telemetry.aircraft.iter().find(|a| a.icao24 == icao);
+    let (label, alt_ft_opt, vs_fpm, spd_kt, spd_kmh, hdg_deg, pitch_deg, roll_deg, lat_deg, lon_deg) =
+        if let Some(ac) = ac {
+            let kin = ac.current_kinematics(now);
+            let name = if ac.callsign.is_empty() {
+                ac.icao24.to_uppercase()
+            } else if !ac.aircraft_type.is_empty() {
+                format!("{} · {}", ac.callsign, ac.aircraft_type)
+            } else {
+                ac.callsign.clone()
+            };
+            let alt_ft = if ac.on_ground {
+                None
+            } else {
+                Some((kin.alt_m * 3.280_84).round() as i64)
+            };
+            let vs = (ac.vertical_rate_mps * 196.850_4).round() as i64;
+            let kt = (ac.velocity_mps / 0.514_444).round() as i64;
+            let kmh = (ac.velocity_mps * 3.6).round() as i64;
+            (
+                name,
+                alt_ft,
+                vs,
+                kt,
+                kmh,
+                kin.fuselage_heading_deg,
+                kin.pitch_deg,
+                kin.roll_deg,
+                kin.lat_deg,
+                kin.lon_deg,
+            )
+        } else {
+            (icao.to_string(), None, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
+    let look_yaw_deg = camera.look_yaw_rad.to_degrees();
+    let look_pitch_deg = camera.look_pitch_rad.to_degrees();
+    let view_hdg = (hdg_deg + look_yaw_deg).rem_euclid(360.0);
+
+    let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("terra_flight_hud_gfx")));
+    let cx = hud_w * 0.5_f32;
+    let cy = hud_h * 0.5_f32;
+    let hud_col = Color32::from_rgba_unmultiplied(
+        pal.accent_bright.r(),
+        pal.accent_bright.g(),
+        pal.accent_bright.b(),
+        195,
+    );
+    let hud_dim = Color32::from_rgba_unmultiplied(
+        pal.accent_bright.r(),
+        pal.accent_bright.g(),
+        pal.accent_bright.b(),
+        115,
+    );
+
+    // 1. Top-Center Scrolling Compass Heading Tape (matching OSIRIS/EFIS glass cockpit look in theme palette)
+    let tape_y = 46.0_f32;
+    let tape_half_w = 152.0_f32;
+    let px_per_deg = 2.6_f32;
+    // Subtle dark strip backing for guaranteed readability against bright sky or satellite horizon
+    let tape_bg = Rect::from_min_max(
+        Pos2::new(cx - tape_half_w - 8.0, tape_y - 14.0),
+        Pos2::new(cx + tape_half_w + 8.0, tape_y + 42.0),
+    );
+    painter.rect_filled(
+        tape_bg,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 145),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(cx - tape_half_w, tape_y + 6.0),
+            Pos2::new(cx + tape_half_w, tape_y + 6.0),
+        ],
+        Stroke::new(1.0_f32, hud_dim),
+    );
+    let base_tick = ((view_hdg / 5.0).floor() as i32) * 5;
+    for step in -14..=14 {
+        let deg_raw = base_tick + step * 5;
+        let deg = deg_raw.rem_euclid(360);
+        let mut diff = (deg_raw as f64) - view_hdg;
+        if diff > 180.0 {
+            diff -= 360.0;
+        } else if diff < -180.0 {
+            diff += 360.0;
+        }
+        let x = cx + (diff as f32) * px_per_deg;
+        if (x - cx).abs() > tape_half_w - 4.0 {
+            continue;
+        }
+        let edge_fade = (1.0 - ((x - cx).abs() / tape_half_w).powf(2.0)).clamp(0.15, 1.0);
+        let alpha = (210.0 * edge_fade) as u8;
+        let tick_col = Color32::from_rgba_unmultiplied(
+            pal.accent_bright.r(),
+            pal.accent_bright.g(),
+            pal.accent_bright.b(),
+            alpha,
+        );
+        let is_major = deg % 30 == 0;
+        let is_med = deg % 10 == 0;
+        let h_tick = if is_major {
+            7.0_f32
+        } else if is_med {
+            4.5_f32
+        } else {
+            2.5_f32
+        };
+        painter.line_segment(
+            [Pos2::new(x, tape_y + 6.0 - h_tick), Pos2::new(x, tape_y + 6.0)],
+            Stroke::new(if is_major { 1.3_f32 } else { 0.9_f32 }, tick_col),
+        );
+        if is_major {
+            let lbl = match deg {
+                0 => "N".to_string(),
+                90 => "E".to_string(),
+                180 => "S".to_string(),
+                270 => "W".to_string(),
+                _ => format!("{:02}", deg / 10),
+            };
+            let lbl_col = if deg % 90 == 0 {
+                Color32::from_rgba_unmultiplied(pal.warn.r(), pal.warn.g(), pal.warn.b(), alpha)
+            } else {
+                tick_col
+            };
+            painter.text(
+                Pos2::new(x, tape_y - 6.0),
+                Align2::CENTER_CENTER,
+                lbl,
+                FontId::monospace(if deg % 90 == 0 { 9.5_f32 } else { 8.5_f32 }),
+                lbl_col,
+            );
+        }
+    }
+    // Center caret triangle
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(cx, tape_y + 7.5),
+            Pos2::new(cx - 4.5, tape_y + 13.0),
+            Pos2::new(cx + 4.5, tape_y + 13.0),
+        ],
+        hud_col,
+        Stroke::NONE,
+    ));
+    // TRK + Coordinates + Callsign strip below caret
+    let mode_short = if is_cockpit { "COCKPIT" } else { "CHASE 3D" };
+    painter.text(
+        Pos2::new(cx, tape_y + 21.0),
+        Align2::CENTER_CENTER,
+        format!("{mode_short} · {label} · TRK {:03.0}°", hdg_deg.rem_euclid(360.0)),
+        FontId::monospace(9.5_f32),
+        pal.accent_bright,
+    );
+    painter.text(
+        Pos2::new(cx, tape_y + 33.0),
+        Align2::CENTER_CENTER,
+        format!("{}   {}", format_lat_deg(lat_deg), format_lon_deg(lon_deg)),
+        FontId::monospace(8.2_f32),
+        pal.text_dim,
+    );
+    if look_yaw_deg.abs() > 1.0 || look_pitch_deg.abs() > 1.0 {
+        let h_dir = if look_yaw_deg >= 0.0 { "RIGHT" } else { "LEFT" };
+        let v_dir = if look_pitch_deg >= 0.0 { "UP" } else { "DN" };
+        let look_txt = format!(
+            "LOOK {h_dir} {:.0}° · {v_dir} {:.0}°",
+            look_yaw_deg.abs(),
+            look_pitch_deg.abs()
+        );
+        let gal = painter.layout_no_wrap(look_txt, FontId::monospace(8.5_f32), pal.info);
+        let pill = Rect::from_center_size(
+            Pos2::new(cx, tape_y + 50.0),
+            gal.size() + Vec2::new(10.0, 4.0),
+        );
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 205),
+        );
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, pal.info),
+            StrokeKind::Inside,
+        );
+        painter.galley(pill.min + Vec2::new(5.0, 2.0), gal, pal.info);
+    }
+
+    // 2. Cockpit Center Glass Instruments (Horizon Line, Pitch Ladder, SPEED KT & ALT FT Boxes)
+    if is_cockpit {
+        let stroke = Stroke::new(1.3_f32, hud_col);
+        let fine = Stroke::new(1.0_f32, hud_dim);
+        let faint = Stroke::new(
+            0.9_f32,
+            Color32::from_rgba_unmultiplied(hud_col.r(), hud_col.g(), hud_col.b(), 65),
+        );
+
+        // Wide subtle horizon reference guides
+        painter.line_segment([Pos2::new(cx - 260.0, cy), Pos2::new(cx - 130.0, cy)], faint);
+        painter.line_segment([Pos2::new(cx + 130.0, cy), Pos2::new(cx + 260.0, cy)], faint);
+
+        // Center aircraft boresight watermark (-v-)
+        painter.line_segment([Pos2::new(cx - 22.0, cy), Pos2::new(cx - 8.0, cy)], stroke);
+        painter.line_segment([Pos2::new(cx - 8.0, cy), Pos2::new(cx, cy + 7.0)], stroke);
+        painter.line_segment([Pos2::new(cx, cy + 7.0), Pos2::new(cx + 8.0, cy)], stroke);
+        painter.line_segment([Pos2::new(cx + 8.0, cy), Pos2::new(cx + 22.0, cy)], stroke);
+
+        // Artificial horizon & pitch ladder tilted by bank angle
+        let bank_rad = -(roll_deg as f32).to_radians();
+        let pitch_px = (pitch_deg as f32).clamp(-20.0, 20.0) * 5.0_f32;
+        let (sb, cb) = bank_rad.sin_cos();
+        let rot = |dx: f32, dy: f32| {
+            Pos2::new(cx + dx * cb - dy * sb, cy + pitch_px + dx * sb + dy * cb)
+        };
+        painter.line_segment([rot(-96.0, 0.0), rot(-34.0, 0.0)], fine);
+        painter.line_segment([rot(34.0, 0.0), rot(96.0, 0.0)], fine);
+        for &p_deg in &[-10.0_f32, -5.0, 5.0, 10.0] {
+            let py = -p_deg * 5.0;
+            let hw = if p_deg.abs() > 7.5 { 44.0 } else { 32.0 };
+            painter.line_segment([rot(-hw, py), rot(-18.0, py)], fine);
+            painter.line_segment([rot(18.0, py), rot(hw, py)], fine);
+            if p_deg.abs() > 7.5 {
+                let lbl = format!("{:+.0}", p_deg);
+                painter.text(rot(-hw - 12.0, py), Align2::CENTER_CENTER, &lbl, FontId::monospace(8.0), hud_dim);
+                painter.text(rot(hw + 12.0, py), Align2::CENTER_CENTER, &lbl, FontId::monospace(8.0), hud_dim);
+            }
+        }
+
+        // Flanking Tactical Readout Boxes: Left SPEED KT & Right ALT FT (+ VS FPM)
+        let box_offset_x = (hud_w * 0.145).clamp(112.0, 195.0);
+        let draw_hud_box = |center_x: f32, hdr: &str, big: &str, sub: &str, accent: Color32| {
+            let rect = Rect::from_center_size(Pos2::new(center_x, cy + 4.0), Vec2::new(88.0, 48.0));
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 196),
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 175)),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                Pos2::new(rect.center().x, rect.top() + 8.5),
+                Align2::CENTER_CENTER,
+                hdr,
+                FontId::monospace(7.8_f32),
+                pal.text_dim,
+            );
+            painter.text(
+                Pos2::new(rect.center().x, rect.top() + 24.0),
+                Align2::CENTER_CENTER,
+                big,
+                FontId::monospace(13.5_f32),
+                accent,
+            );
+            painter.text(
+                Pos2::new(rect.center().x, rect.bottom() - 8.5),
+                Align2::CENTER_CENTER,
+                sub,
+                FontId::monospace(8.0_f32),
+                pal.text,
+            );
+        };
+
+        draw_hud_box(
+            cx - box_offset_x,
+            "SPEED KT",
+            &format!("{spd_kt}"),
+            &format!("{spd_kmh} KM/H"),
+            pal.accent_bright,
+        );
+        let alt_big = alt_ft_opt
+            .map(format_commas_i64)
+            .unwrap_or_else(|| "GND".to_string());
+        let vs_sub = if alt_ft_opt.is_none() {
+            "ON GROUND".to_string()
+        } else if vs_fpm > 50 {
+            format!("↑ {} FPM", format_commas_i64(vs_fpm))
+        } else if vs_fpm < -50 {
+            format!("↓ {} FPM", format_commas_i64(vs_fpm.abs()))
+        } else {
+            "LEVEL".to_string()
+        };
+        draw_hud_box(
+            cx + box_offset_x,
+            "ALT FT",
+            &alt_big,
+            &vs_sub,
+            pal.info,
+        );
+    }
+
+    // 3. Bottom-Center Flight Control Dock ([RESET LOOK] [MAP | SAT | HYB] [COCKPIT | CHASE 3D] [EXIT])
+    Area::new(Id::new("terra_flight_camera_dock"))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0_f32, -64.0_f32))
+        .order(Order::Middle)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(
+                    pal.bg_deep.r(),
+                    pal.bg_deep.g(),
+                    pal.bg_deep.b(),
+                    225,
+                ))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if is_cockpit { pal.accent } else { pal.info },
+                ))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+
+                            // Reset Look button
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("RESET LOOK")
+                                            .font(FontId::monospace(8.5_f32))
+                                            .color(pal.text),
+                                    )
+                                    .fill(pal.bg_deep)
+                                    .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                                    .corner_radius(CornerRadius::same(1)),
+                                )
+                                .on_hover_text("Recenter cockpit / chase look angle [R]")
+                                .clicked()
+                            {
+                                action.reset_flight_look = true;
+                            }
+
+                            draw_vsep(ui, pal);
+
+                            // Instant Surface Style switcher: MAP | SAT | HYB
+                            for style in MapStyle::ALL {
+                                let active = config.map_style == style;
+                                let lbl = match style {
+                                    MapStyle::Vector => "MAP",
+                                    MapStyle::Satellite => "SAT",
+                                    MapStyle::Hybrid => "HYB",
+                                };
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(lbl)
+                                                .font(FontId::monospace(8.5_f32))
+                                                .strong()
+                                                .color(if active {
+                                                    pal.accent_bright
+                                                } else {
+                                                    pal.text_dim
+                                                }),
+                                        )
+                                        .fill(if active { pal.bg_active } else { pal.bg_deep })
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if active { pal.accent } else { pal.border_dim },
+                                        ))
+                                        .corner_radius(CornerRadius::same(1)),
+                                    )
+                                    .clicked()
+                                    && !active
+                                {
+                                    config.map_style = style;
+                                    action.map_style_changed = Some(style);
+                                }
+                            }
+
+                            draw_vsep(ui, pal);
+
+                            // Cockpit / Chase 3D switcher
+                            let cockpit_btn = Button::new(
+                                RichText::new("COCKPIT")
+                                    .font(FontId::monospace(8.5_f32))
+                                    .strong()
+                                    .color(if is_cockpit { pal.accent_bright } else { pal.text_dim }),
+                            )
+                            .fill(if is_cockpit { pal.bg_active } else { pal.bg_deep })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_cockpit { pal.accent } else { pal.border_dim },
+                            ))
+                            .corner_radius(CornerRadius::same(1));
+                            if ui.add(cockpit_btn).clicked() && !is_cockpit {
+                                action.set_camera_view = Some(CameraViewMode::Cockpit(icao.to_string()));
+                            }
+
+                            let chase_btn = Button::new(
+                                RichText::new("CHASE 3D")
+                                    .font(FontId::monospace(8.5_f32))
+                                    .strong()
+                                    .color(if !is_cockpit { pal.info } else { pal.text_dim }),
+                            )
+                            .fill(if !is_cockpit { pal.bg_active } else { pal.bg_deep })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if !is_cockpit { pal.info } else { pal.border_dim },
+                            ))
+                            .corner_radius(CornerRadius::same(1));
+                            if ui.add(chase_btn).clicked() && is_cockpit {
+                                action.set_camera_view = Some(CameraViewMode::Chase(icao.to_string()));
+                            }
+
+                            draw_vsep(ui, pal);
+
+                            // Exit to Orbital view
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("EXIT · ESC")
+                                            .font(FontId::monospace(8.5_f32))
+                                            .strong()
+                                            .color(pal.warn),
+                                    )
+                                    .fill(pal.bg_active)
+                                    .stroke(Stroke::new(1.0_f32, pal.warn))
+                                    .corner_radius(CornerRadius::same(1)),
+                                )
+                                .clicked()
+                            {
+                                action.set_camera_view = Some(CameraViewMode::Orbital);
+                            }
+                        });
+                        ui.label(
+                            RichText::new("DRAG TO LOOK · SCROLL ZOOM (CHASE) · R RESET · C SWITCH · F7 MAP/SAT/HYB · ESC EXIT")
+                                .font(FontId::monospace(7.5_f32))
+                                .color(pal.text_dim),
+                        );
+                    });
+                });
+        });
+}
+
+/// Compact bottom-right satellite imagery attribution & cache badge (required by open & Esri licenses).
+fn draw_satellite_attribution(
+    ctx: &Context,
+    config: &AppConfig,
+    telemetry: &TelemetryState,
+    pal: &HudPalette,
+) {
+    let attr = if !telemetry.sat_tiles.active_attribution.is_empty() {
+        telemetry.sat_tiles.active_attribution.as_str()
+    } else if config.satellite_highres_esri {
+        "NASA GIBS · EOxCloudless · Esri"
+    } else {
+        "NASA GIBS · EOxCloudless 2025"
+    };
+    let loaded = telemetry.sat_tiles.resident.len();
+    let inflight = telemetry.sat_tiles.inflight.len();
+    let status = if inflight > 0 {
+        format!("{} · {loaded} TILES ({inflight}↓)", config.map_style.label())
+    } else {
+        format!("{} · {loaded} TILES", config.map_style.label())
+    };
+    Area::new(Id::new("terra_sat_attribution"))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0_f32, -58.0_f32))
+        .order(Order::Middle)
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(
+                    pal.bg_deep.r(),
+                    pal.bg_deep.g(),
+                    pal.bg_deep.b(),
+                    192,
+                ))
+                .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{status} · {attr}"))
+                            .font(FontId::monospace(8.0_f32))
+                            .color(pal.text_dim),
+                    );
+                });
+        });
 }
 
 /// Returns `true` if the user clicked `[DETAILS]` to promote the pinpoint banner to `SelectedTarget::WeatherPoint`.
@@ -6208,8 +7154,14 @@ fn draw_weather_legend(
         -10.0_f32
     };
 
+    let bottom_offset = if config.map_style.uses_satellite() {
+        -84.0_f32
+    } else {
+        -62.0_f32
+    };
+
     Area::new(Id::new("terra_weather_legend"))
-        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(right_offset, -62.0_f32))
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(right_offset, bottom_offset))
         .order(Order::Middle)
         .interactable(false)
         .show(ctx, |ui| {
@@ -6428,15 +7380,27 @@ mod tests {
         tele.selected = Some(SelectedTarget::WeatherPoint);
 
         // Changing pinpoint_weather must NEVER move the resolved SelectedTarget::WeatherPoint anchor!
-        let (pg1, pf1) =
-            resolve_selected_pos(&SelectedTarget::WeatherPoint, &tele, &geo, Utc::now()).unwrap();
+        let (pg1, pf1) = resolve_selected_pos(
+            &SelectedTarget::WeatherPoint,
+            &tele,
+            &geo,
+            Utc::now(),
+            1_000.0,
+        )
+        .unwrap();
         tele.pinpoint_weather = Some(AggregatedWeather::loading_placeholder(
             "Edinburgh".into(),
             55.953,
             -3.188,
         ));
-        let (pg2, pf2) =
-            resolve_selected_pos(&SelectedTarget::WeatherPoint, &tele, &geo, Utc::now()).unwrap();
+        let (pg2, pf2) = resolve_selected_pos(
+            &SelectedTarget::WeatherPoint,
+            &tele,
+            &geo,
+            Utc::now(),
+            1_000.0,
+        )
+        .unwrap();
         assert!((pg1 - pg2).length() < 1e-6);
         assert!((pf1 - pf2).length() < 1e-6);
     }
