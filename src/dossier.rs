@@ -1083,17 +1083,14 @@ pub fn draw_dossier_modal(
     }
 
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(hud_w, hud_h));
+    // Transparent click-outside-to-dismiss catcher: never dims the globe/HUD behind the reader,
+    // and modal is explicitly raised above it via `ctx.move_to_top(...)` below.
     Area::new(Id::new("terra_dossier_backdrop"))
         .fixed_pos(Pos2::ZERO)
         .order(Order::Foreground)
         .interactable(true)
         .show(ctx, |ui| {
             let resp = ui.allocate_rect(screen, Sense::click());
-            ui.painter().rect_filled(
-                screen,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(2, 6, 10, 185),
-            );
             if resp.clicked() {
                 telemetry.dossier_open = false;
             }
@@ -1114,15 +1111,21 @@ pub fn draw_dossier_modal(
     let mut close_now = false;
     let mut switch_news_id: Option<String> = None;
 
-    Area::new(Id::new("terra_dossier_modal"))
+    let modal_resp = Area::new(Id::new("terra_dossier_modal"))
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .order(Order::Foreground)
         .interactable(true)
         .show(ctx, |ui| {
-            let opaque_bg = Color32::from_rgba_unmultiplied(pal.bg.r(), pal.bg.g(), pal.bg.b(), 250);
+            let opaque_bg = Color32::from_rgba_unmultiplied(pal.bg.r(), pal.bg.g(), pal.bg.b(), 252);
             Frame::new()
                 .fill(opaque_bg)
                 .stroke(Stroke::new(1.5_f32, pal.accent))
+                .shadow(egui::Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 2,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                })
                 .corner_radius(CornerRadius::same(2))
                 .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
@@ -1158,6 +1161,7 @@ pub fn draw_dossier_modal(
                     }
                 });
         });
+    ctx.move_to_top(modal_resp.response.layer_id);
 
     if let Some(next_id) = switch_news_id {
         telemetry.selected = Some(SelectedTarget::NewsItem(next_id.clone()));
