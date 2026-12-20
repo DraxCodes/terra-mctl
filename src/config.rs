@@ -1,5 +1,17 @@
 use serde::{Deserialize, Serialize};
 
+use crate::quality::{QualityOverrides, QualityPreset};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HudMode {
+    /// Full interactive desktop/web Mission Control interface
+    #[default]
+    Interactive,
+    /// Passive wallpaper mode: keeps map labels, clock, attribution & optional slim ticker with zero interactive chrome
+    Passive,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StyleTheme {
@@ -638,6 +650,18 @@ pub struct AppConfig {
     pub wallpaper_mode: bool,
     pub borderless: bool,
     pub fullscreen: bool,
+    /// Interactive vs Passive HUD mode (Wallpaper mode defaults to Passive, keeping labels & attribution)
+    #[serde(default)]
+    pub hud_mode: HudMode,
+    /// Hardware-probed or user-selected quality tier (Auto picks DesktopUltra on ≥12 GB dGPUs)
+    #[serde(default)]
+    pub quality_preset: QualityPreset,
+    /// Individual graphics quality overrides (MSAA, 3D buildings, GPU CAD, bloom, wallpaper FPS)
+    #[serde(default)]
+    pub quality_overrides: QualityOverrides,
+    /// Whether the left layer browser is collapsed to the slim 44 pt vertical icon rail
+    #[serde(default)]
+    pub left_browser_collapsed: bool,
     /// Optional free OpenWeatherMap API key for global multi-zoom cloud/precip/wind/temp tiles
     #[serde(default)]
     pub openweather_api_key: Option<String>,
@@ -720,6 +744,10 @@ impl Default for AppConfig {
             wallpaper_mode: false,
             borderless: false,
             fullscreen: false,
+            hud_mode: HudMode::Interactive,
+            quality_preset: QualityPreset::Auto,
+            quality_overrides: QualityOverrides::default(),
+            left_browser_collapsed: false,
             openweather_api_key: None,
             openwaters_api_key: None,
             aisstream_api_key: None,
@@ -924,6 +952,12 @@ struct PersistedConfig {
     satellite_highres_esri: Option<bool>,
     weather_heatmap: Option<WeatherHeatmapMode>,
     weather_metric: Option<WeatherBadgeMetric>,
+    #[serde(default)]
+    quality_preset: Option<QualityPreset>,
+    #[serde(default)]
+    quality_overrides: Option<QualityOverrides>,
+    #[serde(default)]
+    left_browser_collapsed: Option<bool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1040,6 +1074,15 @@ impl AppConfig {
         if let Some(m) = saved.weather_metric {
             self.weather_metric = m;
         }
+        if let Some(qp) = saved.quality_preset {
+            self.quality_preset = qp;
+        }
+        if let Some(qo) = saved.quality_overrides {
+            self.quality_overrides = qo;
+        }
+        if let Some(lbc) = saved.left_browser_collapsed {
+            self.left_browser_collapsed = lbc;
+        }
         log::info!("Loaded persisted TERRA-MCTL config from {}", path.display());
     }
 
@@ -1079,6 +1122,9 @@ impl AppConfig {
             satellite_highres_esri: Some(self.satellite_highres_esri),
             weather_heatmap: Some(self.weather_heatmap),
             weather_metric: Some(self.weather_metric),
+            quality_preset: Some(self.quality_preset),
+            quality_overrides: Some(self.quality_overrides.clone()),
+            left_browser_collapsed: Some(self.left_browser_collapsed),
         };
         let Ok(json) = serde_json::to_string_pretty(&payload) else {
             return;

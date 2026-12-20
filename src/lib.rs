@@ -9,6 +9,7 @@ pub mod feeds;
 pub mod geo_data;
 pub mod geodesy;
 pub mod hud;
+pub mod quality;
 pub mod renderer;
 pub mod wallpaper;
 pub mod wireframe;
@@ -25,6 +26,10 @@ use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::camera::{CameraViewMode, PlanetCamera};
 use crate::config::{AppConfig, ProjectionMode, StyleTheme};
+use crate::quality::{
+    negotiate_device_descriptor, AdapterCaps, FrameDiagnostics, QualityOverrides, QualityPreset,
+    RenderQuality, RuntimeHost,
+};
 use crate::wireframe::classify_aircraft_wireframe;
 use crate::wireframe::solid_aircraft::get_solid_aircraft;
 use crate::feeds::events::DisasterKind;
@@ -55,6 +60,8 @@ struct GpuState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
+    adapter_caps: AdapterCaps,
+    quality: RenderQuality,
     renderer: PlanetRenderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -67,6 +74,7 @@ struct TerraApp {
     telemetry: SharedTelemetry,
     camera: PlanetCamera,
     gpu: Option<GpuState>,
+    diagnostics: FrameDiagnostics,
     dragging: bool,
     press_dragging: bool,
     press_cursor: Option<(f64, f64)>,
@@ -121,6 +129,7 @@ impl TerraApp {
             telemetry,
             camera,
             gpu: None,
+            diagnostics: FrameDiagnostics::default(),
             dragging: false,
             press_dragging: false,
             press_cursor: None,
@@ -952,19 +961,31 @@ impl TerraApp {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        let dt = {
+        let (dt, raw_ms) = {
             let now = Instant::now();
-            let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
+            let raw_s = (now - self.last_frame).as_secs_f32();
+            // Honor target FPS cap cleanly in wallpaper mode without blocking desktop interactive mode
+            if let Some(fps_cap) = self.gpu.as_ref().and_then(|g| g.quality.target_fps_cap) {
+                let target_s = 1.0 / (fps_cap.max(10) as f32);
+                if raw_s < target_s {
+                    let sleep_ms = ((target_s - raw_s) * 1000.0).min(100.0) as u64;
+                    if sleep_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                    }
+                    return;
+                }
+            }
             self.last_frame = now;
-            dt
+            (raw_s.clamp(0.001, 0.1), raw_s * 1000.0)
         };
         #[cfg(target_arch = "wasm32")]
-        let dt = {
+        let (dt, raw_ms) = {
             let now = web_now_ms();
-            let dt = ((now - self.last_frame_ms) / 1000.0) as f32;
+            let raw_ms = (now - self.last_frame_ms) as f32;
             self.last_frame_ms = now;
-            dt.clamp(0.001, 0.1)
+            ((raw_ms / 1000.0).clamp(0.001, 0.1), raw_ms)
         };
+        self.diagnostics.record_frame_ms(raw_ms);
 
         self.elapsed_sec += dt;
         let inst_fps = 1.0 / dt.max(0.0001);
@@ -1504,7 +1525,15 @@ impl ApplicationHandler<GpuState> for TerraApp {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let gpu = pollster::block_on(init_gpu(window, self.geo.clone()));
+            let host = RuntimeHost::detect(self.config.wallpaper_mode, false);
+            let gpu = pollster::block_on(init_gpu(
+                window,
+                self.geo.clone(),
+                host,
+                self.config.quality_preset,
+                self.config.quality_overrides.clone(),
+            ));
+            self.diagnostics.set_adapter(&gpu.adapter_caps, &gpu.quality);
             self.camera.aspect =
                 gpu.surface_config.width as f64 / gpu.surface_config.height.max(1) as f64;
             gpu.window.request_redraw();
@@ -1515,8 +1544,11 @@ impl ApplicationHandler<GpuState> for TerraApp {
         {
             if let Some(proxy) = WASM_PROXY.with(|p| p.borrow().clone()) {
                 let geo = self.geo.clone();
+                let host = RuntimeHost::detect(self.config.wallpaper_mode, false);
+                let preset = self.config.quality_preset;
+                let overrides = self.config.quality_overrides.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let gpu = init_gpu(window, geo).await;
+                    let gpu = init_gpu(window, geo, host, preset, overrides).await;
                     let _ = proxy.send_event(gpu);
                 });
             }
@@ -1524,6 +1556,7 @@ impl ApplicationHandler<GpuState> for TerraApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, gpu: GpuState) {
+        self.diagnostics.set_adapter(&gpu.adapter_caps, &gpu.quality);
         self.camera.aspect =
             gpu.surface_config.width as f64 / gpu.surface_config.height.max(1) as f64;
         gpu.window.request_redraw();
@@ -1687,7 +1720,13 @@ fn default_wgpu_backends() -> wgpu::Backends {
     })
 }
 
-async fn init_gpu(window: Arc<Window>, geo: Arc<GeoDataset>) -> GpuState {
+async fn init_gpu(
+    window: Arc<Window>,
+    geo: Arc<GeoDataset>,
+    host: RuntimeHost,
+    quality_preset: QualityPreset,
+    quality_overrides: QualityOverrides,
+) -> GpuState {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: default_wgpu_backends(),
         ..Default::default()
@@ -1705,23 +1744,35 @@ async fn init_gpu(window: Arc<Window>, geo: Arc<GeoDataset>) -> GpuState {
         .await
         .expect("find compatible GPU adapter");
 
+    let adapter_caps = AdapterCaps::probe(&adapter);
+    let device_desc = negotiate_device_descriptor(host, &adapter);
     let (device, queue) = adapter
-        .request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("TerraDevice"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                    .using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        )
+        .request_device(&device_desc, None)
         .await
         .expect("request wgpu device");
 
     let size = window.inner_size();
     let width = size.width.max(1);
     let height = size.height.max(1);
+    let quality = RenderQuality::resolve(
+        host,
+        quality_preset,
+        &adapter_caps,
+        &quality_overrides,
+        width,
+        height,
+    );
+    log::info!(
+        "GPU Ready: {} ({}, VRAM={:?} MiB) -> {} (scene {}x MSAA, CAD {}x MSAA, 3D bldgs={})",
+        adapter_caps.name,
+        adapter_caps.backend_label(),
+        adapter_caps.dedicated_vram_mb,
+        quality.resolved_tier.label(),
+        quality.scene_sample_count,
+        quality.cad_preview_sample_count,
+        quality.buildings_3d,
+    );
+
     let caps = surface.get_capabilities(&adapter);
     let format = caps
         .formats
@@ -1760,6 +1811,8 @@ async fn init_gpu(window: Arc<Window>, geo: Arc<GeoDataset>) -> GpuState {
         device,
         queue,
         surface_config,
+        adapter_caps,
+        quality,
         renderer,
         egui_ctx,
         egui_state,
@@ -2170,10 +2223,27 @@ pub fn render_headless_screenshot(
             .await
             .ok_or("No GPU adapter found for headless render")?;
 
+        let adapter_caps = AdapterCaps::probe(&adapter);
+        let device_desc = negotiate_device_descriptor(RuntimeHost::Headless, &adapter);
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default(), None)
+            .request_device(&device_desc, None)
             .await
             .map_err(|e| format!("request_device: {e}"))?;
+        let quality = RenderQuality::resolve(
+            RuntimeHost::Headless,
+            config.quality_preset,
+            &adapter_caps,
+            &config.quality_overrides,
+            width,
+            height,
+        );
+        log::info!(
+            "Headless GPU: {} ({}, VRAM={:?} MiB) -> {}",
+            adapter_caps.name,
+            adapter_caps.backend_label(),
+            adapter_caps.dedicated_vram_mb,
+            quality.resolved_tier.label()
+        );
 
         let target_format = wgpu::TextureFormat::Rgba8Unorm;
         let mut renderer = PlanetRenderer::new(&device, target_format, width, height, &geo);

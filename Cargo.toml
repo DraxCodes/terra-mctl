@@ -52,6 +52,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
 ] }
+windows = { version = "0.58", features = [
+    "Win32_Graphics_Dxgi",
+] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
@@ -78,6 +81,8 @@ web-sys = { version = "0.3", features = [
     "BinaryType",
     "Performance",
     "Location",
+    "Navigator",
+    "Clipboard",
 ] }
 console_error_panic_hook = "0.1"
 console_log = "1.0"
