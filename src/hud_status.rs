@@ -153,6 +153,7 @@ pub(crate) struct HealthViewData {
 
 impl HealthViewData {
     pub(crate) fn from_telemetry(
+        ctx: &Context,
         telemetry: &TelemetryState,
         config: &AppConfig,
         now: DateTime<Utc>,
@@ -191,7 +192,7 @@ impl HealthViewData {
             }
         };
 
-        let endpoints = vec![
+        let mut endpoints = vec![
             // SPACE
             make_row(
                 "satellites",
@@ -434,6 +435,17 @@ impl HealthViewData {
             ),
         ];
 
+        if config.world_cams {
+            let (items,pending,failures)=crate::cam_client::health(ctx);
+            endpoints.push(EndpointHealthRow {
+                id: "world_cams", name:"World Cams · catalogue", domain:EndpointDomain::InfraEnergy,
+                status: if items>0 {FeedStatus::Live} else if pending>0 {FeedStatus::Connecting} else {FeedStatus::Offline},
+                source: if relay_enabled {"terra-relay /api/cameras".into()} else {"Public camera networks".into()},
+                transport, item_count:items, age_secs:None, stale:false,
+                last_error: (!failures.is_empty()).then(||format!("Catalogue refresh failed for {}",failures.join(", "))),
+                optional_key_missing:false,
+            });
+        }
         let mut ok_count = 0usize;
         let mut warn_count = 0usize;
         let mut down_count = 0usize;
@@ -1703,7 +1715,7 @@ mod tests {
         tele.quake_meta.mark_http_error(429, "USGS");
         tele.dsn_meta.mark_net_error("connection refused");
 
-        let view = HealthViewData::from_telemetry(&tele, &cfg, now, 60.0);
+        let view = HealthViewData::from_telemetry(&Context::default(), &tele, &cfg, now, 60.0);
         assert!(view.down_count >= 1);
         assert!(view.warn_count >= 1);
         let pal = HudPalette::for_theme(cfg.theme);

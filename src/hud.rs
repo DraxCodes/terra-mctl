@@ -574,9 +574,8 @@ pub fn draw_hud(
 
     // Handle F8 hotkey for System & Endpoint Health Monitor drawer
     hud_status::handle_health_drawer_hotkeys(ctx);
-    let health_view = hud_status::HealthViewData::from_telemetry(telemetry, config, now, fps);
-
     let cams = config.world_cams.then(|| crate::cam_ui::load_index(ctx, config));
+    let health_view = hud_status::HealthViewData::from_telemetry(ctx, telemetry, config, now, fps);
     let cams_open = crate::cam_ui::sync_explorer(ctx, config, &telemetry.selected)
         && !in_flight_view
         && !hud_status::is_health_drawer_open(ctx);

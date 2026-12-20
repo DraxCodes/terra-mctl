@@ -33,6 +33,7 @@ struct CamState {
     category: String,
     country: String,
     favorites_only: bool,
+    video_only: bool,
     near_target: bool,
     /// Camera ids of a co-located pin group being listed.
     site: Vec<String>,
@@ -140,6 +141,7 @@ struct Filter {
     category: String,
     country: String,
     favorites_only: bool,
+    video_only: bool,
     favorites: Vec<String>,
     site: Vec<String>,
 }
@@ -151,6 +153,7 @@ impl Filter {
             category: state.category.clone(),
             country: state.country.clone(),
             favorites_only: state.favorites_only,
+            video_only: state.video_only,
             favorites: config.camera_favorites.clone(),
             site: state.site.clone(),
         }
@@ -161,6 +164,7 @@ impl Filter {
             || !self.category.is_empty()
             || !self.country.is_empty()
             || self.favorites_only
+            || self.video_only
             || !self.site.is_empty()
     }
 
@@ -168,6 +172,7 @@ impl Filter {
         if (!self.category.is_empty() && cam.category != self.category)
             || (!self.country.is_empty() && cam.country != self.country)
             || (self.favorites_only && !self.favorites.contains(&cam.id))
+            || (self.video_only && cam.hls.is_empty() && cam.youtube.is_empty())
             || (!self.site.is_empty() && !self.site.contains(&cam.id))
         {
             return false;
@@ -520,11 +525,24 @@ fn format_distance(km: f64) -> String {
 }
 
 fn subtitle(cam: &Camera) -> String {
-    [cam.country.clone(), pretty(&cam.category)]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
+    let medium = if !cam.hls.is_empty() {
+        "VIDEO"
+    } else if !cam.youtube.is_empty() {
+        "YOUTUBE"
+    } else if !cam.image.is_empty() {
+        "SNAPSHOT"
+    } else {
+        "EXTERNAL"
+    };
+    [
+        medium.to_owned(),
+        cam.country.clone(),
+        pretty(&cam.category),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 fn toggle_favorite(config: &mut AppConfig, id: &str) {
@@ -872,6 +890,12 @@ fn draw_list(
         if chip(ui, &favorites, state.favorites_only, pal).clicked() {
             state.favorites_only = !state.favorites_only;
         }
+        if chip(ui, "VIDEO", state.video_only, pal)
+            .on_hover_text("HLS and YouTube streams")
+            .clicked()
+        {
+            state.video_only = !state.video_only;
+        }
         if telemetry.selected.is_some()
             && chip(ui, "NEAR TARGET", state.near_target, pal)
                 .on_hover_text("Only cameras near the selected target, closest first")
@@ -890,6 +914,7 @@ fn draw_list(
             || !state.category.is_empty()
             || !state.country.is_empty()
             || state.favorites_only
+            || state.video_only
             || state.near_target
             || !state.site.is_empty();
         if filtered && chip(ui, "RESET", false, pal).clicked() {
@@ -897,6 +922,7 @@ fn draw_list(
             state.category.clear();
             state.country.clear();
             state.favorites_only = false;
+            state.video_only = false;
             state.near_target = false;
             state.site.clear();
         }

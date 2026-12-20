@@ -279,12 +279,32 @@ pub fn status(ctx: &Context) -> String {
     let busy = c.sources.values().any(|s| s.busy);
     let count = c.rows.len();
     if failed > 0 {
-        format!("{count} views · {failed} feeds unavailable")
+        format!("{count} views · {failed} unavailable")
     } else if busy {
         format!("{count} views · syncing")
     } else {
         format!("{count} views")
     }
+}
+
+pub fn health(ctx: &Context) -> (usize, usize, Vec<String>) {
+    let shared = session::<Catalog>(ctx);
+    let c = shared.lock().unwrap();
+    let mut rows = 0;
+    let mut pending = 0;
+    let mut failed = Vec::new();
+    for (id, s) in &c.sources {
+        if id.starts_with('!') {
+            continue;
+        }
+        rows += s.rows.len();
+        if s.failed {
+            failed.push(id.clone());
+        } else if s.rows.is_empty() {
+            pending += 1;
+        }
+    }
+    (rows, pending, failed)
 }
 
 pub fn networks(ui: &mut Ui, focus: (f64, f64)) -> bool {
@@ -569,9 +589,88 @@ pub fn preview(ui: &mut Ui, config: &AppConfig, cam: &Camera, pal: &HudPalette) 
                     format!("https://www.youtube.com/watch?v={}", cam.youtube),
                 );
             }
+            if !cam.image.is_empty() && cam.provider != "Windy" {
+                ui.hyperlink_to("Full image ↗", &cam.image);
+            }
+            match cam.provider.as_str() {
+                "Windy" => {
+                    ui.hyperlink_to("Windy.com", "https://www.windy.com/");
+                    ui.hyperlink_to("Add a webcam", "https://www.windy.com/webcams/add");
+                }
+                "GeoNet" => {
+                    ui.hyperlink_to("Data policy", "https://www.geonet.org.nz/policy");
+                }
+                "Fintraffic Digitraffic" => {
+                    ui.hyperlink_to("Digitraffic", "https://www.digitraffic.fi/en/road-traffic/");
+                    ui.hyperlink_to("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/");
+                }
+                "LTA Singapore" => {
+                    ui.hyperlink_to(
+                        "Open Data Licence",
+                        "https://developers.data.gov.sg/open-data-licence",
+                    );
+                }
+                _ => {}
+            }
         });
     }
     if !cam.credit.is_empty() {
         ui.label(egui::RichText::new(&cam.credit).small().color(pal.text_dim));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_views_are_distinct_usable_locations() {
+        let mut ids = HashSet::new();
+        for camera in curated() {
+            assert!(camera.valid(), "{}", camera.id);
+            assert!(ids.insert(camera.id.clone()), "{}", camera.id);
+            assert_ne!((camera.lat, camera.lon), (0., 0.), "{}", camera.id);
+            assert!(!camera.page.is_empty() && !camera.credit.is_empty());
+        }
+        assert!(!ids.is_empty());
+    }
+
+    #[test]
+    fn wallpaper_excludes_player_and_page_only_cameras() {
+        let mut c = Catalog::default();
+        c.init("https://example.test", true, 100);
+        assert_eq!(c.sources.len(), 1);
+        let mut camera = curated().remove(0);
+        camera.image = "https://example.test/frame.jpg".into();
+        camera.hls = "https://example.test/program.m3u8".into();
+        let mut page = camera.clone();
+        page.id = "external".into();
+        page.image.clear();
+        c.sources.get_mut("relay").unwrap().rows = vec![page, camera.clone(), camera];
+        c.rebuild(true);
+        assert_eq!(c.rows.len(), 1);
+        let saved = &c.rows[0];
+        assert!(
+            saved.page.is_empty()
+                && saved.youtube.is_empty()
+                && saved.hls.is_empty()
+                && saved.valid()
+        );
+    }
+
+    #[test]
+    fn snapshot_proxy_takes_an_escaped_identifier_only() {
+        let mut camera = Camera {
+            id: "a:b+1".into(),
+            image: "https://images.geonet.org.nz/volcano/cameras/latest/test.jpg".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            snapshot_url(&camera, "https://relay.test"),
+            "https://relay.test/api/cameras/image?id=a%3Ab%2B1"
+        );
+        camera.image = "https://images.geonet.org.nz.invalid/test.jpg".into();
+        assert_eq!(snapshot_url(&camera, "https://relay.test"), camera.image);
+        assert!(decode(b"<html>temporarily unavailable</html>".to_vec()).is_none());
     }
 }
