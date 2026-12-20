@@ -14,6 +14,7 @@ pub mod quality;
 pub mod renderer;
 pub mod wallpaper;
 pub mod wireframe;
+pub mod worldcam;
 
 use std::sync::Arc;
 
