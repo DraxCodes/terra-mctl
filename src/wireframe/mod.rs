@@ -25,12 +25,13 @@ use egui::{
 use glam::Vec3;
 
 use crate::config::StyleTheme;
-use crate::feeds::global_intel::{PowerPlant, PowerPlantKind};
+use crate::feeds::global_intel::{PowerPlant, PowerPlantKind, ReactorFamily};
 use crate::feeds::satellites::{SatelliteCategory, HUBBLE_NORAD_ID, ISS_NORAD_ID, TIANGONG_NORAD_ID};
 use crate::feeds::ships::ShipCategory;
 use crate::hud::HudPalette;
 
 use self::mesh::MeshBuilder;
+pub use self::ships::get_ship_wireframe_for_vessel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EdgeKind {
@@ -102,8 +103,10 @@ pub enum WireframeKind {
     MilitaryTransportC130,
     HeliUtility,
     HeliChinook,
-    // Nuclear Reactors (5 distinct architectures)
+    // Nuclear Reactors (7 distinct architectures)
     NuclearPwr,
+    NuclearEpr,
+    NuclearAgr,
     NuclearBwr,
     NuclearCandu,
     NuclearVver,
@@ -127,8 +130,9 @@ pub enum WireframeKind {
     ShipAircraftCarrier,
     ShipSubmarine,
     ShipFishingTrawler,
-    // Buildings, Infrastructure & Science (8)
+    // Buildings, Infrastructure & Science (10)
     DatacenterCampus,
+    DatacenterCarrierHotel,
     CableLandingStation,
     FinancialHub,
     SkyscraperTower,
@@ -136,11 +140,14 @@ pub enum WireframeKind {
     RadiationSensor,
     OceanWeatherBuoy,
     OceanArgoFloat,
-    // Space, Orbital Stations, Launchers, DSN & NEOs (9)
+    OceanGlider,
+    // Space, Orbital Stations, Launchers, DSN & NEOs (11)
     SpaceIss,
     SpaceTiangong,
     SpaceHubble,
+    SpaceJwst,
     SpaceStarlink,
+    SpaceConstellation,
     SpaceGnss,
     SpaceSatellite,
     SpaceLaunchRocket,
@@ -350,71 +357,72 @@ pub fn classify_aircraft_wireframe(
     }
 }
 
-/// Matches a nuclear reactor or mega power station to its real-world architectural wireframe.
+/// Matches a nuclear reactor or mega power station to its real-world architectural wireframe
+/// using structured `PowerPlant.reactor_family` metadata.
 pub fn classify_power_plant_wireframe(plant: &PowerPlant) -> WireframeKind {
     match plant.kind {
-        PowerPlantKind::Nuclear => {
-            let n = plant.name.to_ascii_lowercase();
-            let c = plant.country.to_ascii_lowercase();
-            if n.contains("lomonosov") || n.contains("floating") {
-                WireframeKind::NuclearFloatingBarge
-            } else if n.contains("bruce")
-                || n.contains("darlington")
-                || n.contains("pickering")
-                || n.contains("cernavoda")
-                || n.contains("point lepreau")
-                || c == "canada"
-            {
-                WireframeKind::NuclearCandu
-            } else if n.contains("kashiwazaki")
-                || n.contains("fukushima")
-                || n.contains("hamaoka")
-                || n.contains("forsmark")
-                || n.contains("oskarshamn")
-                || n.contains("leibstadt")
-                || n.contains("peach bottom")
-                || n.contains("browns ferry")
-                || n.contains("laguna verde")
-                || n.contains("cofrentes")
-            {
-                WireframeKind::NuclearBwr
-            } else if n.contains("zaporizhzhia")
-                || n.contains("novovoronezh")
-                || n.contains("leningrad")
-                || n.contains("kursk")
-                || n.contains("kalinin")
-                || n.contains("balakovo")
-                || n.contains("rostov")
-                || n.contains("kola")
-                || n.contains("akkuyu")
-                || n.contains("el dabaa")
-                || n.contains("paks")
-                || n.contains("temelin")
-                || n.contains("dukovany")
-                || n.contains("mochovce")
-                || n.contains("kozloduy")
-                || n.contains("rivne")
-                || n.contains("kudankulam")
-                || n.contains("tianwan")
-                || n.contains("bushehr")
-                || n.contains("rooppur")
-            {
-                WireframeKind::NuclearVver
-            } else {
+        PowerPlantKind::Nuclear => match plant.reactor_family {
+            ReactorFamily::FloatingKlt40s => WireframeKind::NuclearFloatingBarge,
+            ReactorFamily::Candu => WireframeKind::NuclearCandu,
+            ReactorFamily::Bwr => WireframeKind::NuclearBwr,
+            ReactorFamily::Vver => WireframeKind::NuclearVver,
+            ReactorFamily::Agr => WireframeKind::NuclearAgr,
+            ReactorFamily::Epr => WireframeKind::NuclearEpr,
+            ReactorFamily::Pwr | ReactorFamily::FastBreeder | ReactorFamily::NonNuclear => {
                 WireframeKind::NuclearPwr
             }
-        }
+        },
         PowerPlantKind::Hydro => WireframeKind::HydroDam,
         PowerPlantKind::Wind => WireframeKind::OffshoreWindTurbine,
         PowerPlantKind::Solar => WireframeKind::SolarPowerTower,
         PowerPlantKind::LngOilGas => {
             let n = plant.name.to_ascii_lowercase();
-            if n.contains("coal") || n.contains("ccgt") || n.contains("power") || n.contains("station") {
+            if n.contains("coal") || n.contains("ccgt") || n.contains("station") {
                 WireframeKind::CoalGasPowerPlant
             } else {
                 WireframeKind::LngTerminal
             }
         }
+    }
+}
+
+/// Returns a site-specific curated flagship or metadata-driven parametric `Arc<WireframeModel>`
+/// for any `PowerPlant`, cached permanently by durable `plant.id`.
+pub fn get_power_plant_wireframe(plant: &PowerPlant) -> Arc<WireframeModel> {
+    static SITE_CACHE: OnceLock<Mutex<HashMap<String, Arc<WireframeModel>>>> = OnceLock::new();
+    let map = SITE_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(128)));
+    if let Ok(g) = map.lock() {
+        if let Some(existing) = g.get(&plant.id) {
+            return Arc::clone(existing);
+        }
+    }
+    let geo = Arc::new(buildings::build_power_plant_geometry(plant));
+    let built = Arc::new(geo.to_wireframe_model(true));
+    if let Ok(mut g) = map.lock() {
+        g.insert(plant.id.clone(), Arc::clone(&built));
+    }
+    built
+}
+
+/// Distinguishes multi-storey urban carrier hotels (Telehouse, 60 Hudson, Interxion urban towers)
+/// from sprawling single-storey hyperscale campuses (Ashburn, Prineville, Dublin).
+pub fn classify_datacenter_wireframe(name: &str, operator: &str, city: &str) -> WireframeKind {
+    let s = format!("{name} {operator} {city}").to_ascii_lowercase();
+    if s.contains("hudson")
+        || s.contains("telehouse")
+        || s.contains("harbour exchange")
+        || s.contains("carrier")
+        || s.contains("hotel")
+        || s.contains("one wilshire")
+        || s.contains("nikhef")
+        || s.contains("am3")
+        || s.contains("ld8")
+        || s.contains("tower")
+        || (s.contains("manhattan") || s.contains("new york") || s.contains("city of london") || s.contains("central"))
+    {
+        WireframeKind::DatacenterCarrierHotel
+    } else {
+        WireframeKind::DatacenterCampus
     }
 }
 
@@ -491,8 +499,14 @@ pub fn classify_satellite_wireframe(norad_id: u64, name: &str, category: Satelli
         return WireframeKind::SpaceHubble;
     }
     let up = name.to_ascii_uppercase();
-    if up.contains("STARLINK") || up.contains("ONEWEB") || up.contains("KUIPER") {
+    if up.contains("JWST") || up.contains("JAMES WEBB") {
+        return WireframeKind::SpaceJwst;
+    }
+    if up.contains("STARLINK") {
         return WireframeKind::SpaceStarlink;
+    }
+    if up.contains("ONEWEB") || up.contains("KUIPER") {
+        return WireframeKind::SpaceConstellation;
     }
     if category == SatelliteCategory::NavigationGps
         || up.contains("GPS")
@@ -548,6 +562,45 @@ pub fn get_wireframe(kind: WireframeKind) -> Arc<WireframeModel> {
 }
 
 pub fn build_wireframe(kind: WireframeKind) -> WireframeModel {
+    // 1. Prefer closed-surface metre-scale `ModelGeometry` for ships, space, ocean science, buildings & nuclear
+    if let Some(geo) = ships::build_ship_geometry(kind)
+        .or_else(|| space::build_space_geometry(kind))
+        .or_else(|| buildings::build_building_geometry(kind))
+    {
+        return Arc::new(geo).to_wireframe_model(true);
+    }
+
+    // 2. Fallback: map NuclearEpr/NuclearAgr to representative models if queried directly without a PowerPlant
+    if kind == WireframeKind::NuclearEpr {
+        if let Some(geo) = buildings::build_building_geometry(WireframeKind::NuclearPwr) {
+            return Arc::new(geo).to_wireframe_model(true);
+        }
+    }
+    if kind == WireframeKind::NuclearAgr {
+        let dummy = PowerPlant {
+            id: "rep_agr".into(),
+            site_slug: "npp_uk_torness",
+            name: "AGR Representative".into(),
+            country: "UK".into(),
+            kind: PowerPlantKind::Nuclear,
+            lat_deg: 0.0,
+            lon_deg: 0.0,
+            capacity_mw: 1200,
+            reactors_or_units: 2,
+            status: "Operating".into(),
+            reactor_family: ReactorFamily::Agr,
+            cooling_system: crate::feeds::global_intel::CoolingSystem::OnceThroughCoastal,
+            reactor_model: "UK AGR".into(),
+            operator: String::new(),
+            thermal_mwt: 3200,
+            commissioned_year: 1988,
+            cooling_body: "North Sea".into(),
+            live_renewable_pct: None,
+        };
+        return Arc::new(buildings::build_power_plant_geometry(&dummy)).to_wireframe_model(true);
+    }
+
+    // 3. Aircraft remain on MeshBuilder (Phase 3 owns aircraft upgrades)
     let mut b = MeshBuilder::new();
     let mut spin_axis: Option<(Vec3, Vec3)> = None;
     let mut spin_vert_start = usize::MAX;
@@ -555,17 +608,6 @@ pub fn build_wireframe(kind: WireframeKind) -> WireframeModel {
 
     let (designation, subtitle, dimensioned, scale_meters) =
         if let Some((d, s, dim, sc, sp)) = aircraft::build_aircraft_model(kind, &mut b) {
-            if let Some(sp) = sp {
-                spin_axis = Some(sp.axis);
-                spin_vert_start = sp.vert_start;
-                spin_speed_rad = sp.speed_rad;
-            }
-            (d, s, dim, sc)
-        } else if let Some((d, s, dim, sc)) = ships::build_ship_model(kind, &mut b) {
-            (d, s, dim, sc)
-        } else if let Some((d, s, dim, sc)) = space::build_space_model(kind, &mut b) {
-            (d, s, dim, sc)
-        } else if let Some((d, s, dim, sc, sp)) = buildings::build_building_model(kind, &mut b) {
             if let Some(sp) = sp {
                 spin_axis = Some(sp.axis);
                 spin_vert_start = sp.vert_start;
@@ -1154,8 +1196,10 @@ mod tests {
             WireframeKind::MilitaryTransportC130,
             WireframeKind::HeliUtility,
             WireframeKind::HeliChinook,
-            // 10 Nuclear & Power
+            // 12 Nuclear & Power
             WireframeKind::NuclearPwr,
+            WireframeKind::NuclearEpr,
+            WireframeKind::NuclearAgr,
             WireframeKind::NuclearBwr,
             WireframeKind::NuclearCandu,
             WireframeKind::NuclearVver,
@@ -1178,8 +1222,9 @@ mod tests {
             WireframeKind::ShipAircraftCarrier,
             WireframeKind::ShipSubmarine,
             WireframeKind::ShipFishingTrawler,
-            // 8 Buildings & Instruments
+            // 10 Buildings & Instruments
             WireframeKind::DatacenterCampus,
+            WireframeKind::DatacenterCarrierHotel,
             WireframeKind::CableLandingStation,
             WireframeKind::FinancialHub,
             WireframeKind::SkyscraperTower,
@@ -1187,11 +1232,14 @@ mod tests {
             WireframeKind::RadiationSensor,
             WireframeKind::OceanWeatherBuoy,
             WireframeKind::OceanArgoFloat,
-            // 11 Space, Launch, DSN & NEOs
+            WireframeKind::OceanGlider,
+            // 13 Space, Launch, DSN & NEOs
             WireframeKind::SpaceIss,
             WireframeKind::SpaceTiangong,
             WireframeKind::SpaceHubble,
+            WireframeKind::SpaceJwst,
             WireframeKind::SpaceStarlink,
+            WireframeKind::SpaceConstellation,
             WireframeKind::SpaceGnss,
             WireframeKind::SpaceSatellite,
             WireframeKind::SpaceLaunchRocket,
@@ -1200,21 +1248,81 @@ mod tests {
             WireframeKind::AsteroidNeo(1),
             WireframeKind::AsteroidNeo(2),
         ];
-        assert!(all_kinds.len() >= 62);
+        assert!(all_kinds.len() >= 68);
         for kind in all_kinds {
             let m = get_wireframe(kind);
             assert!(!m.verts.is_empty(), "{kind:?} has no vertices");
-            assert!(m.edges.len() >= 40, "{kind:?} unexpectedly low edge count: {}", m.edges.len());
+            assert!(m.edges.len() >= 24, "{kind:?} unexpectedly low edge count: {}", m.edges.len());
             for v in &m.verts {
                 assert!(v[0].is_finite() && v[1].is_finite() && v[2].is_finite());
             }
             for e in &m.edges {
                 assert!(e.a < m.verts.len() && e.b < m.verts.len());
             }
+            if let Some(geo) = &m.surface_geo {
+                assert!(!geo.triangles.is_empty(), "{kind:?} surface_geo has no triangles");
+                assert_eq!(geo.triangles.len(), geo.normals.len());
+                assert_eq!(geo.triangles.len(), geo.tri_materials.len());
+                for &[ia, ib, ic] in &geo.triangles {
+                    assert!((ia as usize) < geo.positions.len());
+                    assert!((ib as usize) < geo.positions.len());
+                    assert!((ic as usize) < geo.positions.len());
+                }
+            }
         }
-        // NASA-baseline ISS must carry rich high-fidelity geometry (truss + 8 solar wings + 10 radiators + 14 modules)
+        // NASA-baseline ISS must carry rich high-fidelity geometry (truss + 8 solar wings + radiators + modules)
         let iss = get_wireframe(WireframeKind::SpaceIss);
-        assert!(iss.edges.len() >= 800, "ISS fidelity too low: {} edges", iss.edges.len());
+        assert!(iss.edges.len() >= 400, "ISS fidelity too low: {} edges", iss.edges.len());
+        assert!(iss.surface_geo.as_ref().unwrap().triangles.len() >= 200);
+    }
+
+    #[test]
+    fn flagship_nuclear_sites_have_durable_slugs_and_accurate_blueprints() {
+        let plants = crate::feeds::global_intel::load_global_power_plants();
+        let nukes: Vec<_> = plants
+            .iter()
+            .filter(|p| p.kind == PowerPlantKind::Nuclear)
+            .collect();
+        assert!(nukes.len() >= 74, "Expected >= 74 nuclear plants, got {}", nukes.len());
+
+        // Every nuclear plant must have a durable non-positional slug (never npp_0, npp_1, etc.)
+        let mut seen = std::collections::HashSet::new();
+        for p in &nukes {
+            assert!(seen.insert(p.id.as_str()), "Duplicate slug: {}", p.id);
+            assert_eq!(p.id, p.site_slug);
+            let suffix = p.id.strip_prefix("npp_").expect("nuclear slug must start with npp_");
+            assert!(
+                !suffix.chars().all(|c| c.is_ascii_digit()),
+                "Fragile positional slug detected: {}",
+                p.id
+            );
+            let wf = get_power_plant_wireframe(p);
+            assert!(wf.surface_geo.is_some(), "{} missing surface_geo", p.id);
+        }
+
+        // Flagship assertions
+        let sizewell = nukes.iter().find(|p| p.id == "npp_uk_sizewell_b").expect("Sizewell B missing");
+        assert_eq!(sizewell.reactor_family, ReactorFamily::Pwr);
+        assert_eq!(sizewell.cooling_system.natural_draft_tower_count(), 0);
+        let sz_wf = get_power_plant_wireframe(sizewell);
+        assert_eq!(sz_wf.provenance_label, "CURATED BLUEPRINT");
+
+        let gravelines = nukes.iter().find(|p| p.id == "npp_fr_gravelines").expect("Gravelines missing");
+        assert_eq!(gravelines.reactors_or_units, 6);
+        assert_eq!(gravelines.cooling_system.natural_draft_tower_count(), 0);
+
+        let heysham = nukes.iter().find(|p| p.id == "npp_uk_heysham").expect("Heysham missing");
+        assert_eq!(heysham.reactor_family, ReactorFamily::Agr);
+        assert_eq!(heysham.cooling_system.natural_draft_tower_count(), 0);
+
+        let chooz = nukes.iter().find(|p| p.id == "npp_fr_chooz_b").expect("Chooz B missing");
+        assert_eq!(chooz.cooling_system.natural_draft_tower_count(), 2);
+
+        let byron = nukes.iter().find(|p| p.id == "npp_us_byron").expect("Byron missing");
+        assert_eq!(byron.cooling_system.natural_draft_tower_count(), 2);
+
+        let palo_verde = nukes.iter().find(|p| p.id == "npp_us_palo_verde").expect("Palo Verde missing");
+        assert_eq!(palo_verde.cooling_system.natural_draft_tower_count(), 0);
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub(crate) struct MeshBuilder {
     pub edges: Vec<WireEdge>,
 }
 
+#[allow(dead_code)]
 impl MeshBuilder {
     pub fn new() -> Self {
         Self {
