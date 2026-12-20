@@ -118,6 +118,12 @@ pub(crate) struct BackendStatusView {
     pub cache_summary: String,
     pub pmtiles_ready: Option<bool>,
     pub db_status: String,
+    pub db_connected: bool,
+    pub history_span_label: String,
+    pub history_rows_summary: String,
+    pub history_storage_label: String,
+    pub history_storage_frac: f32,
+    pub history_retention_label: String,
     pub vector_source_summary: String,
     pub sat_cache_summary: String,
 }
@@ -825,6 +831,12 @@ impl HealthViewData {
             cache_summary,
             pmtiles_ready,
             db_status,
+            db_connected,
+            history_span_label,
+            history_rows_summary,
+            history_storage_label,
+            history_storage_frac,
+            history_retention_label,
         ) = if let Some(ref bs) = telemetry.backend_status {
             let up = if bs.uptime_s >= 3600 {
                 format!("{}h {}m", bs.uptime_s / 3600, (bs.uptime_s % 3600) / 60)
@@ -843,11 +855,107 @@ impl HealthViewData {
                 "{hit_pct:.0}% hit · {} keys · {ram_mb:.1} MiB RAM · {disk_mb:.0} MiB disk · {} stale",
                 bs.cache.entries, bs.cache.stale_served
             );
-            let db_str = if bs.db_status == "not_wired" || bs.db_status.is_empty() {
-                "Optional · RAM + NVMe cache active".to_string()
-            } else {
-                bs.db_status.clone()
-            };
+            let (db_str, db_conn, span_lbl, rows_lbl, stor_lbl, stor_frac, ret_lbl) =
+                if let Some(ref h) = bs.history {
+                    if h.connected {
+                        let span_s = if h.oldest_unix > 0 && h.newest_unix >= h.oldest_unix {
+                            (h.newest_unix - h.oldest_unix) as u64
+                        } else {
+                            0
+                        };
+                        let span_str = if span_s >= 365 * 86400 {
+                            format!("{}y {}d", span_s / (365 * 86400), (span_s % (365 * 86400)) / 86400)
+                        } else if span_s >= 86400 {
+                            format!("{}d {}h", span_s / 86400, (span_s % 86400) / 3600)
+                        } else if span_s >= 3600 {
+                            format!("{}h {}m", span_s / 3600, (span_s % 3600) / 60)
+                        } else {
+                            format!("{}m", span_s / 60)
+                        };
+                        let since_str = chrono::DateTime::from_timestamp(h.oldest_unix, 0)
+                            .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+                            .unwrap_or_else(|| "Initializing".to_string());
+                        let fmt_k = |n: u64| {
+                            if n >= 1_000_000 {
+                                format!("{:.2}M", n as f64 / 1_000_000.0)
+                            } else if n >= 1_000 {
+                                format!("{:.1}k", n as f64 / 1_000.0)
+                            } else {
+                                format!("{n}")
+                            }
+                        };
+                        let db_mb = h.total_bytes as f64 / (1024.0 * 1024.0);
+                        let nvme_gb = h.nvme_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let budget_bytes = 40.0 * 1024.0 * 1024.0 * 1024.0;
+                        let frac = ((h.total_bytes as f64) / budget_bytes).clamp(0.0, 1.0) as f32;
+                        let comp_txt = if h.chunks_compressed > 0 {
+                            format!("{}/{} chunks · {:.1}x comp", h.chunks_compressed, h.chunks_total, h.compression_ratio)
+                        } else {
+                            format!("{} active chunks", h.chunks_total)
+                        };
+                        let nvme_txt = if nvme_gb > 0.1 {
+                            format!(" · {nvme_gb:.0} GiB NVMe free")
+                        } else {
+                            String::new()
+                        };
+                        (
+                            format!("CONNECTED · {} · LOGGING LIVE", h.pg_version),
+                            true,
+                            format!("{span_str} · Since {since_str}"),
+                            format!(
+                                "{} total ({} metrics · {} events · {} tracks · {} H3)",
+                                fmt_k(h.total_rows),
+                                fmt_k(h.metric_rows),
+                                fmt_k(h.event_rows),
+                                fmt_k(h.track_rows),
+                                fmt_k(h.rollup_rows),
+                            ),
+                            format!("{db_mb:.1} MiB / 40 GiB 5y budget · {comp_txt}{nvme_txt}"),
+                            frac,
+                            h.retention_summary.clone(),
+                        )
+                    } else if bs.db_status == "connecting" {
+                        (
+                            "Connecting to TimescaleDB...".to_string(),
+                            false,
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            0.0,
+                            h.retention_summary.clone(),
+                        )
+                    } else {
+                        (
+                            "Optional · RAM + NVMe cache active".to_string(),
+                            false,
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            0.0,
+                            String::new(),
+                        )
+                    }
+                } else if bs.db_status == "not_wired" || bs.db_status.is_empty() {
+                    (
+                        "Optional · RAM + NVMe cache active".to_string(),
+                        false,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        0.0,
+                        String::new(),
+                    )
+                } else {
+                    (
+                        bs.db_status.clone(),
+                        bs.db_status == "connected",
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        0.0,
+                        String::new(),
+                    )
+                };
             (
                 bs.connected,
                 bs.legacy_relay,
@@ -868,6 +976,12 @@ impl HealthViewData {
                 cache_str,
                 Some(bs.pmtiles_ready),
                 db_str,
+                db_conn,
+                span_lbl,
+                rows_lbl,
+                stor_lbl,
+                stor_frac,
+                ret_lbl,
             )
         } else {
             (
@@ -882,6 +996,12 @@ impl HealthViewData {
                 "Awaiting /api/system/status".to_string(),
                 None,
                 "Awaiting relay connection".to_string(),
+                false,
+                String::new(),
+                String::new(),
+                String::new(),
+                0.0,
+                String::new(),
             )
         };
 
@@ -901,6 +1021,12 @@ impl HealthViewData {
                 cache_summary,
                 pmtiles_ready,
                 db_status,
+                db_connected,
+                history_span_label,
+                history_rows_summary,
+                history_storage_label,
+                history_storage_frac,
+                history_retention_label,
                 vector_source_summary,
                 sat_cache_summary,
             },
@@ -1514,9 +1640,46 @@ pub(crate) fn draw_health_monitor_drawer(
                                     ui,
                                     "DATABASE",
                                     &health.backend.db_status,
-                                    pal.text_dim,
+                                    if health.backend.db_connected {
+                                        pal.ok
+                                    } else {
+                                        pal.text_dim
+                                    },
                                     pal,
                                 );
+                                if health.backend.db_connected {
+                                    kv_line(
+                                        ui,
+                                        "HISTORY SPAN",
+                                        &health.backend.history_span_label,
+                                        pal.accent_bright,
+                                        pal,
+                                    );
+                                    kv_line(
+                                        ui,
+                                        "ARCHIVED ROWS",
+                                        &health.backend.history_rows_summary,
+                                        pal.text,
+                                        pal,
+                                    );
+                                    draw_utilization_bar(
+                                        ui,
+                                        "ARCHIVE NVME",
+                                        health.backend.history_storage_frac.max(0.01),
+                                        &health.backend.history_storage_label,
+                                        pal.ok,
+                                        pal,
+                                    );
+                                    if !health.backend.history_retention_label.is_empty() {
+                                        kv_line(
+                                            ui,
+                                            "RETENTION",
+                                            &health.backend.history_retention_label,
+                                            pal.text_dim,
+                                            pal,
+                                        );
+                                    }
+                                }
                             }
                             kv_line(
                                 ui,

@@ -17,6 +17,7 @@ services:
       TERRA_PMTILES_PATH: "/data/tiles/planet.pmtiles"
       TERRA_CACHE_DIR: "/data/cache"
       TERRA_STATIC_DIR: "/data/static"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-terra}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB:-terra_mctl}"
       NASA_API_KEY: "${NASA_API_KEY:-DEMO_KEY}"
       OPENWATERS_API_KEY: "${OPENWATERS_API_KEY:-}"
       AISSTREAM_API_KEY: "${AISSTREAM_API_KEY:-}"
@@ -24,6 +25,9 @@ services:
       OPENSKY_CLIENT_SECRET: "${OPENSKY_CLIENT_SECRET:-}"
       ADSBLOL_API_KEY: "${ADSBLOL_API_KEY:-}"
       TZ: "UTC"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
     ports:
       - "${TERRA_RELAY_BIND_IP:-100.68.122.81}:${TERRA_RELAY_HOST_PORT:-8787}:8787"
     volumes:

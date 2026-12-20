@@ -2875,6 +2875,7 @@ fn draw_left_layer_browser(
                             );
 
                             for spec in API_KEY_SPECS {
+                                let key_status = key_health_badge(spec.id, telemetry, config, pal);
                                 match spec.id {
                                     "openweather" => draw_spec_key_card(
                                         ui,
@@ -2882,6 +2883,7 @@ fn draw_left_layer_browser(
                                         ApiKeyField::OpenWeather,
                                         &mut config.openweather_api_key,
                                         None,
+                                        key_status,
                                         pal,
                                         action,
                                     ),
@@ -2891,6 +2893,7 @@ fn draw_left_layer_browser(
                                         ApiKeyField::OpenWaters,
                                         &mut config.openwaters_api_key,
                                         None,
+                                        key_status,
                                         pal,
                                         action,
                                     ),
@@ -2900,6 +2903,7 @@ fn draw_left_layer_browser(
                                         ApiKeyField::NasaApi,
                                         &mut config.nasa_api_key,
                                         None,
+                                        key_status,
                                         pal,
                                         action,
                                     ),
@@ -2909,6 +2913,7 @@ fn draw_left_layer_browser(
                                         ApiKeyField::NasaFirms,
                                         &mut config.nasa_firms_key,
                                         None,
+                                        key_status,
                                         pal,
                                         action,
                                     ),
@@ -2918,6 +2923,7 @@ fn draw_left_layer_browser(
                                         ApiKeyField::OpenAq,
                                         &mut config.openaq_api_key,
                                         None,
+                                        key_status,
                                         pal,
                                         action,
                                     ),
@@ -2927,6 +2933,7 @@ fn draw_left_layer_browser(
                                         ApiKeyField::CloudflareRadar,
                                         &mut config.cloudflare_radar_token,
                                         None,
+                                        key_status,
                                         pal,
                                         action,
                                     ),
@@ -2936,6 +2943,7 @@ fn draw_left_layer_browser(
                                         ApiKeyField::Fred,
                                         &mut config.fred_api_key,
                                         None,
+                                        key_status,
                                         pal,
                                         action,
                                     ),
@@ -2949,6 +2957,7 @@ fn draw_left_layer_browser(
                                             ApiKeyField::AcledEmail,
                                             &mut config.acled_email,
                                         )),
+                                        key_status,
                                         pal,
                                         action,
                                     ),
@@ -2958,6 +2967,61 @@ fn draw_left_layer_browser(
                                         ApiKeyField::Argovis,
                                         &mut config.argovis_api_key,
                                         None,
+                                        key_status,
+                                        pal,
+                                        action,
+                                    ),
+                                    "uk_rail" => draw_spec_key_card(
+                                        ui,
+                                        spec,
+                                        ApiKeyField::UkRail,
+                                        &mut config.uk_rail_api_key,
+                                        None,
+                                        key_status,
+                                        pal,
+                                        action,
+                                    ),
+                                    "spacetrack" => draw_spec_key_card(
+                                        ui,
+                                        spec,
+                                        ApiKeyField::SpaceTrackUser,
+                                        &mut config.spacetrack_user,
+                                        Some((
+                                            "Password",
+                                            ApiKeyField::SpaceTrackPass,
+                                            &mut config.spacetrack_pass,
+                                        )),
+                                        key_status,
+                                        pal,
+                                        action,
+                                    ),
+                                    "abusech" => draw_spec_key_card(
+                                        ui,
+                                        spec,
+                                        ApiKeyField::AbuseCh,
+                                        &mut config.abusech_auth_key,
+                                        None,
+                                        key_status,
+                                        pal,
+                                        action,
+                                    ),
+                                    "japan_odpt" => draw_spec_key_card(
+                                        ui,
+                                        spec,
+                                        ApiKeyField::JapanOdpt,
+                                        &mut config.japan_odpt_key,
+                                        None,
+                                        key_status,
+                                        pal,
+                                        action,
+                                    ),
+                                    "france_prim" => draw_spec_key_card(
+                                        ui,
+                                        spec,
+                                        ApiKeyField::FrancePrim,
+                                        &mut config.france_prim_key,
+                                        None,
+                                        key_status,
                                         pal,
                                         action,
                                     ),
@@ -3040,12 +3104,136 @@ fn layer_feed_row_meta(
     resp.response.on_hover_text(hover);
 }
 
+struct KeyHealthBadge {
+    label: String,
+    color: Color32,
+    hover: String,
+}
+
+fn key_health_badge(
+    spec_id: &str,
+    telemetry: &TelemetryState,
+    config: &AppConfig,
+    pal: &HudPalette,
+) -> KeyHealthBadge {
+    let has_key = match spec_id {
+        "openweather" => config.openweather_api_key.is_some(),
+        "openwaters" => config.openwaters_api_key.is_some(),
+        "nasa_api" => config.nasa_api_key.is_some(),
+        "nasa_firms" => config.nasa_firms_key.is_some(),
+        "openaq" => config.openaq_api_key.is_some(),
+        "cloudflare_radar" => config.cloudflare_radar_token.is_some(),
+        "fred" => config.fred_api_key.is_some(),
+        "acled" => config.acled_api_key.is_some() && config.acled_email.is_some(),
+        "argovis" => config.argovis_api_key.is_some(),
+        "uk_rail" => config.uk_rail_api_key.is_some(),
+        "spacetrack" => config.spacetrack_user.is_some() && config.spacetrack_pass.is_some(),
+        "abusech" => config.abusech_auth_key.is_some(),
+        "japan_odpt" => config.japan_odpt_key.is_some(),
+        "france_prim" => config.france_prim_key.is_some(),
+        _ => false,
+    };
+
+    if !has_key {
+        if spec_id == "nasa_api" {
+            return KeyHealthBadge {
+                label: "DEMO KEY".into(),
+                color: pal.info,
+                hover: "Using NASA DEMO_KEY (30 req/hr). Add a free personal key for 1,000 req/hr.".into(),
+            };
+        }
+        return KeyHealthBadge {
+            label: "NOT SET".into(),
+            color: pal.text_dim,
+            hover: "Optional key not configured — click GET KEY to register free.".into(),
+        };
+    }
+
+    let meta_opt: Option<(&crate::feeds::FeedMeta, usize)> = match spec_id {
+        "openweather" => Some((&telemetry.weather_meta, if telemetry.global_sat_weather.has_owm { 1 } else { 0 })),
+        "openwaters" => Some((&telemetry.ship_meta, telemetry.ships.len())),
+        "nasa_api" => Some((&telemetry.neo_meta, telemetry.near_earth_objects.len())),
+        "nasa_firms" => Some((&telemetry.events_meta, telemetry.global_events.len())),
+        "openaq" => Some((&telemetry.openaq_meta, telemetry.air_quality_stations.len())),
+        "cloudflare_radar" => Some((&telemetry.outage_meta, telemetry.internet_outages.len())),
+        "fred" => Some((&telemetry.finance_meta, telemetry.financial_hubs.len())),
+        "acled" => Some((&telemetry.events_meta, telemetry.global_events.len())),
+        "argovis" => Some((&telemetry.argo_meta, telemetry.argo_floats.len())),
+        _ => None,
+    };
+
+    if let Some((meta, count)) = meta_opt {
+        if let Some(ref err) = meta.last_error {
+            if err.contains("401") || err.contains("403") {
+                return KeyHealthBadge {
+                    label: "AUTH ERR".into(),
+                    color: pal.err,
+                    hover: format!("Key rejected: {err}"),
+                };
+            }
+            if err.contains("429") || meta.status == FeedStatus::RateLimited {
+                return KeyHealthBadge {
+                    label: "RATE LIMIT".into(),
+                    color: pal.warn,
+                    hover: format!("Rate limited: {err}"),
+                };
+            }
+        }
+        match meta.status {
+            FeedStatus::Live | FeedStatus::Cached | FeedStatus::Propagated => {
+                let lbl = if count > 0 {
+                    format!("VERIFIED · {count}")
+                } else {
+                    "VERIFIED".into()
+                };
+                return KeyHealthBadge {
+                    label: lbl,
+                    color: pal.ok,
+                    hover: format!("Key working — source: {}", meta.source),
+                };
+            }
+            FeedStatus::RateLimited => {
+                return KeyHealthBadge {
+                    label: "RATE LIMIT".into(),
+                    color: pal.warn,
+                    hover: "Upstream rate limit hit — polite backoff active.".into(),
+                };
+            }
+            FeedStatus::Offline => {
+                return KeyHealthBadge {
+                    label: "ERROR".into(),
+                    color: pal.err,
+                    hover: format!(
+                        "Feed error with configured key: {}",
+                        meta.last_error.as_deref().unwrap_or("Offline")
+                    ),
+                };
+            }
+            FeedStatus::Connecting => {
+                return KeyHealthBadge {
+                    label: "CHECKING...".into(),
+                    color: pal.info,
+                    hover: "Key saved — awaiting next feed poll to verify.".into(),
+                };
+            }
+        }
+    }
+
+    // Newly added Wave 2 slots (stored & ready for collector wiring)
+    KeyHealthBadge {
+        label: "SAVED · READY".into(),
+        color: pal.ok,
+        hover: "Key saved locally and ready for collector activation.".into(),
+    }
+}
+
 fn draw_spec_key_card(
     ui: &mut Ui,
     spec: &crate::config::ApiKeySpec,
     field: ApiKeyField,
     slot: &mut Option<String>,
     extra_field: Option<(&str, ApiKeyField, &mut Option<String>)>,
+    status: KeyHealthBadge,
     pal: &HudPalette,
     action: &mut HudAction,
 ) {
@@ -3053,12 +3241,18 @@ fn draw_spec_key_card(
         && extra_field
             .as_ref()
             .map_or(true, |(_, _, extra)| extra.is_some());
+    let border_col = if !has_key {
+        pal.border_dim
+    } else if status.color == pal.err {
+        pal.err
+    } else if status.color == pal.warn {
+        pal.warn
+    } else {
+        pal.ok
+    };
     Frame::new()
         .fill(pal.bg_deep)
-        .stroke(Stroke::new(
-            1.0_f32,
-            if has_key { pal.ok } else { pal.border_dim },
-        ))
+        .stroke(Stroke::new(1.0_f32, border_col))
         .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::symmetric(5, 4))
         .show(ui, |ui| {
@@ -3078,24 +3272,39 @@ fn draw_spec_key_card(
                         spec.signup_url,
                     )
                     .on_hover_text(format!("Open signup page:\n{}", spec.signup_url));
-                    let cost_col = if spec.is_paid {
-                        pal.warn
-                    } else if spec.cost_badge.contains("LEGACY") {
-                        pal.text_dim
-                    } else {
-                        pal.ok
-                    };
-                    draw_provenance_badge(ui, spec.cost_badge, cost_col);
+                    let badge_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("[{}]", status.label))
+                                .font(FontId::monospace(7.2_f32))
+                                .color(status.color)
+                                .strong(),
+                        )
+                        .sense(Sense::hover()),
+                    );
+                    badge_resp.on_hover_text(status.hover);
                 });
             });
-            ui.label(
-                RichText::new(spec.unlocks)
-                    .font(FontId::monospace(7.5_f32))
-                    .color(pal.text_dim),
-            );
-            draw_opt_key_input(ui, "API Key", field, slot, true, pal, action);
+            ui.horizontal(|ui| {
+                let cost_col = if spec.is_paid {
+                    pal.warn
+                } else if spec.cost_badge.contains("LEGACY") {
+                    pal.text_dim
+                } else {
+                    pal.ok
+                };
+                draw_provenance_badge(ui, spec.cost_badge, cost_col);
+                ui.label(
+                    RichText::new(spec.unlocks)
+                        .font(FontId::monospace(7.4_f32))
+                        .color(pal.text_dim),
+                );
+            });
+            let primary_lbl = if spec.id == "spacetrack" { "Username" } else { "API Key" };
+            let primary_secret = spec.id != "spacetrack";
+            draw_opt_key_input(ui, primary_lbl, field, slot, primary_secret, pal, action);
             if let Some((extra_lbl, extra_key_field, extra_slot)) = extra_field {
-                draw_opt_key_input(ui, extra_lbl, extra_key_field, extra_slot, false, pal, action);
+                let extra_secret = extra_lbl.eq_ignore_ascii_case("password");
+                draw_opt_key_input(ui, extra_lbl, extra_key_field, extra_slot, extra_secret, pal, action);
             }
         });
 }

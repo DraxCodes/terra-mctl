@@ -1695,6 +1695,42 @@ pub struct RelayFeedStatus {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HistoryDbStatus {
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub pg_version: String,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub compressed_bytes: u64,
+    #[serde(default)]
+    pub compression_ratio: f32,
+    #[serde(default)]
+    pub total_rows: u64,
+    #[serde(default)]
+    pub metric_rows: u64,
+    #[serde(default)]
+    pub event_rows: u64,
+    #[serde(default)]
+    pub track_rows: u64,
+    #[serde(default)]
+    pub rollup_rows: u64,
+    #[serde(default)]
+    pub chunks_total: u32,
+    #[serde(default)]
+    pub chunks_compressed: u32,
+    #[serde(default)]
+    pub oldest_unix: i64,
+    #[serde(default)]
+    pub newest_unix: i64,
+    #[serde(default)]
+    pub nvme_free_bytes: u64,
+    #[serde(default)]
+    pub retention_summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BackendStatusSnapshot {
     #[serde(default)]
     pub schema: u32,
@@ -1720,6 +1756,8 @@ pub struct BackendStatusSnapshot {
     pub pmtiles_ready: bool,
     #[serde(default)]
     pub db_status: String,
+    #[serde(default)]
+    pub history: Option<HistoryDbStatus>,
 }
 
 impl BackendStatusSnapshot {
@@ -1807,6 +1845,7 @@ impl BackendStatusSnapshot {
             feeds: Vec::new(),
             pmtiles_ready,
             db_status: "not_wired".into(),
+            history: None,
         })
     }
 }

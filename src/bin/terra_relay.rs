@@ -46,6 +46,8 @@ mod cam_pacific;
 mod geodesy;
 #[path = "../relay_cams.rs"]
 mod relay_cams;
+#[path = "../relay_db.rs"]
+mod relay_db;
 #[path = "../feeds/trains.rs"]
 #[allow(dead_code)]
 mod trains;
@@ -1078,6 +1080,7 @@ struct AppState {
     ripe_ris: Arc<RwLock<RipeRisSnapshot>>,
     lightning: Arc<Mutex<VecDeque<LightningStrike>>>,
     lightning_last_ok_unix: Arc<std::sync::atomic::AtomicI64>,
+    history_db: relay_db::HistoryDb,
 }
 
 struct UpstreamSpec {
@@ -1343,6 +1346,7 @@ async fn main() {
         ripe_ris: Arc::new(RwLock::new(init_ripe)),
         lightning: Arc::clone(&lightning),
         lightning_last_ok_unix: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+        history_db: relay_db::HistoryDb::from_env(),
     };
 
     // Load local OpenSky + tar1090-db + OurAirports databases on a blocking thread so HTTP binds immediately!
@@ -1391,6 +1395,8 @@ async fn main() {
     tokio::spawn(run_global_trains_collector(state.clone()));
     tokio::spawn(run_ripe_ris_collector(state.clone()));
     tokio::spawn(run_startup_warmer(state.clone()));
+    state.history_db.spawn_supervisor();
+    tokio::spawn(run_history_archiver(state.clone()));
 
     println!("[terra-relay] Listening on http://{addr}");
     println!("[terra-relay] CORS enabled (*), gzip compression active, NVMe cache at {}", state.cache_dir.display());
@@ -2831,6 +2837,10 @@ async fn handle_single_request(
 
     if path == "/api/system/status" {
         return handle_system_status(stream, state, accept_gzip).await;
+    }
+
+    if path.starts_with("/api/history/") {
+        return handle_history_api(stream, state, path, query, accept_gzip).await;
     }
 
     if path == "/api/news/bundle" {
@@ -6518,6 +6528,9 @@ async fn build_system_status_json(state: &AppState) -> Value {
     feeds.sort_by(|a, b| a["route"].as_str().cmp(&b["route"].as_str()));
     drop(stats_guard);
 
+    let db_status = state.history_db.db_status_label().await;
+    let history_stats = state.history_db.stats_snapshot().await;
+
     serde_json::json!({
         "schema": 1,
         "version": env!("CARGO_PKG_VERSION"),
@@ -6550,8 +6563,376 @@ async fn build_system_status_json(state: &AppState) -> Value {
         ],
         "feeds": feeds,
         "pmtiles_ready": pmtiles_ready,
-        "db_status": "not_wired",
+        "db_status": db_status,
+        "history": history_stats,
     })
+}
+
+async fn handle_history_api(
+    stream: &TcpStream,
+    state: &AppState,
+    path: &str,
+    query: &str,
+    accept_gzip: bool,
+) -> Result<(), String> {
+    let params: HashMap<String, String> = query
+        .split('&')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            Some((k.to_string(), percent_decode(v)))
+        })
+        .collect();
+
+    let res = match path {
+        "/api/history/keys" => state.history_db.query_keys().await,
+        "/api/history/series" => {
+            let key = params.get("key").map(String::as_str).unwrap_or("");
+            if key.is_empty() {
+                return send_json_error(stream, 400, "Bad Request", "Missing ?key= parameter").await;
+            }
+            let hours = params
+                .get("hours")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(24);
+            state.history_db.query_series(key, hours).await
+        }
+        "/api/history/events" => {
+            let domain = params.get("domain").map(String::as_str);
+            let hours = params
+                .get("hours")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(168);
+            let limit = params
+                .get("limit")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(200);
+            state.history_db.query_events(domain, hours, limit).await
+        }
+        "/api/history/track" => {
+            let domain = params.get("domain").map(String::as_str).unwrap_or("");
+            let id = params.get("id").map(String::as_str).unwrap_or("");
+            if domain.is_empty() || id.is_empty() {
+                return send_json_error(stream, 400, "Bad Request", "Missing ?domain= or ?id=").await;
+            }
+            let hours = params
+                .get("hours")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(24);
+            state.history_db.query_track(domain, id, hours).await
+        }
+        _ => return send_json_error(stream, 404, "Not Found", "Unknown history endpoint").await,
+    };
+
+    match res {
+        Ok(val) => {
+            let body = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+            send_response(
+                stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                Some("TIMESCALE"),
+                &[],
+                accept_gzip,
+                &body,
+            )
+            .await
+        }
+        Err(msg) => send_json_error(stream, 503, "Service Unavailable", &msg).await,
+    }
+}
+
+/// Continuously archives live scalar metrics, discrete events, hot moving tracks, and hourly
+/// H3 density rollups into TimescaleDB so multi-year history & graphs accumulate from Day 1.
+async fn run_history_archiver(state: AppState) {
+    if !state.history_db.is_configured() {
+        return;
+    }
+    // Give collectors 20s to hydrate initial snapshots before the first archive tick
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let mut cycle: u64 = 0;
+
+    loop {
+        let now = Utc::now();
+        let hour_bucket = chrono::DateTime::from_timestamp((now.timestamp() / 3600) * 3600, 0).unwrap_or(now);
+
+        // --- 1. Tier A: Live Global Scalar Metrics (every 60s) ---
+        let mut metrics: Vec<(String, f64, String)> = Vec::with_capacity(32);
+        let air_count = state.global_aircraft.read().await.count;
+        let sat_count = state.global_satellites.read().await.count;
+        let ships_count = state.global_ships.read().await.ships.len();
+        let trains_count = state.global_trains.read().await.count;
+        let (ripe_rate, ripe_spikes) = {
+            let r = state.ripe_ris.read().await;
+            (r.msg_rate_per_min, r.spike_count)
+        };
+        let light_count = state.lightning.lock().map(|g| g.len()).unwrap_or(0);
+
+        metrics.push(("counts.aircraft".into(), air_count as f64, "entities".into()));
+        metrics.push(("counts.satellites".into(), sat_count as f64, "entities".into()));
+        metrics.push(("counts.ships".into(), ships_count as f64, "entities".into()));
+        metrics.push(("counts.trains".into(), trains_count as f64, "entities".into()));
+        metrics.push(("counts.lightning".into(), light_count as f64, "strikes".into()));
+        metrics.push(("counts.ripe_bgp_rate".into(), ripe_rate as f64, "msg/min".into()));
+        metrics.push(("counts.ripe_bgp_spikes".into(), ripe_spikes as f64, "rrcs".into()));
+
+        let hits = state.cache_hits.load(std::sync::atomic::Ordering::Relaxed);
+        let misses = state.cache_misses.load(std::sync::atomic::Ordering::Relaxed);
+        if hits + misses > 0 {
+            metrics.push((
+                "relay.cache_hit_pct".into(),
+                (hits as f64 * 100.0) / (hits + misses) as f64,
+                "%".into(),
+            ));
+        }
+        metrics.push((
+            "relay.disk_cache_mb".into(),
+            state.disk_cache_bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
+            "MiB".into(),
+        ));
+
+        // Extract scalar values from already-warmed RAM cache entries (zero extra upstream calls!)
+        {
+            let cache = state.cache.read().await;
+            if let Some(kp_entry) = cache.get("space_kp") {
+                if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(&kp_entry.body) {
+                    if let Some(last) = rows.last() {
+                        let kp = last
+                            .get("Kp")
+                            .or_else(|| last.get(1))
+                            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                        if let Some(v) = kp {
+                            metrics.push(("space.kp".into(), v, "Kp".into()));
+                        }
+                    }
+                }
+            }
+            if let Some(sw_entry) = cache.get("space_sw_speed") {
+                if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(&sw_entry.body) {
+                    if let Some(last) = rows.last() {
+                        if let Some(v) = last
+                            .get(2)
+                            .and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| x.as_f64()))
+                        {
+                            metrics.push(("space.solar_wind_kms".into(), v, "km/s".into()));
+                        }
+                    }
+                }
+            }
+            if let Some(mag_entry) = cache.get("space_sw_mag") {
+                if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(&mag_entry.body) {
+                    if let Some(last) = rows.last() {
+                        if let Some(v) = last
+                            .get(3)
+                            .and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| x.as_f64()))
+                        {
+                            metrics.push(("space.bz_nt".into(), v, "nT".into()));
+                        }
+                    }
+                }
+            }
+            if let Some(xr_entry) = cache.get("space_xray") {
+                if let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(&xr_entry.body) {
+                    if let Some(last) = rows.last() {
+                        if let Some(v) = last.get("flux").and_then(Value::as_f64) {
+                            metrics.push(("space.xray_flux".into(), v, "W/m2".into()));
+                        }
+                    }
+                }
+            }
+            if let Some(uk_c) = cache.get("energy_carbon_uk") {
+                if let Ok(val) = serde_json::from_slice::<Value>(&uk_c.body) {
+                    if let Some(actual) = val
+                        .pointer("/data/0/intensity/actual")
+                        .or_else(|| val.pointer("/data/0/intensity/forecast"))
+                        .and_then(Value::as_f64)
+                    {
+                        metrics.push(("energy.uk_carbon_gco2".into(), actual, "gCO2/kWh".into()));
+                    }
+                }
+            }
+            if let Some(dk) = cache.get("energy_energinet") {
+                if let Ok(val) = serde_json::from_slice::<Value>(&dk.body) {
+                    if let Some(co2) = val
+                        .pointer("/records/0/CO2Emission")
+                        .and_then(Value::as_f64)
+                    {
+                        metrics.push(("energy.dk_co2_gkwh".into(), co2, "gCO2/kWh".into()));
+                    }
+                }
+            }
+            if let Some(co2_e) = cache.get("climate_noaa_co2") {
+                if let Ok(txt) = std::str::from_utf8(&co2_e.body) {
+                    if let Some(line) = txt.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+                        if let Some(ppm) = line.split_whitespace().nth(3).and_then(|s| s.parse::<f64>().ok()) {
+                            if ppm > 300.0 && ppm < 600.0 {
+                                metrics.push(("climate.co2_ppm".into(), ppm, "ppm".into()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state.history_db.insert_metrics(now, &metrics).await;
+
+        // --- 2. Tier D-hot (21d) & Tier D-warm H3 Rollups (5y) ---
+        let mut tracks: Vec<relay_db::TrackRow> = Vec::with_capacity(2048);
+        let mut h3_acc: HashMap<(&'static str, i64), (i32, f64)> = HashMap::new();
+
+        // Moving trains
+        {
+            let tr_bytes = state.global_trains.read().await.json_bytes.clone();
+            if let Ok(bundle) = serde_json::from_slice::<trains::RelayTrainsBundle>(&tr_bytes) {
+                for t in bundle.trains.iter().filter(|t| t.speed_kmh > 2.0).take(1200) {
+                    let kts = t.speed_kmh / 1.852;
+                    tracks.push(relay_db::TrackRow {
+                        domain: "rail".into(),
+                        entity_id: t.id.clone(),
+                        lat_deg: t.lat_deg,
+                        lon_deg: t.lon_deg,
+                        alt_m: None,
+                        speed_kts: Some(kts),
+                        heading_deg: Some(t.heading_deg),
+                    });
+                    if let Some(cell) = relay_db::lat_lon_to_h3_res4(t.lat_deg, t.lon_deg) {
+                        let e = h3_acc.entry(("rail", cell)).or_insert((0, 0.0));
+                        e.0 += 1;
+                        e.1 += t.speed_kmh as f64;
+                    }
+                }
+            }
+        }
+
+        // Active ships
+        {
+            let ships_guard = state.global_ships.read().await;
+            for (mmsi, s) in ships_guard.ships.iter().take(1000) {
+                tracks.push(relay_db::TrackRow {
+                    domain: "sea".into(),
+                    entity_id: mmsi.to_string(),
+                    lat_deg: s.la,
+                    lon_deg: s.lo,
+                    alt_m: None,
+                    speed_kts: Some(s.sog as f32),
+                    heading_deg: Some(s.cog as f32),
+                });
+                if let Some(cell) = relay_db::lat_lon_to_h3_res4(s.la, s.lo) {
+                    let e = h3_acc.entry(("sea", cell)).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += s.sog;
+                }
+            }
+        }
+
+        // Sampled airborne aircraft (every 2nd minute to keep hot track footprint super lean)
+        if cycle % 2 == 0 {
+            let air_bytes = state.global_aircraft.read().await.json_bytes.clone();
+            if let Ok(val) = serde_json::from_slice::<Value>(&air_bytes) {
+                if let Some(arr) = val.get("ac").and_then(Value::as_array) {
+                    for ac in arr.iter().take(1500) {
+                        let (Some(hex), Some(lat), Some(lon)) = (
+                            ac.get("hex").and_then(Value::as_str),
+                            ac.get("lat").and_then(Value::as_f64),
+                            ac.get("lon").and_then(Value::as_f64),
+                        ) else {
+                            continue;
+                        };
+                        let alt_m = ac.get("alt_baro").and_then(Value::as_f64).map(|ft| (ft * 0.3048) as f32);
+                        let gs = ac.get("gs").and_then(Value::as_f64).map(|v| v as f32);
+                        let trk = ac.get("track").and_then(Value::as_f64).map(|v| v as f32);
+                        tracks.push(relay_db::TrackRow {
+                            domain: "air".into(),
+                            entity_id: hex.to_string(),
+                            lat_deg: lat,
+                            lon_deg: lon,
+                            alt_m,
+                            speed_kts: gs,
+                            heading_deg: trk,
+                        });
+                        if let Some(cell) = relay_db::lat_lon_to_h3_res4(lat, lon) {
+                            let e = h3_acc.entry(("air", cell)).or_insert((0, 0.0));
+                            e.0 += 1;
+                            e.1 += gs.unwrap_or(0.0) as f64;
+                        }
+                    }
+                }
+            }
+        }
+
+        state.history_db.insert_tracks(now, &tracks).await;
+        let h3_rows: Vec<(String, i64, i32, f32)> = h3_acc
+            .into_iter()
+            .map(|((dom, cell), (cnt, spd_sum))| {
+                (dom.to_string(), cell, cnt, if cnt > 0 { (spd_sum / cnt as f64) as f32 } else { 0.0 })
+            })
+            .collect();
+        state.history_db.upsert_h3_rollups(hour_bucket, &h3_rows).await;
+
+        // --- 3. Tier B: Discrete Events Archive (every 5 minutes, deduped) ---
+        if cycle % 5 == 0 {
+            let mut events: Vec<relay_db::ArchivedEventRow> = Vec::new();
+            let cache = state.cache.read().await;
+            if let Some(q_entry) = cache.get("events_quakes") {
+                if let Ok(val) = serde_json::from_slice::<Value>(&q_entry.body) {
+                    if let Some(feats) = val.get("features").and_then(Value::as_array) {
+                        for f in feats.iter().take(250) {
+                            let Some(id) = f.get("id").and_then(Value::as_str) else { continue };
+                            let props = f.get("properties");
+                            let mag = props.and_then(|p| p.get("mag")).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                            let place = props.and_then(|p| p.get("place")).and_then(Value::as_str).unwrap_or("Earthquake");
+                            let ts_ms = props.and_then(|p| p.get("time")).and_then(Value::as_i64).unwrap_or(now.timestamp_millis());
+                            let ts = chrono::DateTime::from_timestamp_millis(ts_ms).unwrap_or(now);
+                            let coords = f.pointer("/geometry/coordinates").and_then(Value::as_array);
+                            let lon = coords.and_then(|c| c.first()).and_then(Value::as_f64);
+                            let lat = coords.and_then(|c| c.get(1)).and_then(Value::as_f64);
+                            events.push(relay_db::ArchivedEventRow {
+                                ts,
+                                domain: "quake".into(),
+                                event_id: id.to_string(),
+                                lat_deg: lat,
+                                lon_deg: lon,
+                                severity: mag,
+                                title: place.to_string(),
+                                meta: serde_json::json!({ "mag": mag }),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(fb_entry) = cache.get("space_jpl_fireballs") {
+                if let Ok(val) = serde_json::from_slice::<Value>(&fb_entry.body) {
+                    if let Some(rows) = val.get("data").and_then(Value::as_array) {
+                        for r in rows.iter().take(60) {
+                            let Some(date_s) = r.get(0).and_then(Value::as_str) else { continue };
+                            let energy = r.get(1).and_then(|v| v.as_str().and_then(|s| s.parse::<f32>().ok())).unwrap_or(0.0);
+                            let lat = r.get(3).and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()));
+                            let lat_dir = r.get(4).and_then(Value::as_str).unwrap_or("N");
+                            let lon = r.get(5).and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()));
+                            let lon_dir = r.get(6).and_then(Value::as_str).unwrap_or("E");
+                            let lat = lat.map(|v| if lat_dir == "S" { -v } else { v });
+                            let lon = lon.map(|v| if lon_dir == "W" { -v } else { v });
+                            events.push(relay_db::ArchivedEventRow {
+                                ts: now,
+                                domain: "fireball".into(),
+                                event_id: format!("jpl:{date_s}"),
+                                lat_deg: lat,
+                                lon_deg: lon,
+                                severity: energy,
+                                title: format!("Bolide Fireball ({date_s})"),
+                                meta: serde_json::json!({ "energy_e10j": energy }),
+                            });
+                        }
+                    }
+                }
+            }
+            drop(cache);
+            state.history_db.insert_events(&events).await;
+            state.history_db.refresh_stats().await;
+        }
+
+        cycle = cycle.wrapping_add(1);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
 }
 
 async fn handle_system_status(
@@ -7767,6 +8148,7 @@ mod tests {
             })),
             lightning: Arc::new(Mutex::new(VecDeque::new())),
             lightning_last_ok_unix: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            history_db: relay_db::HistoryDb::new(None),
         };
         let status = build_system_status_json(&state).await;
         let text = serde_json::to_string(&status).unwrap();

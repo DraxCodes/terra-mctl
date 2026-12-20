@@ -839,6 +839,17 @@ pub struct AppConfig {
     /// Optional free Argovis API key for expanded robotic ocean float windows
     #[serde(default)]
     pub argovis_api_key: Option<String>,
+    /// Optional free UK Rail Data Marketplace / National Rail Darwin API key (GB mainline rail)
+    pub uk_rail_api_key: Option<String>,
+    /// Optional free Space-Track.org credentials (authoritative reentry TIP & decay catalogs)
+    pub spacetrack_user: Option<String>,
+    pub spacetrack_pass: Option<String>,
+    /// Optional free Abuse.ch Auth-Key (ThreatFox & URLhaus live cyber threat feeds)
+    pub abusech_auth_key: Option<String>,
+    /// Optional free Japan ODPT transit developer token (Tokyo rail/subway/ferry)
+    pub japan_odpt_key: Option<String>,
+    /// Optional free France PRIM IDFM API key (Paris rail/metro/bus/tram)
+    pub france_prim_key: Option<String>,
     /// Optional local relay URL (e.g. http://127.0.0.1:8787) for browser/Wallpaper Engine CORS bypass
     #[serde(default)]
     pub relay_url: Option<String>,
@@ -916,6 +927,12 @@ impl Default for AppConfig {
             acled_api_key: None,
             acled_email: None,
             argovis_api_key: None,
+            uk_rail_api_key: None,
+            spacetrack_user: None,
+            spacetrack_pass: None,
+            abusech_auth_key: None,
+            japan_odpt_key: None,
+            france_prim_key: None,
             relay_url: None,
             screenshot_path: None,
             screenshot_width: 1920,
@@ -959,6 +976,12 @@ pub enum ApiKeyField {
     AcledKey,
     AcledEmail,
     Argovis,
+    UkRail,
+    SpaceTrackUser,
+    SpaceTrackPass,
+    AbuseCh,
+    JapanOdpt,
+    FrancePrim,
     RelayUrl,
 }
 
@@ -975,6 +998,12 @@ impl ApiKeyField {
             Self::AcledKey => "key_acled",
             Self::AcledEmail => "key_acled_email",
             Self::Argovis => "key_argovis",
+            Self::UkRail => "key_uk_rail",
+            Self::SpaceTrackUser => "key_spacetrack_user",
+            Self::SpaceTrackPass => "key_spacetrack_pass",
+            Self::AbuseCh => "key_abusech",
+            Self::JapanOdpt => "key_japan_odpt",
+            Self::FrancePrim => "key_france_prim",
             Self::RelayUrl => "key_relay_url",
         }
     }
@@ -1008,6 +1037,12 @@ impl AppConfig {
             ApiKeyField::AcledKey => &mut self.acled_api_key,
             ApiKeyField::AcledEmail => &mut self.acled_email,
             ApiKeyField::Argovis => &mut self.argovis_api_key,
+            ApiKeyField::UkRail => &mut self.uk_rail_api_key,
+            ApiKeyField::SpaceTrackUser => &mut self.spacetrack_user,
+            ApiKeyField::SpaceTrackPass => &mut self.spacetrack_pass,
+            ApiKeyField::AbuseCh => &mut self.abusech_auth_key,
+            ApiKeyField::JapanOdpt => &mut self.japan_odpt_key,
+            ApiKeyField::FrancePrim => &mut self.france_prim_key,
             ApiKeyField::RelayUrl => &mut self.relay_url,
         }
     }
@@ -1086,6 +1121,46 @@ pub const API_KEY_SPECS: &[ApiKeySpec] = &[
         is_paid: false,
         unlocks: "Expanded global robotic Argo ocean profiling float windows",
     },
+    ApiKeySpec {
+        id: "uk_rail",
+        label: "UK National Rail (RDM)",
+        signup_url: "https://raildata.org.uk/",
+        cost_badge: "FREE · GB Mainline",
+        is_paid: false,
+        unlocks: "Nationwide Great Britain InterCity & regional mainline train telemetry",
+    },
+    ApiKeySpec {
+        id: "spacetrack",
+        label: "Space-Track.org (TIP)",
+        signup_url: "https://www.space-track.org/auth/createAccount",
+        cost_badge: "FREE · Orbital Decay",
+        is_paid: false,
+        unlocks: "Authoritative USSPACECOM TIP orbital reentry windows & decay catalogs",
+    },
+    ApiKeySpec {
+        id: "abusech",
+        label: "Abuse.ch Cyber Auth",
+        signup_url: "https://auth.abuse.ch/",
+        cost_badge: "FREE · ThreatFox",
+        is_paid: false,
+        unlocks: "Live ThreatFox IOCs & URLhaus malicious infrastructure feeds",
+    },
+    ApiKeySpec {
+        id: "japan_odpt",
+        label: "Japan ODPT Transit",
+        signup_url: "https://developer.odpt.org/",
+        cost_badge: "FREE · Tokyo Rail",
+        is_paid: false,
+        unlocks: "Greater Tokyo live train, subway, bus & ferry positions",
+    },
+    ApiKeySpec {
+        id: "france_prim",
+        label: "France PRIM IDFM",
+        signup_url: "https://prim.iledefrance-mobilites.fr/",
+        cost_badge: "FREE · Paris Rail",
+        is_paid: false,
+        unlocks: "Paris & Île-de-France live RER, Metro, Transilien & tram feeds",
+    },
 ];
 
 /// Persisted subset of user configuration saved to disk across restarts.
@@ -1103,6 +1178,12 @@ struct PersistedConfig {
     acled_api_key: Option<String>,
     acled_email: Option<String>,
     argovis_api_key: Option<String>,
+    uk_rail_api_key: Option<String>,
+    spacetrack_user: Option<String>,
+    spacetrack_pass: Option<String>,
+    abusech_auth_key: Option<String>,
+    japan_odpt_key: Option<String>,
+    france_prim_key: Option<String>,
     relay_url: Option<String>,
     theme: Option<StyleTheme>,
     projection: Option<ProjectionMode>,
@@ -1219,6 +1300,12 @@ impl AppConfig {
         self.acled_api_key = clean(saved.acled_api_key);
         self.acled_email = clean(saved.acled_email);
         self.argovis_api_key = clean(saved.argovis_api_key);
+        self.uk_rail_api_key = clean(saved.uk_rail_api_key);
+        self.spacetrack_user = clean(saved.spacetrack_user);
+        self.spacetrack_pass = clean(saved.spacetrack_pass);
+        self.abusech_auth_key = clean(saved.abusech_auth_key);
+        self.japan_odpt_key = clean(saved.japan_odpt_key);
+        self.france_prim_key = clean(saved.france_prim_key);
         self.relay_url = clean(saved.relay_url);
         if let Some(t) = saved.theme {
             self.theme = t;
@@ -1286,6 +1373,12 @@ impl AppConfig {
             acled_api_key: clean(&self.acled_api_key),
             acled_email: clean(&self.acled_email),
             argovis_api_key: clean(&self.argovis_api_key),
+            uk_rail_api_key: clean(&self.uk_rail_api_key),
+            spacetrack_user: clean(&self.spacetrack_user),
+            spacetrack_pass: clean(&self.spacetrack_pass),
+            abusech_auth_key: clean(&self.abusech_auth_key),
+            japan_odpt_key: clean(&self.japan_odpt_key),
+            france_prim_key: clean(&self.france_prim_key),
             relay_url: clean(&self.relay_url),
             theme: Some(self.theme),
             projection: Some(self.projection),
