@@ -4,6 +4,8 @@
 //! - Dossier Modal (1060x780) & Article Reader Modal (880x760) allow deep investigation without
 //!   leaving TERRA-MCTL or embedding raw 3rd-party webpages, harmonized cleanly to active `HudPalette`.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use egui::{
     Align, Align2, Area, Button, Color32, Context, CornerRadius, FontId, Frame, Grid, Id, Key,
@@ -14,13 +16,13 @@ use crate::config::StyleTheme;
 use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::{LocationPrecision, NewsItem};
 use crate::feeds::global_intel::{PowerPlant, PowerPlantKind, RadiationSensor};
-use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::{SelectedTarget, TelemetryState};
 use crate::geo_data::GeoDataset;
 use crate::hud::{HudAction, HudPalette};
 use crate::wireframe::{
-    build_wireframe, classify_aircraft_wireframe, classify_power_plant_wireframe,
-    classify_ship_wireframe, draw_wireframe_viewport, WireframeKind, WireframeModel,
+    classify_aircraft_wireframe, classify_financial_hub_wireframe, classify_power_plant_wireframe,
+    classify_satellite_wireframe, classify_ship_wireframe_detailed, draw_wireframe_viewport,
+    get_wireframe, WireframeKind, WireframeModel,
 };
 
 /// Real-world nuclear architecture metadata used for both the expanded inspector and the Technical Dossier.
@@ -100,11 +102,11 @@ pub fn nuclear_reactor_tech_profile(plant: &PowerPlant) -> ReactorTechProfile {
     }
 }
 
-/// Resolves the best real-world 3D CAD wireframe for any selected target (News returns None so editorial leads).
+/// Resolves the best cached high-fidelity 3D CAD wireframe for any selected target (News returns None so editorial leads).
 pub fn resolve_target_wireframe(
     sel: &SelectedTarget,
     telemetry: &TelemetryState,
-) -> Option<WireframeModel> {
+) -> Option<Arc<WireframeModel>> {
     match sel {
         SelectedTarget::Aircraft(icao) => {
             let ac = telemetry.aircraft.iter().find(|a| &a.icao24 == icao)?;
@@ -114,7 +116,7 @@ pub fn resolve_target_wireframe(
                 .map(|e| e.icao_type.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(ac.aircraft_type.as_str());
-            Some(build_wireframe(classify_aircraft_wireframe(
+            Some(get_wireframe(classify_aircraft_wireframe(
                 type_code,
                 &ac.emitter_category,
                 ac.is_military,
@@ -122,42 +124,61 @@ pub fn resolve_target_wireframe(
         }
         SelectedTarget::PowerPlant(id) => {
             let p = telemetry.power_plants.iter().find(|p| &p.id == id)?;
-            Some(build_wireframe(classify_power_plant_wireframe(p)))
+            Some(get_wireframe(classify_power_plant_wireframe(p)))
         }
         SelectedTarget::Ship(mmsi) => {
             let s = telemetry.ships.get(mmsi)?;
             let type_hint = match s.ship_type {
                 80..=89 => "tanker",
                 70..=79 => "cargo container",
+                60..=69 => "passenger cruise",
+                52 | 31 | 32 => "tug",
+                36 | 37 => "yacht",
                 30 => "fishing trawler",
                 35 => "navy military",
                 _ => "vessel",
             };
-            Some(build_wireframe(classify_ship_wireframe(
+            Some(get_wireframe(classify_ship_wireframe_detailed(
                 s.category,
+                s.ship_type,
                 type_hint,
                 &s.name,
             )))
         }
-        SelectedTarget::Datacenter(_) | SelectedTarget::Station(_) => {
-            Some(build_wireframe(WireframeKind::DatacenterCampus))
-        }
+        SelectedTarget::Datacenter(_) => Some(get_wireframe(WireframeKind::DatacenterCampus)),
+        SelectedTarget::Station(_) => Some(get_wireframe(WireframeKind::CableLandingStation)),
         SelectedTarget::WeatherStation(_) | SelectedTarget::WeatherPoint => {
-            Some(build_wireframe(WireframeKind::WeatherStationAwos))
+            Some(get_wireframe(WireframeKind::WeatherStationAwos))
         }
         SelectedTarget::Satellite(id) => {
-            if *id == ISS_NORAD_ID {
-                Some(build_wireframe(WireframeKind::SpaceIss))
+            if let Some(sat) = telemetry.satellites.iter().find(|s| s.norad_id == *id) {
+                Some(get_wireframe(classify_satellite_wireframe(
+                    sat.norad_id,
+                    &sat.name,
+                    sat.category,
+                )))
             } else {
-                Some(build_wireframe(WireframeKind::SpaceSatellite))
+                Some(get_wireframe(WireframeKind::SpaceSatellite))
             }
+        }
+        SelectedTarget::OrbitalLaunch(_) => Some(get_wireframe(WireframeKind::SpaceLaunchRocket)),
+        SelectedTarget::DsnDish(_) => Some(get_wireframe(WireframeKind::DsnRadioDish)),
+        SelectedTarget::Buoy(_) => Some(get_wireframe(WireframeKind::OceanWeatherBuoy)),
+        SelectedTarget::ArgoFloat(_) | SelectedTarget::Glider(_) => {
+            Some(get_wireframe(WireframeKind::OceanArgoFloat))
         }
         SelectedTarget::NearEarthObject(id) => {
             let hash: u8 = id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
-            Some(build_wireframe(WireframeKind::AsteroidNeo(hash % 3)))
+            Some(get_wireframe(WireframeKind::AsteroidNeo(hash % 3)))
         }
-        SelectedTarget::RadiationSensor(_) => Some(build_wireframe(WireframeKind::RadiationSensor)),
-        SelectedTarget::FinancialHub(_) => Some(build_wireframe(WireframeKind::FinancialHub)),
+        SelectedTarget::RadiationSensor(_) => Some(get_wireframe(WireframeKind::RadiationSensor)),
+        SelectedTarget::FinancialHub(id) => {
+            if let Some(h) = telemetry.financial_hubs.iter().find(|h| &h.id == id) {
+                Some(get_wireframe(classify_financial_hub_wireframe(&h.name, &h.city)))
+            } else {
+                Some(get_wireframe(WireframeKind::FinancialHub))
+            }
+        }
         // Editorial news leads with full headline + summary instead of a generic wireframe
         SelectedTarget::NewsItem(_) => None,
         _ => None,
@@ -799,8 +820,8 @@ fn draw_engineering_dossier_body(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0_f32;
 
-            // Upper 55/45 Two-Column Technical Split: Large Interactive 3D CAD Wireframe + Key Specifications
-            let left_w = (modal_w * 0.53).clamp(300.0, 560.0);
+            // Upper 56/44 Two-Column Technical Split: Large Interactive 3D CAD Wireframe + Key Specifications
+            let left_w = (modal_w * 0.56).clamp(340.0, 610.0);
             let right_w = (modal_w - left_w - 22.0).max(220.0);
             ui.horizontal_top(|ui| {
                 if let Some(model) = &wf_model {
@@ -813,7 +834,7 @@ fn draw_engineering_dossier_body(
                             pal,
                             theme,
                             telemetry.elapsed_sec,
-                            Vec2::new(left_w, 275.0_f32),
+                            Vec2::new(left_w, 365.0_f32),
                             true,
                         );
                     });

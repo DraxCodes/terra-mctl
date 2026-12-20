@@ -3922,7 +3922,7 @@ fn draw_right_target_inspector(
                                 pal,
                                 theme,
                                 telemetry.elapsed_sec,
-                                Vec2::new(324.0_f32, 170.0_f32),
+                                Vec2::new(324.0_f32, 218.0_f32),
                                 false,
                             );
                         }

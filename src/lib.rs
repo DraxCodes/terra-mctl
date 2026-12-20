@@ -1632,6 +1632,11 @@ pub fn render_headless_screenshot(
                         tele.selected = Some(SelectedTarget::Ship(s.mmsi.clone()));
                     }
                 }
+                "iss" | "station" => {
+                    tele.selected = Some(SelectedTarget::Satellite(
+                        crate::feeds::satellites::ISS_NORAD_ID,
+                    ));
+                }
                 "news" | "article" => {
                     if let Some(nid) = tele.news_items.first().map(|n| n.id.clone()) {
                         tele.selected = Some(SelectedTarget::NewsItem(nid.clone()));
@@ -1640,7 +1645,9 @@ pub fn render_headless_screenshot(
                 }
                 _ => {}
             }
-            tele.dossier_open = config.screenshot_open_dossier;
+        }
+        if config.screenshot_open_dossier {
+            tele.dossier_open = true;
         }
         drop(tele);
         if let Some(nid) = headless_news_fetch {

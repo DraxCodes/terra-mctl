@@ -1,0 +1,1140 @@
+//! High-Fidelity Procedural 3D CAD Wireframe Engine & Real-World Dimensioned Model Library (62+ Models).
+//! Renders crisp orthographic aerospace/naval/architectural blueprints directly via `egui::Painter`:
+//! - Aspect-aware bounding-box framing (large, crisp scale with zero turntable zoom jitter)
+//! - Interactive drag-to-orbit, scroll-wheel zoom (0.65×–2.5×), double-click reset & camera presets
+//! - Major + minor engineering drafting grid, corner alignment reticles, XYZ triad & physical scale bar
+//! - Static geometry cache (`get_wireframe`) for 0 ms per-frame overhead across all 62+ models
+//! - Coverage: NASA-baseline ISS, Tiangong, Hubble, Starlink, GNSS, Launch Rocket, 70m DSN Dish, NEOs,
+//!   24 aircraft, 12 ships, 5 nuclear architectures, 5 mega power stations, datacenters, CLS, exchanges,
+//!   skyscrapers, AWOS, radiation sensors, NOAA ocean buoys & Argo profiling floats!
+
+mod aircraft;
+mod buildings;
+mod mesh;
+mod ships;
+mod space;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Id, Pos2, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
+use glam::Vec3;
+
+use crate::config::StyleTheme;
+use crate::feeds::global_intel::{PowerPlant, PowerPlantKind};
+use crate::feeds::satellites::{SatelliteCategory, HUBBLE_NORAD_ID, ISS_NORAD_ID, TIANGONG_NORAD_ID};
+use crate::feeds::ships::ShipCategory;
+use crate::hud::HudPalette;
+
+use self::mesh::MeshBuilder;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EdgeKind {
+    /// Primary outer silhouette / heavy contour edge
+    Silhouette,
+    /// Structural frame / rib / bulkhead edge
+    Structural,
+    /// Secondary fine detail (windows, louvers, panels, truss bracing, airfoil ribs)
+    Detail,
+    /// Active / highlighted engineering cue (solar arrays, radar faces, rotors, cockpit glazing)
+    Accent,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WireEdge {
+    pub a: usize,
+    pub b: usize,
+    pub kind: EdgeKind,
+    /// Optional outward surface normal used for front/back hidden-line dimming
+    pub normal: Option<[f32; 3]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WireframeModel {
+    pub designation: String,
+    pub subtitle: String,
+    pub dimensioned: bool,
+    /// Real-world characteristic span/length corresponding to normalized model span (meters)
+    pub scale_meters: f32,
+    pub verts: Vec<[f32; 3]>,
+    pub edges: Vec<WireEdge>,
+    /// Precomputed 3D bounding-box center & half-extents for rock-solid aspect-aware framing!
+    pub bounds_center: [f32; 3],
+    pub bounds_half: [f32; 3],
+    /// Optional animated spin group indices (e.g. helicopter rotors, wind turbine blades, AWACS rotodome)
+    pub spin_axis: Option<(Vec3, Vec3)>,
+    pub spin_vert_start: usize,
+    pub spin_speed_rad: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WireframeKind {
+    // Aircraft (24 real-world airframes)
+    Boeing737,
+    AirbusA320,
+    Boeing747,
+    Boeing757,
+    Boeing777,
+    Boeing787,
+    AirbusA330,
+    AirbusA350,
+    AirbusA380,
+    RegionalJet,
+    BusinessJet,
+    TurbopropRegional,
+    GeneralAviationProp,
+    FighterF35,
+    FighterF16,
+    FighterF15,
+    FighterTyphoon,
+    MilitaryAwacs,
+    MilitaryBomberB2,
+    MilitaryUavReaper,
+    MilitaryTransportC17,
+    MilitaryTransportC130,
+    HeliUtility,
+    HeliChinook,
+    // Nuclear Reactors (5 distinct architectures)
+    NuclearPwr,
+    NuclearBwr,
+    NuclearCandu,
+    NuclearVver,
+    NuclearFloatingBarge,
+    // Mega Power (5)
+    HydroDam,
+    OffshoreWindTurbine,
+    SolarPowerTower,
+    LngTerminal,
+    CoalGasPowerPlant,
+    // Ships & Maritime (12)
+    ShipContainer,
+    ShipOilTanker,
+    ShipLngMoss,
+    ShipBulkCarrier,
+    ShipCruiseLiner,
+    ShipRoRoFerry,
+    ShipTugboat,
+    ShipYacht,
+    ShipNavalFrigate,
+    ShipAircraftCarrier,
+    ShipSubmarine,
+    ShipFishingTrawler,
+    // Buildings, Infrastructure & Science (8)
+    DatacenterCampus,
+    CableLandingStation,
+    FinancialHub,
+    SkyscraperTower,
+    WeatherStationAwos,
+    RadiationSensor,
+    OceanWeatherBuoy,
+    OceanArgoFloat,
+    // Space, Orbital Stations, Launchers, DSN & NEOs (9)
+    SpaceIss,
+    SpaceTiangong,
+    SpaceHubble,
+    SpaceStarlink,
+    SpaceGnss,
+    SpaceSatellite,
+    SpaceLaunchRocket,
+    DsnRadioDish,
+    AsteroidNeo(u8),
+}
+
+/// Interactive per-viewport orbit & zoom state persisted in egui temporary memory.
+#[derive(Debug, Clone, Copy)]
+pub struct WireframeViewState {
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    pub zoom: f32,
+    pub auto_spin: bool,
+}
+
+impl Default for WireframeViewState {
+    fn default() -> Self {
+        Self {
+            azimuth_deg: 34.0,
+            elevation_deg: 20.0,
+            zoom: 1.0,
+            auto_spin: true,
+        }
+    }
+}
+
+// ============================================================================
+// REAL-WORLD TARGET -> WIREFRAME CLASSIFIERS
+// ============================================================================
+
+/// Matches an ICAO aircraft type code + emitter category + military flag to the best of 24 real-world airframes.
+pub fn classify_aircraft_wireframe(
+    aircraft_type: &str,
+    emitter_category: &str,
+    is_military: bool,
+) -> WireframeKind {
+    let t = aircraft_type.trim().to_ascii_uppercase();
+    // Airliners
+    if t.starts_with("B73") || t == "B38M" || t == "B39M" || t == "B37M" || t == "B3XM" || t == "P8" {
+        return WireframeKind::Boeing737;
+    }
+    if t.starts_with("A31") || t.starts_with("A32") || t == "A20N" || t == "A21N" || t == "A19N" {
+        return WireframeKind::AirbusA320;
+    }
+    if t.starts_with("B74") {
+        return WireframeKind::Boeing747;
+    }
+    if t.starts_with("B75") || t.starts_with("B76") || t == "KC46" {
+        return WireframeKind::Boeing757;
+    }
+    if t.starts_with("B77") {
+        return WireframeKind::Boeing777;
+    }
+    if t.starts_with("B78") {
+        return WireframeKind::Boeing787;
+    }
+    if t.starts_with("A33") || t.starts_with("A34") || t == "A339" || t == "A338" {
+        return WireframeKind::AirbusA330;
+    }
+    if t.starts_with("A35") {
+        return WireframeKind::AirbusA350;
+    }
+    if t.starts_with("A38") {
+        return WireframeKind::AirbusA380;
+    }
+    if t.starts_with("E17")
+        || t.starts_with("E19")
+        || t == "E75L"
+        || t == "E75S"
+        || t == "E290"
+        || t == "E295"
+        || t.starts_with("BCS")
+        || t.starts_with("A22")
+        || t.starts_with("CRJ")
+        || t.starts_with("E145")
+        || t.starts_with("E135")
+        || t.starts_with("MD8")
+        || t.starts_with("B71")
+    {
+        return WireframeKind::RegionalJet;
+    }
+    // Business Jets
+    if t.starts_with("GLF")
+        || t.starts_with("G65")
+        || t.starts_with("G55")
+        || t.starts_with("G28")
+        || t.starts_with("GLEX")
+        || t.starts_with("GL5")
+        || t.starts_with("GL7")
+        || t.starts_with("CL3")
+        || t.starts_with("CL6")
+        || t.starts_with("C56")
+        || t.starts_with("C68")
+        || t.starts_with("C70")
+        || t.starts_with("C52")
+        || t.starts_with("C51")
+        || t.starts_with("FA7")
+        || t.starts_with("FA8")
+        || t.starts_with("F2TH")
+        || t.starts_with("F900")
+        || t.starts_with("LJ")
+        || t.starts_with("E55P")
+        || t.starts_with("E50P")
+        || t.starts_with("H25")
+        || t.starts_with("PC24")
+        || t.starts_with("HDJT")
+    {
+        return WireframeKind::BusinessJet;
+    }
+    // Turboprops & General Aviation
+    if t.starts_with("AT7")
+        || t.starts_with("AT4")
+        || t.starts_with("DH8")
+        || t.starts_with("DHC")
+        || t.starts_with("SF34")
+        || t.starts_with("BE20")
+        || t.starts_with("B350")
+        || t.starts_with("JS41")
+        || t.starts_with("SB20")
+    {
+        return WireframeKind::TurbopropRegional;
+    }
+    if t.starts_with("C172")
+        || t.starts_with("C182")
+        || t.starts_with("C152")
+        || t.starts_with("C208")
+        || t.starts_with("PA28")
+        || t.starts_with("PA46")
+        || t.starts_with("SR2")
+        || t.starts_with("DA4")
+        || t.starts_with("DA6")
+        || t.starts_with("PC12")
+        || t.starts_with("TBM")
+        || t.starts_with("BE36")
+    {
+        return WireframeKind::GeneralAviationProp;
+    }
+    // Rotorcraft
+    if t.starts_with("H47") || t.starts_with("CH47") {
+        return WireframeKind::HeliChinook;
+    }
+    if t.starts_with("H60")
+        || t.starts_with("S70")
+        || t.starts_with("S92")
+        || t.starts_with("EC35")
+        || t.starts_with("EC45")
+        || t.starts_with("H145")
+        || t.starts_with("H135")
+        || t.starts_with("A139")
+        || t.starts_with("A169")
+        || t.starts_with("A189")
+        || t.starts_with("AS32")
+        || t.starts_with("NH90")
+        || t.starts_with("R44")
+        || t.starts_with("R66")
+        || t.starts_with("B06")
+        || t.starts_with("B407")
+        || t.starts_with("B412")
+        || t.starts_with("AH64")
+        || emitter_category.eq_ignore_ascii_case("A7")
+    {
+        return WireframeKind::HeliUtility;
+    }
+    // Specialized Military: AWACS, Stealth Bomber, UAV, Fighters, Transports
+    if t.starts_with("E3") || t == "E737" || t == "E767" || t == "E2" || t == "A50" {
+        return WireframeKind::MilitaryAwacs;
+    }
+    if t.starts_with("B2") || t == "B21" {
+        return WireframeKind::MilitaryBomberB2;
+    }
+    if t.starts_with("Q4") || t.starts_with("Q9") || t == "RQ4" || t == "MQ9" || t == "MQ1" || t == "TB2" || t == "UAV" {
+        return WireframeKind::MilitaryUavReaper;
+    }
+    if t.starts_with("F35") || t.starts_with("F22") || t == "J20" || t == "SU57" {
+        return WireframeKind::FighterF35;
+    }
+    if t.starts_with("F15") || t.starts_with("F18") || t.starts_with("FA18") || t.starts_with("SU27") || t.starts_with("SU30") || t.starts_with("SU35") || t.starts_with("MIG29") {
+        return WireframeKind::FighterF15;
+    }
+    if t.starts_with("EUFI") || t.starts_with("RFAL") || t.starts_with("SB39") || t.starts_with("GRIP") || t == "MIR2" {
+        return WireframeKind::FighterTyphoon;
+    }
+    if t.starts_with("F16") || t.starts_with("HAWK") || t.starts_with("T38") || t.starts_with("L159") {
+        return WireframeKind::FighterF16;
+    }
+    if t.starts_with("C17") || t.starts_with("A400") || t.starts_with("K35") || t.starts_with("KC") || t.starts_with("IL76") || t.starts_with("C5") {
+        return WireframeKind::MilitaryTransportC17;
+    }
+    if t.starts_with("C130") || t.starts_with("C30J") || t.starts_with("P3") || t.starts_with("CN35") || t.starts_with("C295") {
+        return WireframeKind::MilitaryTransportC130;
+    }
+    if is_military {
+        if emitter_category.eq_ignore_ascii_case("A5") || emitter_category.eq_ignore_ascii_case("A4") {
+            WireframeKind::MilitaryTransportC17
+        } else {
+            WireframeKind::FighterF35
+        }
+    } else if emitter_category.eq_ignore_ascii_case("A5") {
+        WireframeKind::Boeing777
+    } else if emitter_category.eq_ignore_ascii_case("A2") {
+        WireframeKind::BusinessJet
+    } else if emitter_category.eq_ignore_ascii_case("A1") {
+        WireframeKind::GeneralAviationProp
+    } else {
+        WireframeKind::Boeing737
+    }
+}
+
+/// Matches a nuclear reactor or mega power station to its real-world architectural wireframe.
+pub fn classify_power_plant_wireframe(plant: &PowerPlant) -> WireframeKind {
+    match plant.kind {
+        PowerPlantKind::Nuclear => {
+            let n = plant.name.to_ascii_lowercase();
+            let c = plant.country.to_ascii_lowercase();
+            if n.contains("lomonosov") || n.contains("floating") {
+                WireframeKind::NuclearFloatingBarge
+            } else if n.contains("bruce")
+                || n.contains("darlington")
+                || n.contains("pickering")
+                || n.contains("cernavoda")
+                || n.contains("point lepreau")
+                || c == "canada"
+            {
+                WireframeKind::NuclearCandu
+            } else if n.contains("kashiwazaki")
+                || n.contains("fukushima")
+                || n.contains("hamaoka")
+                || n.contains("forsmark")
+                || n.contains("oskarshamn")
+                || n.contains("leibstadt")
+                || n.contains("peach bottom")
+                || n.contains("browns ferry")
+                || n.contains("laguna verde")
+                || n.contains("cofrentes")
+            {
+                WireframeKind::NuclearBwr
+            } else if n.contains("zaporizhzhia")
+                || n.contains("novovoronezh")
+                || n.contains("leningrad")
+                || n.contains("kursk")
+                || n.contains("kalinin")
+                || n.contains("balakovo")
+                || n.contains("rostov")
+                || n.contains("kola")
+                || n.contains("akkuyu")
+                || n.contains("el dabaa")
+                || n.contains("paks")
+                || n.contains("temelin")
+                || n.contains("dukovany")
+                || n.contains("mochovce")
+                || n.contains("kozloduy")
+                || n.contains("rivne")
+                || n.contains("kudankulam")
+                || n.contains("tianwan")
+                || n.contains("bushehr")
+                || n.contains("rooppur")
+            {
+                WireframeKind::NuclearVver
+            } else {
+                WireframeKind::NuclearPwr
+            }
+        }
+        PowerPlantKind::Hydro => WireframeKind::HydroDam,
+        PowerPlantKind::Wind => WireframeKind::OffshoreWindTurbine,
+        PowerPlantKind::Solar => WireframeKind::SolarPowerTower,
+        PowerPlantKind::LngOilGas => {
+            let n = plant.name.to_ascii_lowercase();
+            if n.contains("coal") || n.contains("ccgt") || n.contains("power") || n.contains("station") {
+                WireframeKind::CoalGasPowerPlant
+            } else {
+                WireframeKind::LngTerminal
+            }
+        }
+    }
+}
+
+/// Matches an AIS ship category, AIS numeric type code, and vessel name to the best of 12 vessel wireframes!
+pub fn classify_ship_wireframe_detailed(
+    category: ShipCategory,
+    ais_type: u8,
+    ship_type_name: &str,
+    name: &str,
+) -> WireframeKind {
+    let s = format!("{} {}", ship_type_name, name).to_ascii_lowercase();
+    if s.contains("carrier") && (s.contains("uss ") || s.contains("hms queen") || s.contains("charles de gaulle") || s.contains("aircraft")) {
+        return WireframeKind::ShipAircraftCarrier;
+    }
+    if s.contains("submar") || s.contains("ssn") || s.contains("ssbn") {
+        return WireframeKind::ShipSubmarine;
+    }
+    if category == ShipCategory::Military
+        || ais_type == 35
+        || s.contains("navy")
+        || s.contains("warship")
+        || s.contains("frigate")
+        || s.contains("destroyer")
+        || s.contains("corvette")
+        || s.contains("patrol")
+        || s.contains("coast guard")
+    {
+        return WireframeKind::ShipNavalFrigate;
+    }
+    if category == ShipCategory::Fishing || ais_type == 30 || s.contains("trawl") || s.contains("fish") {
+        return WireframeKind::ShipFishingTrawler;
+    }
+    if ais_type == 52 || ais_type == 31 || ais_type == 32 || s.contains("tug") || s.contains("svitzer") || s.contains("boluda") || s.contains("ahts") {
+        return WireframeKind::ShipTugboat;
+    }
+    if ais_type == 36 || ais_type == 37 || s.contains("yacht") || s.contains("s/y") || s.contains("m/y") {
+        return WireframeKind::ShipYacht;
+    }
+    if (60..=69).contains(&ais_type) || s.contains("cruise") || s.contains("ferry") || s.contains("stena") || s.contains("dfds") || s.contains("p&o") || s.contains("viking") || s.contains("carnival") || s.contains("msc ") && s.contains("seaside") {
+        if s.contains("ferry") || s.contains("stena") || s.contains("dfds") || s.contains("p&o") || s.contains("ro-ro") || s.contains("roro") || s.contains("highway") || s.contains("leader") {
+            return WireframeKind::ShipRoRoFerry;
+        }
+        return WireframeKind::ShipCruiseLiner;
+    }
+    if s.contains("lng") || s.contains("gas") || s.contains("methane") || s.contains("lpg") {
+        return WireframeKind::ShipLngMoss;
+    }
+    if (80..=89).contains(&ais_type) || s.contains("tanker") || s.contains("oil") || s.contains("chemical") || s.contains("crude") {
+        return WireframeKind::ShipOilTanker;
+    }
+    if s.contains("bulk") || s.contains("ore ") || s.contains("star ") || s.contains("spirit") || s.contains("grain") {
+        return WireframeKind::ShipBulkCarrier;
+    }
+    if s.contains("auto") || s.contains("car ") || s.contains("vehicle") || s.contains("roro") || s.contains("hoegh") || s.contains("wallenius") {
+        return WireframeKind::ShipRoRoFerry;
+    }
+    WireframeKind::ShipContainer
+}
+
+/// Backwards-compatible ship classifier helper.
+pub fn classify_ship_wireframe(category: ShipCategory, ship_type_name: &str, name: &str) -> WireframeKind {
+    classify_ship_wireframe_detailed(category, 0, ship_type_name, name)
+}
+
+/// Matches a tracked satellite NORAD ID, name & category to the best spacecraft wireframe.
+pub fn classify_satellite_wireframe(norad_id: u64, name: &str, category: SatelliteCategory) -> WireframeKind {
+    if norad_id == ISS_NORAD_ID || name.to_ascii_uppercase().contains("ISS (ZARYA)") {
+        return WireframeKind::SpaceIss;
+    }
+    if norad_id == TIANGONG_NORAD_ID || name.to_ascii_uppercase().contains("TIANGONG") || name.to_ascii_uppercase().contains("CSS") {
+        return WireframeKind::SpaceTiangong;
+    }
+    if norad_id == HUBBLE_NORAD_ID || name.to_ascii_uppercase().contains("HST") || name.to_ascii_uppercase().contains("HUBBLE") {
+        return WireframeKind::SpaceHubble;
+    }
+    let up = name.to_ascii_uppercase();
+    if up.contains("STARLINK") || up.contains("ONEWEB") || up.contains("KUIPER") {
+        return WireframeKind::SpaceStarlink;
+    }
+    if category == SatelliteCategory::NavigationGps
+        || up.contains("GPS")
+        || up.contains("NAVSTAR")
+        || up.contains("GALILEO")
+        || up.contains("GLONASS")
+        || up.contains("BEIDOU")
+    {
+        return WireframeKind::SpaceGnss;
+    }
+    WireframeKind::SpaceSatellite
+}
+
+/// Distinguishes classical exchange/central-bank temples from modern supertall financial towers.
+pub fn classify_financial_hub_wireframe(name: &str, city: &str) -> WireframeKind {
+    let s = format!("{name} {city}").to_ascii_lowercase();
+    if s.contains("tokyo")
+        || s.contains("shanghai")
+        || s.contains("shenzhen")
+        || s.contains("hong kong")
+        || s.contains("singapore")
+        || s.contains("dubai")
+        || s.contains("toronto")
+        || s.contains("sydney")
+        || s.contains("seoul")
+        || s.contains("nasdaq")
+        || s.contains("frankfurt")
+    {
+        WireframeKind::SkyscraperTower
+    } else {
+        WireframeKind::FinancialHub
+    }
+}
+
+// ============================================================================
+// CACHED WIREFRAME MODEL BUILDER (ZERO PER-FRAME ALLOCATION!)
+// ============================================================================
+
+/// Returns a cached `Arc<WireframeModel>` for `kind` (built once on first request, reused forever!).
+pub fn get_wireframe(kind: WireframeKind) -> Arc<WireframeModel> {
+    static CACHE: OnceLock<Mutex<HashMap<WireframeKind, Arc<WireframeModel>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(64)));
+    if let Ok(g) = map.lock() {
+        if let Some(existing) = g.get(&kind) {
+            return Arc::clone(existing);
+        }
+    }
+    let built = Arc::new(build_wireframe(kind));
+    if let Ok(mut g) = map.lock() {
+        g.insert(kind, Arc::clone(&built));
+    }
+    built
+}
+
+pub fn build_wireframe(kind: WireframeKind) -> WireframeModel {
+    let mut b = MeshBuilder::new();
+    let mut spin_axis: Option<(Vec3, Vec3)> = None;
+    let mut spin_vert_start = usize::MAX;
+    let mut spin_speed_rad = 0.0_f32;
+
+    let (designation, subtitle, dimensioned, scale_meters) =
+        if let Some((d, s, dim, sc, sp)) = aircraft::build_aircraft_model(kind, &mut b) {
+            if let Some(sp) = sp {
+                spin_axis = Some(sp.axis);
+                spin_vert_start = sp.vert_start;
+                spin_speed_rad = sp.speed_rad;
+            }
+            (d, s, dim, sc)
+        } else if let Some((d, s, dim, sc)) = ships::build_ship_model(kind, &mut b) {
+            (d, s, dim, sc)
+        } else if let Some((d, s, dim, sc)) = space::build_space_model(kind, &mut b) {
+            (d, s, dim, sc)
+        } else if let Some((d, s, dim, sc, sp)) = buildings::build_building_model(kind, &mut b) {
+            if let Some(sp) = sp {
+                spin_axis = Some(sp.axis);
+                spin_vert_start = sp.vert_start;
+                spin_speed_rad = sp.speed_rad;
+            }
+            (d, s, dim, sc)
+        } else {
+            ("UNKNOWN", "GENERIC MODEL", false, 10.0)
+        };
+
+    // Precompute exact 3D bounding box center & half-extents for optimal aspect-aware CAD framing
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for v in &b.verts {
+        for k in 0..3 {
+            mn[k] = mn[k].min(v[k]);
+            mx[k] = mx[k].max(v[k]);
+        }
+    }
+    let bounds_center = if mn[0].is_finite() {
+        [
+            (mn[0] + mx[0]) * 0.5,
+            (mn[1] + mx[1]) * 0.5,
+            (mn[2] + mx[2]) * 0.5,
+        ]
+    } else {
+        [0.0; 3]
+    };
+    let bounds_half = if mn[0].is_finite() {
+        [
+            ((mx[0] - mn[0]) * 0.5).max(0.05),
+            ((mx[1] - mn[1]) * 0.5).max(0.05),
+            ((mx[2] - mn[2]) * 0.5).max(0.05),
+        ]
+    } else {
+        [0.5; 3]
+    };
+
+    WireframeModel {
+        designation: designation.to_string(),
+        subtitle: subtitle.to_string(),
+        dimensioned,
+        scale_meters,
+        verts: b.verts,
+        edges: b.edges,
+        bounds_center,
+        bounds_half,
+        spin_axis,
+        spin_vert_start,
+        spin_speed_rad,
+    }
+}
+
+// ============================================================================
+// HIGH-FIDELITY ORTHOGRAPHIC 3D CAD WIREFRAME VIEWPORT RENDERER
+// ============================================================================
+
+/// Renders an interactive, theme-harmonized 3D orthographic CAD wireframe viewport directly into `egui`.
+/// Supports drag-to-orbit, scroll-wheel zoom (`0.65×–2.5×`), double-click reset, gentle 4°/s auto-spin,
+/// aspect-aware full-viewport scaling, and optional `[ISO] [PLAN] [SIDE] [FRONT] [ZOOM] [RESET]` controls.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_wireframe_viewport(
+    ui: &mut Ui,
+    id_salt: &str,
+    model: &WireframeModel,
+    pal: &HudPalette,
+    theme: StyleTheme,
+    elapsed_sec: f32,
+    size: Vec2,
+    show_view_buttons: bool,
+) -> Response {
+    let state_id = Id::new("terra_wf_state").with(id_salt);
+    let mut view = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<WireframeViewState>(state_id).unwrap_or_default());
+
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    if response.dragged() {
+        let delta = response.drag_delta();
+        view.azimuth_deg = (view.azimuth_deg + delta.x * 0.65).rem_euclid(360.0);
+        view.elevation_deg = (view.elevation_deg + delta.y * 0.55).clamp(-85.0, 85.0);
+        view.auto_spin = false;
+    }
+    if response.hovered() {
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let factor = (1.0 + scroll * 0.0022).clamp(0.85, 1.18);
+            view.zoom = (view.zoom * factor).clamp(0.65, 2.50);
+        }
+    }
+    if response.double_clicked() {
+        view = WireframeViewState::default();
+    }
+
+    let az_deg = if view.auto_spin {
+        (view.azimuth_deg + elapsed_sec * 4.5).rem_euclid(360.0)
+    } else {
+        view.azimuth_deg
+    };
+    let el_deg = view.elevation_deg;
+
+    let painter = ui.painter_at(rect);
+
+    // 1. Recessed aerospace drafting background + major & minor blueprint grid
+    painter.rect_filled(rect, CornerRadius::same(2), pal.bg_deep);
+    let (minor_a, major_a) = match theme {
+        StyleTheme::CrispModern => (14u8, 30u8),
+        StyleTheme::MctlAmber => (12u8, 26u8),
+        StyleTheme::Matrix => (11u8, 24u8),
+        _ => (15u8, 32u8),
+    };
+    let minor_col = Color32::from_rgba_unmultiplied(pal.border_dim.r(), pal.border_dim.g(), pal.border_dim.b(), minor_a);
+    let major_col = Color32::from_rgba_unmultiplied(pal.border_dim.r(), pal.border_dim.g(), pal.border_dim.b(), major_a);
+
+    let step = 16.0_f32;
+    let mut idx_x = 1usize;
+    let mut gx = rect.left() + step;
+    while gx < rect.right() {
+        let is_maj = idx_x % 4 == 0;
+        painter.line_segment(
+            [Pos2::new(gx, rect.top()), Pos2::new(gx, rect.bottom())],
+            Stroke::new(if is_maj { 0.8_f32 } else { 0.45_f32 }, if is_maj { major_col } else { minor_col }),
+        );
+        gx += step;
+        idx_x += 1;
+    }
+    let mut idx_y = 1usize;
+    let mut gy = rect.top() + step;
+    while gy < rect.bottom() {
+        let is_maj = idx_y % 4 == 0;
+        painter.line_segment(
+            [Pos2::new(rect.left(), gy), Pos2::new(rect.right(), gy)],
+            Stroke::new(if is_maj { 0.8_f32 } else { 0.45_f32 }, if is_maj { major_col } else { minor_col }),
+        );
+        gy += step;
+        idx_y += 1;
+    }
+
+    // Subtle corner alignment ticks inside the CAD drafting frame
+    let tick_col = Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 110);
+    let tl = 6.0_f32;
+    for (cx, cy, dx, dy) in [
+        (rect.left() + 3.0, rect.top() + 3.0, 1.0_f32, 1.0_f32),
+        (rect.right() - 3.0, rect.top() + 3.0, -1.0_f32, 1.0_f32),
+        (rect.left() + 3.0, rect.bottom() - 3.0, 1.0_f32, -1.0_f32),
+        (rect.right() - 3.0, rect.bottom() - 3.0, -1.0_f32, -1.0_f32),
+    ] {
+        painter.line_segment([Pos2::new(cx, cy), Pos2::new(cx + dx * tl, cy)], Stroke::new(1.0_f32, tick_col));
+        painter.line_segment([Pos2::new(cx, cy), Pos2::new(cx, cy + dy * tl)], Stroke::new(1.0_f32, tick_col));
+    }
+
+    // 2. Orthographic 3D projection with aspect-aware bounding-box framing (1.5–2.0× bigger & ZERO auto-spin jitter!)
+    let az = az_deg.to_radians();
+    let el = el_deg.to_radians();
+    let (sa, ca) = az.sin_cos();
+    let (se, ce) = el.sin_cos();
+    let bc = Vec3::from_array(model.bounds_center);
+
+    let rot = |p: Vec3| -> Vec3 {
+        let x1 = p.x * ca - p.z * sa;
+        let z1 = p.x * sa + p.z * ca;
+        let y2 = p.y * ce - z1 * se;
+        let z2 = p.y * se + z1 * ce;
+        Vec3::new(x1, y2, z2)
+    };
+
+    // Transform vertices centered on model's true geometric center (including live rotor/rotodome spin!)
+    let mut rotated: Vec<Vec3> = Vec::with_capacity(model.verts.len());
+    let mut max_r = 0.25_f32;
+    let spin_angle = elapsed_sec * model.spin_speed_rad;
+    for (idx, v) in model.verts.iter().enumerate() {
+        let mut p = Vec3::from_array(*v);
+        if idx >= model.spin_vert_start {
+            if let Some((pivot, axis)) = model.spin_axis {
+                let rel = p - pivot;
+                let q = glam::Quat::from_axis_angle(axis.normalize_or_zero(), spin_angle);
+                p = pivot + q * rel;
+            }
+        }
+        let rp = rot(p - bc);
+        max_r = max_r.max(rp.length());
+        rotated.push(rp);
+    }
+
+    // View-elevation-aware, yaw-invariant bounding envelope -> fills widescreen viewport cleanly with ZERO breathing!
+    let inner_rect = rect.shrink2(Vec2::new(12.0, 22.0));
+    let bh = model.bounds_half;
+    let r_horiz = (bh[0] * bh[0] + bh[2] * bh[2]).sqrt().max(0.14);
+    let r_vert = (bh[1] * ce.abs() + r_horiz * se.abs()).max(0.14);
+    let scale_x = (inner_rect.width() * 0.48) / r_horiz;
+    let scale_y = (inner_rect.height() * 0.47) / r_vert;
+    let base_scale = scale_x.min(scale_y);
+    let scale = base_scale * view.zoom;
+    let center = Pos2::new(inner_rect.center().x, inner_rect.center().y + 2.0);
+
+    // Subtle ground/orbital datum crosshair behind model center
+    let datum_col = Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 26);
+    painter.line_segment(
+        [Pos2::new(center.x - 14.0, center.y), Pos2::new(center.x + 14.0, center.y)],
+        Stroke::new(0.7_f32, datum_col),
+    );
+    painter.line_segment(
+        [Pos2::new(center.x, center.y - 14.0), Pos2::new(center.x, center.y + 14.0)],
+        Stroke::new(0.7_f32, datum_col),
+    );
+
+    // Theme-adaptive phosphor bloom & crisp stroke weights
+    let (glow_alpha, stroke_mul) = match theme {
+        StyleTheme::CrispModern => (0u8, 1.04_f32),
+        StyleTheme::NostromoBlueprint => (14u8, 1.14_f32),
+        StyleTheme::Matrix => (44u8, 1.06_f32),
+        StyleTheme::UltraOrbital => (34u8, 1.04_f32),
+        StyleTheme::MctlGreen | StyleTheme::MctlAmber => (32u8, 1.04_f32),
+    };
+
+    // Sort edges back-to-front so foreground silhouettes draw cleanly over obscured back lines
+    let mut edge_order: Vec<(f32, usize)> = model
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| ((rotated[e.a].z + rotated[e.b].z) * 0.5, i))
+        .collect();
+    edge_order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (z_mid, ei) in edge_order {
+        let e = &model.edges[ei];
+        let pa = rotated[e.a];
+        let pb = rotated[e.b];
+        let sa_pt = Pos2::new(center.x + pa.x * scale, center.y - pa.y * scale);
+        let sb_pt = Pos2::new(center.x + pb.x * scale, center.y - pb.y * scale);
+
+        let z_norm = ((z_mid / max_r) * 0.5 + 0.5).clamp(0.0, 1.0);
+        let back_facing = e.normal.is_some_and(|n| rot(Vec3::from_array(n)).z < -0.18);
+        let is_obscured = back_facing || (e.kind == EdgeKind::Detail && z_norm < 0.34);
+
+        let (base_col, width) = if is_obscured {
+            (
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 46),
+                0.58_f32 * stroke_mul,
+            )
+        } else {
+            match e.kind {
+                EdgeKind::Silhouette => {
+                    let a = (200.0 + 55.0 * z_norm).clamp(0.0, 255.0) as u8;
+                    (
+                        Color32::from_rgba_unmultiplied(
+                            pal.accent_bright.r(),
+                            pal.accent_bright.g(),
+                            pal.accent_bright.b(),
+                            a,
+                        ),
+                        1.35_f32 * stroke_mul,
+                    )
+                }
+                EdgeKind::Structural => {
+                    let a = (155.0 + 80.0 * z_norm).clamp(0.0, 255.0) as u8;
+                    (
+                        Color32::from_rgba_unmultiplied(
+                            pal.accent.r(),
+                            pal.accent.g(),
+                            pal.accent.b(),
+                            a,
+                        ),
+                        0.92_f32 * stroke_mul,
+                    )
+                }
+                EdgeKind::Detail => {
+                    let a = (95.0 + 75.0 * z_norm).clamp(0.0, 255.0) as u8;
+                    (
+                        Color32::from_rgba_unmultiplied(
+                            pal.text_dim.r(),
+                            pal.text_dim.g(),
+                            pal.text_dim.b(),
+                            a,
+                        ),
+                        0.68_f32 * stroke_mul,
+                    )
+                }
+                EdgeKind::Accent => (
+                    Color32::from_rgba_unmultiplied(pal.info.r(), pal.info.g(), pal.info.b(), 240),
+                    1.15_f32 * stroke_mul,
+                ),
+            }
+        };
+
+        if glow_alpha > 0 && !is_obscured && matches!(e.kind, EdgeKind::Silhouette | EdgeKind::Accent) {
+            let gcol = Color32::from_rgba_unmultiplied(
+                base_col.r(),
+                base_col.g(),
+                base_col.b(),
+                glow_alpha,
+            );
+            painter.line_segment([sa_pt, sb_pt], Stroke::new(2.8_f32, gcol));
+        }
+        painter.line_segment([sa_pt, sb_pt], Stroke::new(width, base_col));
+    }
+
+    // 3. Top header chrome: designation + edge count / fidelity tag
+    painter.text(
+        Pos2::new(rect.left() + 8.0, rect.top() + 5.0),
+        Align2::LEFT_TOP,
+        format!("3D CAD // {}", model.designation),
+        FontId::monospace(8.6_f32),
+        pal.accent_bright,
+    );
+    let fidelity = if model.dimensioned {
+        format!("DIMENSIONED · {}E", model.edges.len())
+    } else {
+        format!("TYPE REP · {}E", model.edges.len())
+    };
+    painter.text(
+        Pos2::new(rect.right() - 8.0, rect.top() + 5.0),
+        Align2::RIGHT_TOP,
+        fidelity,
+        FontId::monospace(7.4_f32),
+        pal.text_dim,
+    );
+
+    // 4. Bottom-left live XYZ orientation triad + AZ/EL/ZOOM readout
+    let triad_c = Pos2::new(rect.left() + 18.0, rect.bottom() - 24.0);
+    let triad_len = 11.0_f32;
+    for (axis, lbl, col) in [
+        (Vec3::X, "X", pal.err),
+        (Vec3::Y, "Y", pal.ok),
+        (Vec3::Z, "Z", pal.info),
+    ] {
+        let r = rot(axis);
+        let tip = Pos2::new(triad_c.x + r.x * triad_len, triad_c.y - r.y * triad_len);
+        painter.line_segment([triad_c, tip], Stroke::new(1.0_f32, col));
+        painter.text(
+            Pos2::new(tip.x + r.x * 4.5, tip.y - r.y * 4.5),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::monospace(6.8_f32),
+            col,
+        );
+    }
+    painter.text(
+        Pos2::new(rect.left() + 8.0, rect.bottom() - 5.0),
+        Align2::LEFT_BOTTOM,
+        format!(
+            "AZ {:03.0}°  EL {:+03.0}°  {:.1}×  {}",
+            az_deg,
+            el_deg,
+            view.zoom,
+            if view.auto_spin { "AUTO" } else { "ORBIT" }
+        ),
+        FontId::monospace(7.6_f32),
+        pal.text_dim,
+    );
+
+    // 5. Bottom-right mathematically accurate physical scale bar (scales live with scroll-wheel zoom!)
+    if model.dimensioned && model.scale_meters > 0.5 {
+        let px_per_meter = scale / model.scale_meters;
+        let nice_meters = [1.0_f32, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0]
+            .into_iter()
+            .find(|&m| m * px_per_meter >= 26.0 && m * px_per_meter <= 74.0)
+            .unwrap_or((44.0 / px_per_meter.max(0.01)).round().max(1.0));
+        let bar_px = (nice_meters * px_per_meter).clamp(22.0, 78.0);
+        let bx1 = rect.right() - 8.0;
+        let bx0 = bx1 - bar_px;
+        let by = rect.bottom() - 16.0;
+        painter.line_segment([Pos2::new(bx0, by), Pos2::new(bx1, by)], Stroke::new(1.1_f32, pal.accent));
+        painter.line_segment([Pos2::new(bx0, by - 3.0), Pos2::new(bx0, by + 3.0)], Stroke::new(1.1_f32, pal.accent));
+        painter.line_segment([Pos2::new(bx1, by - 3.0), Pos2::new(bx1, by + 3.0)], Stroke::new(1.1_f32, pal.accent));
+        painter.text(
+            Pos2::new(bx1, rect.bottom() - 5.0),
+            Align2::RIGHT_BOTTOM,
+            format!("{:.0} m", nice_meters),
+            FontId::monospace(7.8_f32),
+            pal.text,
+        );
+    }
+
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0_f32, pal.border_dim),
+        StrokeKind::Inside,
+    );
+
+    // Optional camera & zoom preset bar underneath (used in Full Engineering Dossier modal)
+    if show_view_buttons {
+        ui.add_space(4.0_f32);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0_f32;
+            for (lbl, target_az, target_el, auto) in [
+                ("ISO", 34.0_f32, 20.0_f32, true),
+                ("PLAN", 0.0_f32, 85.0_f32, false),
+                ("SIDE", 0.0_f32, 4.0_f32, false),
+                ("FRONT", 90.0_f32, 8.0_f32, false),
+            ] {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(lbl)
+                                .font(FontId::monospace(8.5_f32))
+                                .color(pal.text),
+                        )
+                        .fill(pal.bg_deep)
+                        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                        .corner_radius(CornerRadius::same(1)),
+                    )
+                    .clicked()
+                {
+                    view.azimuth_deg = target_az;
+                    view.elevation_deg = target_el;
+                    view.auto_spin = auto;
+                }
+            }
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("−").font(FontId::monospace(9.5)).color(pal.text))
+                        .fill(pal.bg_deep)
+                        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                        .corner_radius(CornerRadius::same(1)),
+                )
+                .clicked()
+            {
+                view.zoom = (view.zoom * 0.82).clamp(0.65, 2.50);
+            }
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("+").font(FontId::monospace(9.5)).color(pal.text))
+                        .fill(pal.bg_deep)
+                        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                        .corner_radius(CornerRadius::same(1)),
+                )
+                .clicked()
+            {
+                view.zoom = (view.zoom * 1.22).clamp(0.65, 2.50);
+            }
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("RESET").font(FontId::monospace(8.5)).color(pal.accent_bright))
+                        .fill(pal.bg_deep)
+                        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                        .corner_radius(CornerRadius::same(1)),
+                )
+                .clicked()
+            {
+                view = WireframeViewState::default();
+            }
+        });
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, view));
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_real_world_wireframe_models_generate_valid_geometry() {
+        let all_kinds = [
+            // 24 Aircraft
+            WireframeKind::Boeing737,
+            WireframeKind::AirbusA320,
+            WireframeKind::Boeing747,
+            WireframeKind::Boeing757,
+            WireframeKind::Boeing777,
+            WireframeKind::Boeing787,
+            WireframeKind::AirbusA330,
+            WireframeKind::AirbusA350,
+            WireframeKind::AirbusA380,
+            WireframeKind::RegionalJet,
+            WireframeKind::BusinessJet,
+            WireframeKind::TurbopropRegional,
+            WireframeKind::GeneralAviationProp,
+            WireframeKind::FighterF35,
+            WireframeKind::FighterF16,
+            WireframeKind::FighterF15,
+            WireframeKind::FighterTyphoon,
+            WireframeKind::MilitaryAwacs,
+            WireframeKind::MilitaryBomberB2,
+            WireframeKind::MilitaryUavReaper,
+            WireframeKind::MilitaryTransportC17,
+            WireframeKind::MilitaryTransportC130,
+            WireframeKind::HeliUtility,
+            WireframeKind::HeliChinook,
+            // 10 Nuclear & Power
+            WireframeKind::NuclearPwr,
+            WireframeKind::NuclearBwr,
+            WireframeKind::NuclearCandu,
+            WireframeKind::NuclearVver,
+            WireframeKind::NuclearFloatingBarge,
+            WireframeKind::HydroDam,
+            WireframeKind::OffshoreWindTurbine,
+            WireframeKind::SolarPowerTower,
+            WireframeKind::LngTerminal,
+            WireframeKind::CoalGasPowerPlant,
+            // 12 Ships
+            WireframeKind::ShipContainer,
+            WireframeKind::ShipOilTanker,
+            WireframeKind::ShipLngMoss,
+            WireframeKind::ShipBulkCarrier,
+            WireframeKind::ShipCruiseLiner,
+            WireframeKind::ShipRoRoFerry,
+            WireframeKind::ShipTugboat,
+            WireframeKind::ShipYacht,
+            WireframeKind::ShipNavalFrigate,
+            WireframeKind::ShipAircraftCarrier,
+            WireframeKind::ShipSubmarine,
+            WireframeKind::ShipFishingTrawler,
+            // 8 Buildings & Instruments
+            WireframeKind::DatacenterCampus,
+            WireframeKind::CableLandingStation,
+            WireframeKind::FinancialHub,
+            WireframeKind::SkyscraperTower,
+            WireframeKind::WeatherStationAwos,
+            WireframeKind::RadiationSensor,
+            WireframeKind::OceanWeatherBuoy,
+            WireframeKind::OceanArgoFloat,
+            // 11 Space, Launch, DSN & NEOs
+            WireframeKind::SpaceIss,
+            WireframeKind::SpaceTiangong,
+            WireframeKind::SpaceHubble,
+            WireframeKind::SpaceStarlink,
+            WireframeKind::SpaceGnss,
+            WireframeKind::SpaceSatellite,
+            WireframeKind::SpaceLaunchRocket,
+            WireframeKind::DsnRadioDish,
+            WireframeKind::AsteroidNeo(0),
+            WireframeKind::AsteroidNeo(1),
+            WireframeKind::AsteroidNeo(2),
+        ];
+        assert!(all_kinds.len() >= 62);
+        for kind in all_kinds {
+            let m = get_wireframe(kind);
+            assert!(!m.verts.is_empty(), "{kind:?} has no vertices");
+            assert!(m.edges.len() >= 40, "{kind:?} unexpectedly low edge count: {}", m.edges.len());
+            for v in &m.verts {
+                assert!(v[0].is_finite() && v[1].is_finite() && v[2].is_finite());
+            }
+            for e in &m.edges {
+                assert!(e.a < m.verts.len() && e.b < m.verts.len());
+            }
+        }
+        // NASA-baseline ISS must carry rich high-fidelity geometry (truss + 8 solar wings + 10 radiators + 14 modules)
+        let iss = get_wireframe(WireframeKind::SpaceIss);
+        assert!(iss.edges.len() >= 800, "ISS fidelity too low: {} edges", iss.edges.len());
+    }
+
+    #[test]
+    fn aircraft_type_classifier_matches_key_airframes() {
+        assert_eq!(classify_aircraft_wireframe("B738", "A3", false), WireframeKind::Boeing737);
+        assert_eq!(classify_aircraft_wireframe("A20N", "A3", false), WireframeKind::AirbusA320);
+        assert_eq!(classify_aircraft_wireframe("B744", "A5", false), WireframeKind::Boeing747);
+        assert_eq!(classify_aircraft_wireframe("A333", "A5", false), WireframeKind::AirbusA330);
+        assert_eq!(classify_aircraft_wireframe("B752", "A4", false), WireframeKind::Boeing757);
+        assert_eq!(classify_aircraft_wireframe("E190", "A3", false), WireframeKind::RegionalJet);
+        assert_eq!(classify_aircraft_wireframe("GLF6", "A2", false), WireframeKind::BusinessJet);
+        assert_eq!(classify_aircraft_wireframe("C172", "A1", false), WireframeKind::GeneralAviationProp);
+        assert_eq!(classify_aircraft_wireframe("F35", "A2", true), WireframeKind::FighterF35);
+        assert_eq!(classify_aircraft_wireframe("F15", "A2", true), WireframeKind::FighterF15);
+        assert_eq!(classify_aircraft_wireframe("E3CF", "A5", true), WireframeKind::MilitaryAwacs);
+        assert_eq!(classify_aircraft_wireframe("B2", "A5", true), WireframeKind::MilitaryBomberB2);
+        assert_eq!(classify_aircraft_wireframe("MQ9", "A1", true), WireframeKind::MilitaryUavReaper);
+        assert_eq!(classify_aircraft_wireframe("C17", "A5", true), WireframeKind::MilitaryTransportC17);
+        assert_eq!(classify_aircraft_wireframe("CH47", "A7", true), WireframeKind::HeliChinook);
+    }
+
+    #[test]
+    fn ship_and_satellite_classifiers_cover_expanded_library() {
+        assert_eq!(classify_ship_wireframe_detailed(ShipCategory::Passenger, 60, "", "SYMPHONY OF THE SEAS"), WireframeKind::ShipCruiseLiner);
+        assert_eq!(classify_ship_wireframe_detailed(ShipCategory::Passenger, 60, "", "STENA BRITANNICA FERRY"), WireframeKind::ShipRoRoFerry);
+        assert_eq!(classify_ship_wireframe_detailed(ShipCategory::Special, 52, "", "SVITZER MERSEY"), WireframeKind::ShipTugboat);
+        assert_eq!(classify_ship_wireframe_detailed(ShipCategory::Cargo, 70, "", "STAR BULKER"), WireframeKind::ShipBulkCarrier);
+        assert_eq!(classify_ship_wireframe_detailed(ShipCategory::Military, 35, "", "USS GERALD R FORD AIRCRAFT CARRIER"), WireframeKind::ShipAircraftCarrier);
+        assert_eq!(classify_satellite_wireframe(ISS_NORAD_ID, "ISS (ZARYA)", SatelliteCategory::SpaceStation), WireframeKind::SpaceIss);
+        assert_eq!(classify_satellite_wireframe(TIANGONG_NORAD_ID, "CSS (TIANHE)", SatelliteCategory::SpaceStation), WireframeKind::SpaceTiangong);
+        assert_eq!(classify_satellite_wireframe(HUBBLE_NORAD_ID, "HST", SatelliteCategory::Science), WireframeKind::SpaceHubble);
+        assert_eq!(classify_satellite_wireframe(99999, "STARLINK-3142", SatelliteCategory::Communications), WireframeKind::SpaceStarlink);
+        assert_eq!(classify_satellite_wireframe(88888, "GPS BIII-04", SatelliteCategory::NavigationGps), WireframeKind::SpaceGnss);
+    }
+}
