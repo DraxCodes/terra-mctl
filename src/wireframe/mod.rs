@@ -777,6 +777,13 @@ pub fn build_wireframe(kind: WireframeKind) -> WireframeModel {
             commissioned_year: 1988,
             cooling_body: "North Sea".into(),
             live_renewable_pct: None,
+            live_output_mw: None,
+            live_power_pct: None,
+            live_grid_carbon_gco2: None,
+            live_site_wind_mps: None,
+            live_site_irradiance_wm2: None,
+            live_source_tag: None,
+            wiki_summary: None,
         };
         return Arc::new(buildings::build_power_plant_geometry(&dummy)).to_wireframe_model(true);
     }

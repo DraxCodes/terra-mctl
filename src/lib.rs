@@ -1830,7 +1830,8 @@ async fn init_gpu(
     };
     surface.configure(&device, &surface_config);
 
-    let renderer = PlanetRenderer::new(&device, format, width, height, &geo);
+    let mut renderer = PlanetRenderer::new(&device, format, width, height, &geo);
+    renderer.apply_quality(&device, &quality);
     let egui_ctx = egui::Context::default();
     let egui_state = egui_winit::State::new(
         egui_ctx.clone(),
@@ -2305,6 +2306,7 @@ pub fn render_headless_screenshot(
 
         let target_format = wgpu::TextureFormat::Rgba8Unorm;
         let mut renderer = PlanetRenderer::new(&device, target_format, width, height, &geo);
+        renderer.apply_quality(&device, &quality);
         if let Ok(mut tele) = telemetry.lock() {
             // Drain all decoded satellite tiles for headless screenshots (no per-frame 6-tile throttle!)
             while !tele.sat_tiles.ready_uploads.is_empty() {

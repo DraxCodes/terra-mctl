@@ -788,6 +788,9 @@ pub(crate) fn build_building_geometry(kind: WireframeKind) -> Option<ModelGeomet
                 reactor_family: ReactorFamily::NonNuclear, cooling_system: CoolingSystem::OnceThroughRiver,
                 reactor_model: String::new(), operator: String::new(), thermal_mwt: 0,
                 commissioned_year: 0, cooling_body: String::new(), live_renewable_pct: None,
+                live_output_mw: None, live_power_pct: None, live_grid_carbon_gco2: None,
+                live_site_wind_mps: None, live_site_irradiance_wm2: None,
+                live_source_tag: None, wiki_summary: None,
             };
             Some(build_arch_canyon_dam(&dummy))
         }
@@ -829,6 +832,9 @@ pub(crate) fn build_building_geometry(kind: WireframeKind) -> Option<ModelGeomet
                 reactor_family: ReactorFamily::NonNuclear, cooling_system: CoolingSystem::Unknown,
                 reactor_model: String::new(), operator: String::new(), thermal_mwt: 0,
                 commissioned_year: 0, cooling_body: String::new(), live_renewable_pct: None,
+                live_output_mw: None, live_power_pct: None, live_grid_carbon_gco2: None,
+                live_site_wind_mps: None, live_site_irradiance_wm2: None,
+                live_source_tag: None, wiki_summary: None,
             };
             Some(build_solar_csp_tower(&dummy))
         }

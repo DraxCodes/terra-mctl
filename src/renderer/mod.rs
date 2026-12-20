@@ -4470,6 +4470,17 @@ mod tests {
             blend_offset_lon: 0.0,
             blend_offset_alt_m: 0.0,
             blend_start_utc: now,
+            ias_kt: None,
+            tas_kt: None,
+            mach: None,
+            wind_dir_deg: None,
+            wind_spd_kt: None,
+            oat_c: None,
+            tat_c: None,
+            nav_qnh_hpa: None,
+            nav_modes: Vec::new(),
+            rssi_db: None,
+            geom_alt_m: None,
         });
 
         // At 12 km camera altitude, a cruising airliner at 11.2 km compresses smoothly
