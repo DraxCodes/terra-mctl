@@ -2415,6 +2415,7 @@ fn draw_tactical_callout(
 }
 
 /// WCAG 2.1 relative luminance helper for sRGB `Color32` (ignores alpha; assumes opaque composite).
+#[allow(dead_code)]
 pub(crate) fn wcag_relative_luminance(c: Color32) -> f64 {
     fn channel(v: u8) -> f64 {
         let s = (v as f64) / 255.0;
@@ -2428,6 +2429,7 @@ pub(crate) fn wcag_relative_luminance(c: Color32) -> f64 {
 }
 
 /// WCAG 2.1 contrast ratio between two sRGB colors (`>= 4.5` required for AA normal text).
+#[allow(dead_code)]
 pub(crate) fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f64 {
     let l1 = wcag_relative_luminance(fg);
     let l2 = wcag_relative_luminance(bg);
