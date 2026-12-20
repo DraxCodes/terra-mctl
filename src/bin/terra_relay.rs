@@ -35,6 +35,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::Message;
 
+#[path = "../cam_agencies.rs"]
+mod cam_agencies;
+#[path = "../cam_extra.rs"]
+mod cam_extra;
+#[path = "../relay_cams.rs"]
+mod relay_cams;
+#[path = "../worldcam.rs"]
+mod worldcam;
+
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8787;
 const DEFAULT_PMTILES_PATH: &str = "/data/tiles/planet.pmtiles";
@@ -2760,6 +2769,10 @@ async fn handle_single_request(
 
     if path == "/api/news/bundle" {
         return handle_news_bundle(stream, state, accept_gzip).await;
+    }
+
+    if path == "/api/cameras" || path == "/api/cameras/image" {
+        return handle_cameras(stream, state, path, query, accept_gzip).await;
     }
 
     if path == "/health" {
@@ -5933,6 +5946,40 @@ async fn handle_news_bundle(
         .await
     } else {
         send_json_error(stream, 502, "Bad Gateway", "No news sources responded").await
+    }
+}
+
+async fn handle_cameras(
+    stream: &TcpStream,
+    state: &AppState,
+    path: &str,
+    query: &str,
+    accept_gzip: bool,
+) -> Result<(), String> {
+    let cameras = match relay_cams::cameras() {
+        Ok(cameras) => cameras,
+        Err(message) => return send_json_error(stream, 503, "Service Unavailable", message).await,
+    };
+    if path == "/api/cameras" {
+        let body = cameras.list(&state.client).await;
+        return send_response(
+            stream, 200, "OK", "application/json; charset=utf-8", None,
+            &[("Vary", "Accept-Encoding")], accept_gzip, &body,
+        ).await;
+    }
+
+    let Some(id) = relay_cams::image_id(query) else {
+        return send_json_error(stream, 400, "Bad Request", "Expected one camera id").await;
+    };
+    match cameras.image(&id).await {
+        Ok(body) => send_response(
+            stream, 200, "OK", "image/jpeg", None,
+            &[("Cache-Control", "public, max-age=15"), ("X-Content-Type-Options", "nosniff")],
+            false, &body,
+        ).await,
+        Err(404) => send_json_error(stream, 404, "Not Found", "Camera snapshot unavailable").await,
+        Err(503) => send_json_error(stream, 503, "Service Unavailable", "Camera snapshot service busy").await,
+        Err(_) => send_json_error(stream, 502, "Bad Gateway", "Camera snapshot upstream failed").await,
     }
 }
 
