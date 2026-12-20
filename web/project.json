@@ -108,6 +108,12 @@
         "type": "bool",
         "value": true
       },
+      "world_cams": {
+        "order": 14,
+        "text": "Layer: World Cams (snapshot locations)",
+        "type": "bool",
+        "value": false
+      },
       "aircraft": {
         "order": 14,
         "text": "Layer: Civil Aircraft",

@@ -22,7 +22,7 @@ struct Cli {
     #[arg(long)]
     camera_view: Option<String>,
 
-    /// Layer preset: all | weather | storms | aviation | maritime | defense | orbital | energy | finance | infra | seismic | clean | news
+    /// Layer preset: all | weather | storms | aviation | maritime | defense | orbital | energy | finance | infra | seismic | clean | news | cams
     #[arg(long)]
     preset: Option<String>,
 
@@ -173,7 +173,12 @@ fn main() {
         };
     }
     if let Some(ref p) = cli.preset {
-        if let Some(pr) = LayerPreset::from_name(p) {
+        if matches!(p.trim().to_ascii_lowercase().as_str(), "cams" | "world-cams" | "cameras") {
+            config.layers.apply_preset(LayerPreset::MinimalGeo);
+            config.active_preset = None;
+            config.world_cams = true;
+        } else if let Some(pr) = LayerPreset::from_name(p) {
+            config.world_cams = false;
             config.layers.apply_preset(pr);
             config.active_preset = Some(pr);
         }

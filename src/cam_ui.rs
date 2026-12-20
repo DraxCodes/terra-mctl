@@ -647,6 +647,7 @@ pub(crate) fn draw_explorer(
     hud_w: f32,
     hud_h: f32,
     action: &mut HudAction,
+    focus: (f64, f64),
 ) {
     let mut state = load_state(ctx);
     let theme = config.theme;
@@ -717,9 +718,17 @@ pub(crate) fn draw_explorer(
                     });
                 });
                 let status = crate::cam_client::status(ctx);
-                if !status.is_empty() {
+                ui.horizontal(|ui| {
+                    if crate::cam_client::networks(ui, focus) {
+                        state = CamState {
+                            open: true,
+                            query: "Windy".into(),
+                            seen_target: telemetry.selected.clone(),
+                            ..Default::default()
+                        };
+                    }
                     ui.add(egui::Label::new(mono(status, 9.0, pal.text_dim)).truncate());
-                }
+                });
                 ui.separator();
 
                 let current = index.cameras.iter().position(|c| c.id == state.selected);
@@ -1036,6 +1045,19 @@ pub(crate) fn draw_nearby_section(
     pal: &HudPalette,
 ) {
     let width = 324.0_f32;
+    if let Some((label, url)) = crate::cam_links::special(telemetry) {
+        let iss = Camera {
+            id: "iss-nasa".into(),
+            page: url.into(),
+            youtube: "-7rurBIgjgw".into(),
+            name: label.into(),
+            provider: "NASA".into(),
+            ..Default::default()
+        };
+        ui.label(mono("ISS · NASA LIVE", 9.5, pal.info));
+        crate::cam_client::preview(ui, config, &iss, pal);
+        return;
+    }
     let Some(index) = index.filter(|_| config.world_cams) else {
         if !config.world_cams
             && chip(ui, "FIND NEARBY WORLD CAMS", false, pal)
@@ -1047,9 +1069,6 @@ pub(crate) fn draw_nearby_section(
         }
         return;
     };
-    if let Some((label, url)) = crate::cam_links::special(telemetry) {
-        ui.hyperlink_to(mono(format!("{label} ↗"), 10.0, pal.info), url);
-    }
     let hits = crate::cam_links::nearby(telemetry, geo, &index.cameras);
     if hits.is_empty() {
         ui.label(mono("NEARBY CAMS · none in range", 9.5, pal.text_dim));

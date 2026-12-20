@@ -15,6 +15,15 @@ pub mod renderer;
 pub mod wallpaper;
 pub mod wireframe;
 pub mod worldcam;
+mod cam_agencies;
+mod cam_extra;
+mod cam_pacific;
+mod cam_client;
+mod cam_links;
+#[cfg(not(target_arch = "wasm32"))]
+mod cam_optional;
+mod cam_ui;
+mod cam_video;
 
 use std::sync::Arc;
 
@@ -204,7 +213,11 @@ impl TerraApp {
         }
         if let Some(layers) = upd.pending_layers {
             for (name, enabled) in layers {
-                self.config.layers.set_by_name(&name, enabled);
+                if name == "world_cams" {
+                    self.config.world_cams = enabled;
+                } else {
+                    self.config.layers.set_by_name(&name, enabled);
+                }
             }
         }
         let mut restart_feeds = false;
@@ -1353,6 +1366,9 @@ impl TerraApp {
         let prev_quality_preset = self.config.quality_preset;
         let prev_quality_overrides = self.config.quality_overrides.clone();
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
+            if self.config.world_cams && ctx.cumulative_pass_nr() == 0 && !self.config.wallpaper_mode {
+                cam_ui::set_open(ctx, true);
+            }
             if let Ok(mut tele) = self.telemetry.lock() {
                 tele.news_preset_active =
                     self.config.active_preset == Some(config::LayerPreset::News);
@@ -1381,6 +1397,7 @@ impl TerraApp {
                 };
             }
         });
+        cam_video::end_frame(&gpu.egui_ctx);
         if self.config.quality_preset != prev_quality_preset
             || self.config.quality_overrides != prev_quality_overrides
         {
@@ -1521,6 +1538,13 @@ impl TerraApp {
                 tele.selected = Some(SelectedTarget::Satellite(ISS_NORAD_ID));
             }
             self.fly_to_target(&SelectedTarget::Satellite(ISS_NORAD_ID));
+        }
+        if let Some((lat, lon, alt_km)) = hud_action.fly_to_camera {
+            self.camera.exit_flight_view();
+            if let Ok(mut tele) = self.telemetry.lock() {
+                tele.track_iss = false;
+            }
+            self.camera.fly_to(lat, lon, 0.0, alt_km);
         }
         if let Some(target) = hud_action.fly_to {
             self.camera.exit_flight_view();
@@ -1701,6 +1725,8 @@ impl ApplicationHandler<GpuState> for TerraApp {
                                 .unwrap_or(false);
                             if closed_modal {
                                 // Overlay dismissed cleanly without exiting the application
+                            } else if let Some(gpu) = self.gpu.as_ref().filter(|g| cam_ui::is_open(&g.egui_ctx)) {
+                                cam_ui::set_open(&gpu.egui_ctx, false);
                             } else if self.camera.view_mode.is_flight_view() {
                                 self.camera.exit_flight_view();
                             } else if !self.config.wallpaper_mode {
@@ -1956,6 +1982,7 @@ pub fn render_headless_screenshot(
         init_tele.selected = None;
     }
     let telemetry = Arc::new(std::sync::Mutex::new(init_tele));
+    let egui_ctx = egui::Context::default();
     if wait_live_secs > 0 {
         spawn_feeds(telemetry.clone(), &config);
         if config.layers.weather_badges && config.initial_altitude_km <= 7_500.0 {
@@ -2026,6 +2053,9 @@ pub fn render_headless_screenshot(
         // Tick elapsed_sec so live lightning arrivals get fresh timestamps, and pump tile batches
         let aspect_hs = config.screenshot_width as f64 / config.screenshot_height.max(1) as f64;
         for step in 0..(wait_live_secs * 5) {
+            if config.world_cams && config.render_hud_in_screenshot && step % 5 == 0 {
+                cam_client::catalogue(&egui_ctx, &config);
+            }
             std::thread::sleep(std::time::Duration::from_millis(200));
             if let Ok(mut g) = telemetry.lock() {
                 g.elapsed_sec = step as f32 * 0.2;
@@ -2458,9 +2488,11 @@ pub fn render_headless_screenshot(
         renderer.render(&mut encoder, &target_view, &config);
 
         if config.render_hud_in_screenshot && config.show_hud {
-            let egui_ctx = egui::Context::default();
             // Disable fade-in animations in static headless screenshots so Area panels render at full opacity
             egui_ctx.style_mut(|s| s.animation_time = 0.0);
+            if config.world_cams && !config.wallpaper_mode {
+                cam_ui::set_open(&egui_ctx, true);
+            }
             if config.screenshot_open_health {
                 egui_ctx.data_mut(|d| {
                     d.insert_temp(egui::Id::new("terra_health_drawer_open"), true);

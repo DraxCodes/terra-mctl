@@ -659,7 +659,7 @@ pub fn draw_hud(
     if cams_open && !health_open {
         if let Some(cams) = cams.as_ref() {
             crate::cam_ui::draw_explorer(
-                ctx, config, cams, telemetry, geo, &pal, hud_w, hud_h, &mut action,
+                ctx, config, cams, telemetry, geo, &pal, hud_w, hud_h, &mut action, camera.focus_lat_lon(),
             );
         }
     } else if telemetry.selected.is_some() && !in_flight_view && !health_open {

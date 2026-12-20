@@ -106,6 +106,9 @@
 
       // Only apply per-layer toggles in 'custom' preset mode OR when a user explicitly flips
       // an individual layer toggle after initial startup (prevents overwriting chosen presets!).
+      if (props.world_cams !== undefined) {
+        wasmApi.set_layer("world_cams", Boolean(props.world_cams.value));
+      }
       const shouldApplyLayers = activePreset === "custom" || initialPropsApplied;
       if (shouldApplyLayers && typeof wasmApi.set_layer === "function") {
         for (const key of LAYER_KEYS) {

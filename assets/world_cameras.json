@@ -1,17 +1,5 @@
 [
   {
-    "id": "curated-iss-nasa",
-    "name": "International Space Station (ISS)",
-    "provider": "NASA",
-    "country": "Space (Low Earth Orbit)",
-    "category": "space",
-    "lat": 0.0,
-    "lon": 0.0,
-    "page": "https://www.nasa.gov/",
-    "youtube": "-7rurBIgjgw",
-    "credit": "NASA"
-  },
-  {
     "id": "curated-usap-south-pole",
     "name": "Amundsen-Scott South Pole Station",
     "provider": "United States Antarctic Program",
