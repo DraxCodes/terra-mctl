@@ -5434,8 +5434,7 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                 }
 
                 cycle = cycle.wrapping_add(1);
-                let wait_ms = if relay.is_some() { 10_000 } else { 25_000 };
-                gloo_timers::future::TimeoutFuture::new(wait_ms).await;
+                gloo_timers::future::TimeoutFuture::new(30_000).await;
             }
         });
     }
