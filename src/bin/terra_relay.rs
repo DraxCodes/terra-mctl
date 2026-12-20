@@ -4757,12 +4757,12 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
         }),
         // --- Wave 2 Phase 11: Aviation, Maritime, Subsea & Satellite Enrichment ---
         "/api/aviation/mil" => Ok(UpstreamSpec {
-            cache_key: "w2:aviation_mil".into(),
-            url: "https://api.adsb.lol/v2/mil".into(),
-            ttl: Duration::from_secs(30),
+            cache_key: "aircraft:adsblol-mil".into(),
+            url: "https://api.adsb.one/v2/mil".into(),
+            ttl: Duration::from_secs(45),
             content_type: "application/json; charset=utf-8",
             extra_headers: vec![("Accept", "application/json")],
-            persist_disk: false,
+            persist_disk: true,
         }),
         "/api/aviation/pia" => Ok(UpstreamSpec {
             cache_key: "w2:aviation_pia".into(),
@@ -7055,20 +7055,21 @@ async fn handle_gdelt_latest(
     let mut body_opt: Option<Vec<u8>> = None;
     if let Ok(resp) = state
         .client
-        .get("http://data.gdeltproject.org/gdeltv2/lastupdate.txt")
+        .get("https://data.gdeltproject.org/gdeltv2/lastupdate.txt")
         .timeout(Duration::from_secs(10))
         .send()
         .await
     {
         if resp.status().is_success() {
             if let Ok(txt) = resp.text().await {
-                if let Some(zip_url) = txt
+                if let Some(zip_url_raw) = txt
                     .split_whitespace()
                     .find(|w| w.starts_with("http") && w.ends_with(".export.CSV.zip"))
                 {
+                    let zip_url = zip_url_raw.replace("http://", "https://");
                     if let Ok(zresp) = state
                         .client
-                        .get(zip_url)
+                        .get(&zip_url)
                         .timeout(Duration::from_secs(15))
                         .send()
                         .await
