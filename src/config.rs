@@ -693,6 +693,12 @@ pub struct AppConfig {
     /// Right inspector viewport mode: Both (3D Wireframe + View Below), ViewBelow only, or Model3D only
     #[serde(default)]
     pub inspector_view_mode: InspectorViewportMode,
+    /// World Cams layer. Off by default: no camera catalogue or media requests until enabled
+    #[serde(default)]
+    pub world_cams: bool,
+    /// Favorited camera ids, shown first in the World Cams explorer
+    #[serde(default)]
+    pub camera_favorites: Vec<String>,
     /// Optional free OpenWeatherMap API key for global multi-zoom cloud/precip/wind/temp tiles
     #[serde(default)]
     pub openweather_api_key: Option<String>,
@@ -789,6 +795,8 @@ impl Default for AppConfig {
             quality_overrides: QualityOverrides::default(),
             left_browser_collapsed: false,
             inspector_view_mode: InspectorViewportMode::Both,
+            world_cams: false,
+            camera_favorites: Vec::new(),
             openweather_api_key: None,
             openwaters_api_key: None,
             aisstream_api_key: None,
@@ -1004,6 +1012,8 @@ struct PersistedConfig {
     left_browser_collapsed: Option<bool>,
     #[serde(default)]
     inspector_view_mode: Option<InspectorViewportMode>,
+    world_cams: Option<bool>,
+    camera_favorites: Vec<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1132,6 +1142,10 @@ impl AppConfig {
         if let Some(ivm) = saved.inspector_view_mode {
             self.inspector_view_mode = ivm;
         }
+        if let Some(on) = saved.world_cams {
+            self.world_cams = on;
+        }
+        self.camera_favorites = saved.camera_favorites;
         log::info!("Loaded persisted TERRA-MCTL config from {}", path.display());
     }
 
@@ -1175,6 +1189,8 @@ impl AppConfig {
             quality_overrides: Some(self.quality_overrides.clone()),
             left_browser_collapsed: Some(self.left_browser_collapsed),
             inspector_view_mode: Some(self.inspector_view_mode),
+            world_cams: Some(self.world_cams),
+            camera_favorites: self.camera_favorites.clone(),
         };
         let Ok(json) = serde_json::to_string_pretty(&payload) else {
             return;

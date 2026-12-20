@@ -51,6 +51,8 @@ pub struct HudAction {
     pub set_camera_view: Option<CameraViewMode>,
     pub set_chase_angle: Option<ChaseCameraAngle>,
     pub nadir_fetch: Option<crate::nadir_view::NadirFetchRequest>,
+    /// World Cams fly-to: `(lat_deg, lon_deg, camera_altitude_km)`
+    pub fly_to_camera: Option<(f64, f64, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -304,7 +306,7 @@ impl HudLayout {
 
         let left_panel_rect = if !passive_mode && !in_flight_view {
             if left_collapsed {
-                let rail_h = (hud_h - 108.0_f32).clamp(240.0_f32, 340.0_f32);
+                let rail_h = (hud_h - 108.0_f32).clamp(240.0_f32, 372.0_f32);
                 Some(Rect::from_min_size(
                     Pos2::new(8.0_f32, 36.0_f32),
                     Vec2::new(44.0_f32, rail_h),
@@ -550,6 +552,13 @@ pub fn draw_hud(
             hud_w,
             hud_h,
         );
+        if config.world_cams {
+            let cams = crate::cam_ui::load_index(ctx, config);
+            crate::cam_ui::draw_map_pins(
+                ctx, config, camera, &cams, &pal, &layout, viewport_w, viewport_h, ppp, false,
+                &mut action,
+            );
+        }
         draw_passive_clock_badge(ctx, config.theme, &pal, now);
         if config.map_style.uses_satellite() || telemetry.vector_scene.valid {
             draw_satellite_attribution(ctx, config, telemetry, &pal, true);
@@ -567,6 +576,11 @@ pub fn draw_hud(
     hud_status::handle_health_drawer_hotkeys(ctx);
     let health_view = hud_status::HealthViewData::from_telemetry(telemetry, config, now, fps);
 
+    let cams = config.world_cams.then(|| crate::cam_ui::load_index(ctx, config));
+    let cams_open = crate::cam_ui::sync_explorer(ctx, config, &telemetry.selected)
+        && !in_flight_view
+        && !hud_status::is_health_drawer_open(ctx);
+
     // Compute unified per-frame HudLayout once so label engine, legend, and banners stay conflict-free.
     let layout = HudLayout::compute(
         hud_w,
@@ -574,7 +588,7 @@ pub fn draw_hud(
         false,
         in_flight_view,
         config.left_browser_collapsed,
-        telemetry.selected.is_some(),
+        telemetry.selected.is_some() || cams_open,
     );
 
     // 2. Projected Screen-Space Callouts (unified single-list engine, HiDPI converted pts = px / ppp)
@@ -593,6 +607,13 @@ pub fn draw_hud(
         hud_w,
         hud_h,
     );
+    if let Some(cams) = cams.as_ref().filter(|_| !in_flight_view) {
+        let interactive = !telemetry.dossier_open && !hud_status::is_health_drawer_open(ctx);
+        crate::cam_ui::draw_map_pins(
+            ctx, config, camera, cams, &pal, &layout, viewport_w, viewport_h, ppp, interactive,
+            &mut action,
+        );
+    }
 
     // 3. Top Mission-Control Header Bar (with [SYS] health pill & [GFX] settings popover trigger)
     draw_top_bar(
@@ -609,7 +630,7 @@ pub fn draw_hud(
     );
 
     // 4. Bottom Function-Key Bar (outermost bottom edge)
-    draw_bottom_fkey_bar(ctx, config, telemetry, &pal, &mut action);
+    draw_bottom_fkey_bar(ctx, config, telemetry, &pal, in_flight_view, &mut action);
 
     // 5. Bottom Live Alert Ticker (26pt strip right above the F-key bar, suppressed in flight view)
     if !in_flight_view {
@@ -618,19 +639,37 @@ pub fn draw_hud(
 
     // 6. Left 280pt Layer Browser OR Collapsible 44pt Icon Rail (auto-hidden in Flight View)
     if !in_flight_view {
-        draw_left_layer_browser(ctx, config, camera, telemetry, geo, &pal, now, hud_h, &mut action);
+        draw_left_layer_browser(
+            ctx,
+            config,
+            camera,
+            telemetry,
+            geo,
+            cams.as_deref(),
+            &pal,
+            now,
+            hud_h,
+            &mut action,
+        );
     }
 
     // 7. Right 344pt Contextual Target Inspector with 3D CAD Wireframe & Fixed CTA
     // (auto-hidden in Flight View and while the [F8] System Health Monitor drawer owns the right edge)
     let health_open = hud_status::is_health_drawer_open(ctx);
-    if telemetry.selected.is_some() && !in_flight_view && !health_open {
+    if cams_open && !health_open {
+        if let Some(cams) = cams.as_ref() {
+            crate::cam_ui::draw_explorer(
+                ctx, config, cams, telemetry, geo, &pal, hud_w, hud_h, &mut action,
+            );
+        }
+    } else if telemetry.selected.is_some() && !in_flight_view && !health_open {
         draw_right_target_inspector(
             ctx,
             config,
             camera,
             telemetry,
             geo,
+            cams.as_deref(),
             &pal,
             now,
             hud_h,
@@ -1296,6 +1335,7 @@ fn draw_left_layer_browser(
     camera: &PlanetCamera,
     telemetry: &mut TelemetryState,
     geo: &GeoDataset,
+    cams: Option<&crate::cam_ui::CamIndex>,
     pal: &HudPalette,
     now: DateTime<Utc>,
     hud_h: f32,
@@ -1400,6 +1440,10 @@ fn draw_left_layer_browser(
                         config.left_browser_collapsed = false;
                         config.save_persisted();
                         ctx.data_mut(|d| d.insert_temp(expand_group_id, Some("grp_internet_ew")));
+                    }
+
+                    if rail_btn(ui, "CAM", config.world_cams, pal.info, "World Cams explorer") {
+                        open_world_cams(ctx, config);
                     }
 
                     draw_hsep(ui, pal);
@@ -1523,6 +1567,10 @@ fn draw_left_layer_browser(
                             if ui.add(btn).clicked() {
                                 config.layers.apply_preset(preset);
                                 config.active_preset = Some(preset);
+                                if preset == LayerPreset::MinimalGeo && config.world_cams {
+                                    config.world_cams = false;
+                                    config.save_persisted();
+                                }
                                 if !config.layers.satellites {
                                     if matches!(telemetry.selected, Some(SelectedTarget::Satellite(_))) {
                                         telemetry.selected = None;
@@ -1537,10 +1585,16 @@ fn draw_left_layer_browser(
                         }
                     });
 
+                if crate::cam_ui::draw_layer_row(ui, config, cams, pal)
+                    && hud_status::is_health_drawer_open(ctx)
+                {
+                    hud_status::toggle_health_drawer(ctx);
+                }
+
                 draw_hsep(ui, pal);
 
                 // 10 Collapsible Layer & Settings Groups
-                let scroll_h = (max_body_h - 196.0_f32).max(240.0_f32);
+                let scroll_h = (max_body_h - 221.0_f32).max(215.0_f32);
                 ScrollArea::vertical()
                     .id_salt("terra_left_layers_scroll")
                     .min_scrolled_height(scroll_h.min(540.0_f32))
@@ -3061,6 +3115,7 @@ fn draw_right_target_inspector(
     camera: &PlanetCamera,
     telemetry: &mut TelemetryState,
     geo: &GeoDataset,
+    cams: Option<&crate::cam_ui::CamIndex>,
     pal: &HudPalette,
     now: DateTime<Utc>,
     hud_h: f32,
@@ -3217,6 +3272,7 @@ fn draw_right_target_inspector(
                                 action.nadir_fetch = Some(req);
                             }
                         }
+                        crate::cam_ui::draw_nearby_section(ui, config, cams, telemetry, geo, pal);
                         draw_target_details(ui, &sel, camera, telemetry, geo, pal, now, action);
                     });
 
@@ -4818,6 +4874,7 @@ fn draw_bottom_fkey_bar(
     config: &mut AppConfig,
     telemetry: &mut TelemetryState,
     pal: &HudPalette,
+    in_flight_view: bool,
     action: &mut HudAction,
 ) {
     let frame = Frame::new()
@@ -4961,6 +5018,17 @@ fn draw_bottom_fkey_bar(
                 ) {
                     hud_status::toggle_health_drawer(ctx);
                 }
+
+                if !in_flight_view {
+                    let cams_open = config.world_cams && crate::cam_ui::is_open(ctx);
+                    if fkey_pill(ui, "[CAM]", "WORLD CAMS", cams_open, pal) {
+                        if cams_open && !hud_status::is_health_drawer_open(ctx) {
+                            crate::cam_ui::set_open(ctx, false);
+                        } else {
+                            open_world_cams(ctx, config);
+                        }
+                    }
+                }
             });
         });
 
@@ -4973,6 +5041,14 @@ fn draw_bottom_fkey_bar(
         ],
         Stroke::new(1.0_f32, pal.border),
     );
+}
+
+/// Open the World Cams explorer, dismissing the health drawer that shares the right edge.
+fn open_world_cams(ctx: &Context, config: &mut AppConfig) {
+    crate::cam_ui::open_explorer(ctx, config);
+    if hud_status::is_health_drawer_open(ctx) {
+        hud_status::toggle_health_drawer(ctx);
+    }
 }
 
 fn fkey_pill(ui: &mut Ui, key: &str, label: &str, active: bool, pal: &HudPalette) -> bool {
