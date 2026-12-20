@@ -39,7 +39,7 @@ const CREDIT_CALTRANS: &str = "California Department of Transportation (Caltrans
 const CREDIT_DIGITRAFFIC_FI: &str = "Fintraffic / Digitraffic (CC BY 4.0)";
 const CREDIT_QUEBEC511: &str =
     "Ministère des Transports et de la Mobilité durable du Québec / Québec 511 (CC BY 4.0)";
-const CREDIT_GEONET_NZ: &str = "GeoNet / GNS Science (CC BY 3.0 NZ)";
+const CREDIT_GEONET_NZ: &str = "GeoNet / Earth Sciences NZ (CC BY 3.0 NZ) · NHC, LINZ, NEMA, MBIE";
 const CREDIT_LTA_SG: &str =
     "Land Transport Authority (LTA) Singapore / data.gov.sg (Singapore Open Data Licence)";
 
@@ -221,10 +221,8 @@ fn parse_caltrans(slug: &str, root: &Value) -> Vec<Camera> {
             .map(|mins| mins.saturating_mul(60))
             .unwrap_or(DEFAULT_CALTRANS_INTERVAL_SECS);
 
-        let captured = cctv
-            .get("recordTimestamp")
-            .and_then(|ts| value_as_i64(ts.get("recordEpoch")))
-            .filter(|&epoch| epoch > 0);
+        // recordTimestamp is the inventory record date, not an image capture.
+        let hls = hls.replace("https://wzmedia.dot.ca.gov:443/", "https://wzmedia.dot.ca.gov/");
 
         let cam = Camera {
             id: format!("{slug}:{index}"),
@@ -240,7 +238,7 @@ fn parse_caltrans(slug: &str, root: &Value) -> Vec<Camera> {
             youtube: String::new(),
             credit: CREDIT_CALTRANS.to_owned(),
             interval,
-            captured,
+            captured: None,
             bearing: None,
         };
         if cam.valid() && seen.insert(cam.id.clone()) {
@@ -252,10 +250,6 @@ fn parse_caltrans(slug: &str, root: &Value) -> Vec<Camera> {
 }
 
 fn parse_digitraffic_fi(slug: &str, root: &Value) -> Vec<Camera> {
-    let feed_updated = root
-        .get("dataUpdatedTime")
-        .and_then(Value::as_str)
-        .and_then(parse_rfc3339_epoch);
     let Some(features) = root.get("features").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -281,11 +275,6 @@ fn parse_digitraffic_fi(slug: &str, root: &Value) -> Vec<Camera> {
             .and_then(Value::as_str)
             .map(|s| clean_text(&s.replace('_', " ")))
             .unwrap_or_default();
-        let station_updated = props
-            .get("dataUpdatedTime")
-            .and_then(Value::as_str)
-            .and_then(parse_rfc3339_epoch)
-            .or(feed_updated);
 
         let Some(presets) = props.get("presets").and_then(Value::as_array) else {
             continue;
@@ -348,8 +337,7 @@ fn parse_digitraffic_fi(slug: &str, root: &Value) -> Vec<Camera> {
             let captured = preset
                 .get("measuredTime")
                 .and_then(Value::as_str)
-                .and_then(parse_rfc3339_epoch)
-                .or(station_updated);
+                .and_then(parse_rfc3339_epoch);
 
             let cam = Camera {
                 id: format!("{slug}:{preset_id}"),
@@ -840,14 +828,6 @@ fn value_as_f64(value: Option<&Value>) -> Option<f64> {
     }
 }
 
-fn value_as_i64(value: Option<&Value>) -> Option<i64> {
-    match value? {
-        Value::Number(n) => n.as_i64(),
-        Value::String(s) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }
-}
-
 fn value_as_u32(value: Option<&Value>) -> Option<u32> {
     match value? {
         Value::Number(n) => u32::try_from(n.as_u64()?).ok(),
@@ -1065,7 +1045,7 @@ mod tests {
             "https://wzmedia.dot.ca.gov/D4/W580_JWO_24_IC.stream/playlist.m3u8"
         );
         assert_eq!(c0.interval, 300);
-        assert_eq!(c0.captured, Some(1769206788));
+        assert_eq!(c0.captured, None);
         assert!(c0.credit.contains("Caltrans"));
         assert!(c0.valid());
 
@@ -1085,7 +1065,7 @@ mod tests {
         assert!(c2.image.is_empty());
         assert_eq!(
             c2.hls,
-            "https://wzmedia.dot.ca.gov:443/D7/CAM.stream/playlist.m3u8"
+            "https://wzmedia.dot.ca.gov/D7/CAM.stream/playlist.m3u8"
         );
         assert_eq!(c2.interval, 300);
     }
@@ -1143,7 +1123,7 @@ mod tests {
         assert!(cams[0].page.is_empty());
         assert!(cams[0].hls.is_empty());
         assert_eq!(cams[0].interval, 600);
-        assert_eq!(cams[0].captured, Some(1797780334));
+        assert_eq!(cams[0].captured, None);
         assert!(cams[0].credit.contains("CC BY 4.0"));
         assert!(cams[0].valid());
 
