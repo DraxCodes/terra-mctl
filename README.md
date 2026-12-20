@@ -53,6 +53,12 @@ Inspired by Liam Droog's [`mctl`](https://github.com/LiamDroog/mctl) mission-con
 | :---: | :---: |
 | ![PBR 3D Chase Cam](previews/beta3_chase_cam.png) | ![3D Cockpit View](previews/beta3_cockpit_view.png) |
 
+### Live Nadir `"VIEW BELOW"` Optical Sensor + Curated 3D Wireframes
+
+| **Live Aircraft Nadir `VIEW BELOW` + B737-800 3D Blueprint (`BOTH` Mode)** | **Sizewell B Real-World 0.3 m Satellite `VIEW BELOW` + Curated Wireframe** |
+| :---: | :---: |
+| ![Live Aircraft View Below](previews/beta3_view_below_aircraft.png) | ![Sizewell B View Below](previews/beta3_view_below_sizewell.png) |
+
 ### Site-Specific Curated 3D Wireframes, Detailed Schematics & Flight Tracker
 
 | **Sizewell B Curated Blueprint (No Cooling Towers · Live UK Elexon MW)** | **Airbus A320neo Occluded CAD Blueprint & Mode-S EHS Flight Tracker** |
@@ -71,6 +77,7 @@ Inspired by Liam Droog's [`mctl`](https://github.com/LiamDroog/mctl) mission-con
 
 - **Hardware-Probed Quality Engine (`[GFX]`):** Auto-selects `DesktopUltra` / `DesktopHigh` / `WebStandard` / `WallpaperEco` from real VRAM & runtime host, with live MSAA, bloom, 3D buildings, and preset overrides.
 - **Map & Zoom Legibility Overhaul:** Linear HDR road palettes with dark casings across all 6 visual styles (zero blinding white road blowout when zoomed in), unified single-list haloed label engine (`CITY · TEMP` merges, altitude density budgets, repeat spacing, cross-layer city dedup), 5-level satellite mipmaps + 8× anisotropy, bathymetry/hillshade/sun glint, and numeric-height 3D extruded buildings (`0°–55°` orbital tilt).
+- **Live Nadir `"VIEW BELOW"` Optical Sensor (All Targets · Alongside 3D Wireframe):** Persisted **`[VIEW | 3D MODEL | BOTH]`** inspector toggle plus a full-width **`VIEW BELOW`** Dossier tab streaming 60 FPS sub-meter aerial orthophotos (**8 open 8–30 cm national providers**: swisstopo CH, PDOK NL, IGN FR, basemap.at AT, PNOA ES, GUGiK PL, GSI JP, USGS US cached on `antax` NVMe; client-direct **Esri World Imagery / Clarity 0.3 m** globally; plus **NASA GIBS VIIRS NRT** daily clouds & automatic **Black Marble** night lights for orbital passes) with optical zoom (`0.5×–16×`), North-Up / Track-Up heading chevron, and nadir crosshair.
 - **Curated Real-World 3D Wireframes & Tabbed Engineering Dossiers:** Metre-scale closed-surface blueprints with hidden-line occlusion, silhouette edges, and interactive **`[WIRE | X-RAY | SKINNED]`** modes across flagship nuclear & power sites (**Sizewell B**, **Hinkley Point C**, **Heysham 1 & 2**, **Torness**, **Gravelines**, **Flamanville**, **Chooz B**, **Byron**, **Bruce**, **Zaporizhzhia**, **Palo Verde**, **Kashiwazaki-Kariwa**, **Barakah**), arch/gravity dams, CSP/PV solar, offshore wind + HVDC, carrier hotels vs. hyperscale datacenters, AIS-scaled ships, JWST, and ocean gliders — paired with per-family engineering process schematics and worldwide free grid telemetry (**UK Elexon BMRS**, **Canada IESO**, **EU Energy-Charts `/public_power`**, **UK Carbon Intensity**, **US NRC**).
 - **32 Upgraded Airframes + GGX PBR Exterior + 3D Cockpit:** All 32 aircraft wireframes upgraded first, then re-skinned to 3,200–7,000 triangles each with UVs, vertex AO, Cook-Torrance GGX PBR shading, 63 calibrated global airline liveries, procedural single/double-deck/747-hump cabin windows, and HDR aviation lights. Includes 4 dedicated `0.04 m` near-plane 3D cockpit families (`Airliner`, `BizjetGa`, `Fighter`, `Helicopter`), damped Chase Camera presets (`REAR 3/4 | CLOSE | WING | TOP`), true-FOV pitch ladder + Flight Path Marker, Mode-S EHS telemetry (IAS/TAS/Mach/FL Wind/Headwind/OAT/QNH/Autopilot), `adsb.lol/routeset`, and Planespotters attribution.
 - **Global Zero-Key News Expansion (`WORLD NEWS` Preset):** 56 free Tier 1 & Tier 2 regional RSS sources aggregated via `/api/news/bundle`, ~180-country + demonyms + 100+ city gazetteer, Jaccard story clustering, 240-item macro-region quotas, zoom-adaptive LOD, symmetrical `ALL LIVE` + `2×6` preset grid, interactive News Desk Filter Ribbon, Priority 4e non-overlapping headline pills, and `M4.5+` seismic filtering.

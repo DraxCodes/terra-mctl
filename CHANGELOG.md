@@ -12,6 +12,9 @@ This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0
 ## [0.2.0-beta.3] - 2026-12-20
 
 ### Added
+- **Live Nadir `"VIEW BELOW"` Optical Sensor & 8-Country Sub-Meter Aerial Orthophotos (`src/nadir_view.rs`, `src/feeds/satellite_tiles.rs`, `src/bin/terra_relay.rs`)**:
+  - Added a live scrolling/rotatable `"VIEW BELOW"` nadir satellite viewport **in addition to** the 3D CAD Wireframe in the Right Target Inspector (persisted **`[VIEW | 3D MODEL | BOTH]`** toggle) and as a full-width **`VIEW BELOW`** tab in the Technical Dossier for **every selectable target** (aircraft, satellites, nuclear/power sites, ships, datacenters, cables, quakes, news, weather stations, etc.).
+  - Expanded `terra-relay` NVMe LRU caching (`32 GiB` cap) to **8 live-verified open national sub-meter aerial orthophoto providers** (`swisstopo 10cm`, `PDOK NL 8cm`, `IGN FR 20cm`, `basemap.at 15cm`, `IGN Spain PNOA 25cm`, `GUGiK PL 10cm`, `Japan GSI 20cm`, `USGS NAIP 30cm`) plus **NASA GIBS VIIRS NRT** daily true-color clouds (12h TTL) and **NASA Black Marble** night lights, with strictly client-direct non-cached **Esri World Imagery / Clarity (`z13–z19`, 0.3 m/px)** global fallback.
 - **Hardware-Probed Platform-Tiered Quality Engine (`src/quality.rs`)**:
   - Probes real dedicated GPU VRAM via DXGI (Windows), DRM sysfs (Linux), and GPU heuristics so high-VRAM standalone desktops (e.g., 16 GB RX 7800 XT) automatically boot into **`DESKTOP ULTRA`** with **4× MSAA** (up to 4K), 3-level Dual-Filter Kawase bloom, 5-level satellite mipmaps + 8× anisotropy, and 3D extruded buildings.
   - Strict platform isolation: browser (`WebStandard`) and Wallpaper Engine (`WallpaperEco`) budgets never restrict standalone native desktops, and every quality setting is user-tunable live via the `[GFX]` popover.
