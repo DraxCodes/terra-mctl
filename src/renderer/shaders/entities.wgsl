@@ -840,13 +840,15 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         else if (cat == 3) { fill_col = hex_rgb(102.0, 245.0, 168.0) * 1.02; } // Commuter rail mint
         else if (cat == 4) { fill_col = hex_rgb(168.0, 148.0, 255.0) * 1.05; } // Metro/Tram violet
         else               { fill_col = hex_rgb(232.0, 142.0, 92.0) * 0.96; }  // Freight copper
-        // Crisp headlight glint at nose (+Y), plus subtle pulsing amber ring if delayed >= 5 min
+        // Crisp headlight glint at nose (+Y), close-zoom forward velocity tick, plus pulsing amber ring if delayed >= 5 min
         let is_delayed = fract(in.param1) >= 0.4;
         let d_lamp = length(rp - vec2<f32>(0.0, 0.50)) - 0.08;
         let lamp_m = smoothstep(0.05, -0.02, d_lamp) * 0.95;
+        let d_leader = sd_segment(rp, vec2<f32>(0.0, 0.64), vec2<f32>(0.0, 0.94)) - 0.045;
+        let leader_m = smoothstep(0.04, -0.02, d_leader) * 0.55;
         let delay_ring = select(0.0, smoothstep(0.08, 0.0, abs(r - 0.78) - 0.05) * (0.55 + 0.35 * sin(time * 3.8)), is_delayed);
-        extra_mask = max(lamp_m, delay_ring);
-        extra_col = select(hex_rgb(255.0, 252.0, 232.0) * 1.30, hex_rgb(255.0, 178.0, 64.0) * 1.18, delay_ring > lamp_m);
+        extra_mask = max(max(lamp_m, leader_m), delay_ring);
+        extra_col = select(hex_rgb(255.0, 252.0, 232.0) * 1.30, hex_rgb(255.0, 178.0, 64.0) * 1.18, delay_ring > max(lamp_m, leader_m));
     }
     case 36u: {
         // SondeHub Weather Balloon (Radiosonde): high-altitude canopy + tether + sonde payload

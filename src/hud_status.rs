@@ -269,7 +269,7 @@ impl HealthViewData {
             ),
             make_row(
                 "trains.global",
-                "Global Live Trains (FI/NO/IE/US)",
+                "Global Live Trains (UK/DE/FI/NO/IE/US)",
                 EndpointDomain::AviationSea,
                 &telemetry.trains_meta,
                 telemetry.trains.len(),

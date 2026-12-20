@@ -6767,6 +6767,83 @@ fn write_atomic_file(path: &Path, bytes: &[u8]) {
     }
 }
 
+const TFL_ALL_RAIL_LINES: &[&str] = &[
+    "bakerloo",
+    "central",
+    "circle",
+    "district",
+    "hammersmith-city",
+    "jubilee",
+    "metropolitan",
+    "northern",
+    "piccadilly",
+    "victoria",
+    "waterloo-city",
+    "elizabeth",
+    "dlr",
+    "liberty",
+    "lioness",
+    "mildmay",
+    "suffragette",
+    "weaver",
+    "windrush",
+];
+
+async fn load_or_refresh_tfl_stops(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+) -> HashMap<String, (f64, f64)> {
+    let disk_path = cache_dir.join("tfl_stops.json");
+    if let Ok(meta) = fs::metadata(&disk_path) {
+        if let Ok(modified) = meta.modified() {
+            if modified.elapsed().unwrap_or_default() < Duration::from_secs(24 * 3600) {
+                if let Ok(raw) = fs::read_to_string(&disk_path) {
+                    if let Ok(map) = serde_json::from_str::<HashMap<String, (f64, f64)>>(&raw) {
+                        if map.len() >= 100 {
+                            return map;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut merged: HashMap<String, (f64, f64)> = HashMap::with_capacity(600);
+    for line in TFL_ALL_RAIL_LINES {
+        let url = format!("https://api.tfl.gov.uk/Line/{line}/StopPoints");
+        if let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    for (k, v) in trains::parse_tfl_stop_points_json(&text) {
+                        merged.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
+    }
+
+    if merged.len() >= 100 {
+        if let Ok(bytes) = serde_json::to_vec(&merged) {
+            let p = disk_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                write_atomic_file(&p, &bytes);
+            })
+            .await;
+        }
+    } else if let Ok(raw) = fs::read_to_string(&disk_path) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, (f64, f64)>>(&raw) {
+            return map;
+        }
+    }
+    merged
+}
+
 async fn run_global_trains_collector(state: AppState) {
     let mut prev_trains: Vec<trains::Train> = Vec::new();
     let mut cached_digitraffic: Vec<trains::Train> = Vec::new();
@@ -6774,23 +6851,37 @@ async fn run_global_trains_collector(state: AppState) {
     let mut cached_mbta: Vec<trains::Train> = Vec::new();
     let mut cached_irish: Vec<trains::Train> = Vec::new();
     let mut cached_amtraker: Vec<trains::Train> = Vec::new();
+    let mut cached_tfl_live: Vec<trains::Train> = Vec::new();
+    let mut cached_vbb: Vec<trains::Train> = Vec::new();
+    let mut cached_septa: Vec<trains::Train> = Vec::new();
     let mut cached_tfl: Vec<trains::RailLineStatus> = Vec::new();
+    let mut tfl_stops: HashMap<String, (f64, f64)> =
+        load_or_refresh_tfl_stops(&state.client, &state.cache_dir).await;
+    let mut tfl_stops_refreshed = Instant::now();
     let mut cycle: u64 = 0;
 
     loop {
         let now = Utc::now();
         let client = &state.client;
-        let poll_slow = cycle % 2 == 0;
+        let poll_slow = cycle % 3 == 0; // every 45s (3 * 15s)
+
+        if tfl_stops.is_empty() || tfl_stops_refreshed.elapsed() > Duration::from_secs(24 * 3600) {
+            let refreshed = load_or_refresh_tfl_stops(client, &state.cache_dir).await;
+            if !refreshed.is_empty() {
+                tfl_stops = refreshed;
+                tfl_stops_refreshed = Instant::now();
+            }
+        }
 
         let mut ok_sources: Vec<&'static str> = Vec::new();
 
-        // 1. Digitraffic Finland (every 30s)
+        // 1. Digitraffic Finland (every 15s)
         let digi_fut = async {
             let resp = client
                 .get("https://rata.digitraffic.fi/api/v1/train-locations/latest/")
                 .header("Digitraffic-User", "terra-mctl/0.3")
                 .header("Accept", "application/json, application/geo+json")
-                .timeout(Duration::from_secs(12))
+                .timeout(Duration::from_secs(10))
                 .send()
                 .await
                 .ok()?;
@@ -6802,7 +6893,7 @@ async fn run_global_trains_collector(state: AppState) {
             (!parsed.is_empty()).then_some(parsed)
         };
 
-        // 2. Entur Norway SIRI-VM (VYG, GOA, SJN) (every 30s)
+        // 2. Entur Norway SIRI-VM (VYG, GOA, SJN) (every 15s)
         let entur_fut = async {
             let mut merged = Vec::new();
             let mut any_ok = false;
@@ -6812,7 +6903,7 @@ async fn run_global_trains_collector(state: AppState) {
                     .get(&url)
                     .header("ET-Client-Name", "terra-mctl-observatory")
                     .header("Accept", "application/xml, text/xml")
-                    .timeout(Duration::from_secs(12))
+                    .timeout(Duration::from_secs(10))
                     .send()
                     .await
                 {
@@ -6827,12 +6918,12 @@ async fn run_global_trains_collector(state: AppState) {
             (any_ok && !merged.is_empty()).then_some(merged)
         };
 
-        // 3. Boston MBTA GTFS-RT (every 30s)
+        // 3. Boston MBTA GTFS-RT (every 15s)
         let mbta_fut = async {
             let resp = client
                 .get("https://cdn.mbta.com/realtime/VehiclePositions.json")
                 .header("Accept", "application/json")
-                .timeout(Duration::from_secs(12))
+                .timeout(Duration::from_secs(10))
                 .send()
                 .await
                 .ok()?;
@@ -6844,12 +6935,12 @@ async fn run_global_trains_collector(state: AppState) {
             (!parsed.is_empty()).then_some(parsed)
         };
 
-        // 4. Irish Rail XML (every 30s)
+        // 4. Irish Rail XML (every 15s)
         let irish_fut = async {
             let resp = client
                 .get("https://api.irishrail.ie/realtime/realtime.asmx/getCurrentTrainsXML")
                 .header("Accept", "application/xml, text/xml")
-                .timeout(Duration::from_secs(12))
+                .timeout(Duration::from_secs(10))
                 .send()
                 .await
                 .ok()?;
@@ -6861,7 +6952,7 @@ async fn run_global_trains_collector(state: AppState) {
             (!parsed.is_empty()).then_some(parsed)
         };
 
-        // 5. Amtrak & VIA Rail via Amtraker v3 (every 60s)
+        // 5. Amtrak & VIA Rail via Amtraker v3 (every 45s)
         let amtraker_fut = async {
             if !poll_slow {
                 return None;
@@ -6869,7 +6960,7 @@ async fn run_global_trains_collector(state: AppState) {
             let resp = client
                 .get("https://api-v3.amtraker.com/v3/trains")
                 .header("Accept", "application/json")
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(12))
                 .send()
                 .await
                 .ok()?;
@@ -6881,15 +6972,15 @@ async fn run_global_trains_collector(state: AppState) {
             (!parsed.is_empty()).then_some(parsed)
         };
 
-        // 6. TfL London Line Status (every 60s)
-        let tfl_fut = async {
+        // 6. TfL London Line Status (every 45s)
+        let tfl_status_fut = async {
             if !poll_slow {
                 return None;
             }
             let resp = client
                 .get("https://api.tfl.gov.uk/Line/Mode/tube,elizabeth-line,overground,dlr,national-rail/Status")
                 .header("Accept", "application/json")
-                .timeout(Duration::from_secs(12))
+                .timeout(Duration::from_secs(10))
                 .send()
                 .await
                 .ok()?;
@@ -6901,8 +6992,90 @@ async fn run_global_trains_collector(state: AppState) {
             (!parsed.is_empty()).then_some(parsed)
         };
 
-        let (digi_res, entur_res, mbta_res, irish_res, amtr_res, tfl_res) =
-            tokio::join!(digi_fut, entur_fut, mbta_fut, irish_fut, amtraker_fut, tfl_fut);
+        // 7. UK Transport for London Live Trains (Tube + Elizabeth Line + DLR + 6 Overground lines, every 15s)
+        let tfl_stops_ref = &tfl_stops;
+        let tfl_live_fut = async {
+            if tfl_stops_ref.is_empty() {
+                return None;
+            }
+            let mut merged = Vec::new();
+            for group in [
+                "bakerloo,central,circle,district,hammersmith-city,jubilee,metropolitan,northern,piccadilly,victoria,waterloo-city,elizabeth,dlr",
+                "liberty,lioness,mildmay,suffragette,weaver,windrush",
+            ] {
+                let url = format!("https://api.tfl.gov.uk/Line/{group}/Arrivals");
+                if let Ok(resp) = client
+                    .get(&url)
+                    .header("Accept", "application/json")
+                    .timeout(Duration::from_secs(12))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(text) = resp.text().await {
+                            merged.extend(trains::parse_tfl_arrivals_trains(&text, tfl_stops_ref, now));
+                        }
+                    }
+                }
+            }
+            (!merged.is_empty()).then_some(merged)
+        };
+
+        // 8. Germany VBB / HAFAS Live Rail Radar (ICE/RE/RB/S-Bahn/U-Bahn, every 15s)
+        let vbb_fut = async {
+            let resp = client
+                .get("https://v6.vbb.transport.rest/radar?north=53.6&west=11.2&south=51.1&east=15.0&results=250&suburban=true&subway=true&tram=false&bus=false&ferry=false&express=true&regional=true")
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            let parsed = trains::parse_vbb_radar_trains(&text, now);
+            (!parsed.is_empty()).then_some(parsed)
+        };
+
+        // 9. US SEPTA Philadelphia Regional Rail (every 15s)
+        let septa_fut = async {
+            let resp = client
+                .get("https://www3.septa.org/api/TrainView/index.php")
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            let parsed = trains::parse_septa_trainview_json(&text, now);
+            (!parsed.is_empty()).then_some(parsed)
+        };
+
+        let (
+            digi_res,
+            entur_res,
+            mbta_res,
+            irish_res,
+            amtr_res,
+            tfl_res,
+            tfl_live_res,
+            vbb_res,
+            septa_res,
+        ) = tokio::join!(
+            digi_fut,
+            entur_fut,
+            mbta_fut,
+            irish_fut,
+            amtraker_fut,
+            tfl_status_fut,
+            tfl_live_fut,
+            vbb_fut,
+            septa_fut,
+        );
 
         if let Some(v) = digi_res {
             cached_digitraffic = v;
@@ -6924,6 +7097,18 @@ async fn run_global_trains_collector(state: AppState) {
             cached_amtraker = v;
             ok_sources.push("AMTR");
         }
+        if let Some(v) = tfl_live_res {
+            cached_tfl_live = v;
+            ok_sources.push("UK");
+        }
+        if let Some(v) = vbb_res {
+            cached_vbb = v;
+            ok_sources.push("DE");
+        }
+        if let Some(v) = septa_res {
+            cached_septa = v;
+            ok_sources.push("SEPTA");
+        }
         if let Some(v) = tfl_res {
             cached_tfl = v;
             ok_sources.push("TFL");
@@ -6936,12 +7121,18 @@ async fn run_global_trains_collector(state: AppState) {
                 + cached_entur.len()
                 + cached_mbta.len()
                 + cached_irish.len()
-                + cached_amtraker.len(),
+                + cached_amtraker.len()
+                + cached_tfl_live.len()
+                + cached_vbb.len()
+                + cached_septa.len(),
         );
-        for t in cached_digitraffic
+        for t in cached_tfl_live
             .iter()
+            .chain(cached_vbb.iter())
+            .chain(cached_digitraffic.iter())
             .chain(cached_entur.iter())
             .chain(cached_mbta.iter())
+            .chain(cached_septa.iter())
             .chain(cached_irish.iter())
             .chain(cached_amtraker.iter())
         {
@@ -6993,14 +7184,14 @@ async fn run_global_trains_collector(state: AppState) {
                     updated_unix,
                 };
                 if !ok_sources.is_empty() {
-                    record_route_stat(&state, "/api/trains/global", 30, false, false, true).await;
+                    record_route_stat(&state, "/api/trains/global", 15, false, false, true).await;
                 }
             }
             prev_trains = combined;
         }
 
         cycle = cycle.wrapping_add(1);
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
     }
 }
 

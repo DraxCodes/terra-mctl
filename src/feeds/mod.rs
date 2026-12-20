@@ -3980,10 +3980,13 @@ async fn native_feed_supervisor(
                                     for (prov, pcnt) in &bundle.provider_counts {
                                         let eid = match prov.as_str() {
                                             "FI" | "digitraffic" => Some("trains.digitraffic"),
-                                            "NO" | "entur" => Some("trains.entur"),
-                                            "MBTA" | "mbta" => Some("trains.mbta"),
-                                            "IE" | "irishrail" => Some("trains.irishrail"),
-                                            "AMTRAK" | "amtrak" => Some("trains.amtrak"),
+                                            "NO" | "entur" | "entur-siri-vm" => Some("trains.entur"),
+                                            "MBTA" | "mbta" | "mbta-gtfs-rt" => Some("trains.mbta"),
+                                            "IE" | "irishrail" | "irish-rail" => Some("trains.irishrail"),
+                                            "AMTRAK" | "amtrak" | "amtraker" => Some("trains.amtrak"),
+                                            "UK" | "TFL-LIVE" | "tfl-arrivals" => Some("trains.tfl_live"),
+                                            "DE" | "VBB" | "vbb-radar" => Some("trains.vbb"),
+                                            "SEPTA" | "septa" => Some("trains.septa"),
                                             _ => None,
                                         };
                                         if let Some(id) = eid {
@@ -4184,6 +4187,56 @@ async fn native_feed_supervisor(
                         }
                     }
 
+                    // 6b. VBB Germany Live Rail Radar (ICE/RE/RB/S-Bahn/U-Bahn)
+                    let t0 = std::time::Instant::now();
+                    match client
+                        .get("https://v6.vbb.transport.rest/radar?north=53.6&west=11.2&south=51.1&east=15.0&results=250&suburban=true&subway=true&tram=false&bus=false&ferry=false&express=true&regional=true")
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => {
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = trains::parse_vbb_radar_trains(&txt, now);
+                                health::record_ok_shared(&health_reg, "trains.vbb", pts.len(), health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                                if !pts.is_empty() {
+                                    sources.push("DE");
+                                    combined.extend(pts);
+                                }
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            health::record_error_shared(&health_reg, "trains.vbb", Some(code), &format!("VBB HTTP {code}"), health::TransportKind::Direct, true);
+                        }
+                        Err(e) => {
+                            health::record_error_shared(&health_reg, "trains.vbb", None, &format!("VBB: {e}"), health::TransportKind::Direct, true);
+                        }
+                    }
+
+                    // 6c. SEPTA Philadelphia Regional Rail
+                    let t0 = std::time::Instant::now();
+                    match client.get("https://www3.septa.org/api/TrainView/index.php").send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let pts = trains::parse_septa_trainview_json(&txt, now);
+                                health::record_ok_shared(&health_reg, "trains.septa", pts.len(), health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                                if !pts.is_empty() {
+                                    sources.push("SEPTA");
+                                    combined.extend(pts);
+                                }
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            health::record_error_shared(&health_reg, "trains.septa", Some(code), &format!("SEPTA HTTP {code}"), health::TransportKind::Direct, true);
+                        }
+                        Err(e) => {
+                            health::record_error_shared(&health_reg, "trains.septa", None, &format!("SEPTA: {e}"), health::TransportKind::Direct, true);
+                        }
+                    }
+
                     if !combined.is_empty() {
                         let src_lbl = if sources.is_empty() {
                             "GLOBAL-RAIL".to_string()
@@ -4205,7 +4258,9 @@ async fn native_feed_supervisor(
                 }
 
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                // Relay serves cached RAM JSON cheaply -> poll every 10s for crisp live motion; direct mode stays polite at 25s
+                let sleep_secs = if used_relay { 10 } else { 25 };
+                tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
             }
         });
     }
@@ -5379,7 +5434,8 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                 }
 
                 cycle = cycle.wrapping_add(1);
-                gloo_timers::future::TimeoutFuture::new(30_000).await;
+                let wait_ms = if relay.is_some() { 10_000 } else { 25_000 };
+                gloo_timers::future::TimeoutFuture::new(wait_ms).await;
             }
         });
     }
@@ -5842,7 +5898,8 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                         }
                     }
                 }
-                gloo_timers::future::TimeoutFuture::new(30_000).await;
+                let wait_ms = if relay.is_some() { 10_000 } else { 25_000 };
+                gloo_timers::future::TimeoutFuture::new(wait_ms).await;
             }
         });
     }
