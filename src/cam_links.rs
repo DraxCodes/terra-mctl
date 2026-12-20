@@ -172,6 +172,31 @@ fn selection_position(telemetry: &TelemetryState, geo: &GeoDataset) -> Option<(P
             .iter()
             .find(|r| &r.id == id)
             .map(|r| ((r.lat_deg, r.lon_deg), CITY)),
+        WeatherBalloon(id) => telemetry
+            .weather_balloons
+            .iter()
+            .find(|b| &b.id == id)
+            .map(|b| ((b.lat_deg, b.lon_deg), AVIATION)),
+        AirportDelay(iata) => telemetry
+            .airport_delays
+            .iter()
+            .find(|d| &d.iata == iata)
+            .map(|d| ((d.lat_deg, d.lon_deg), AVIATION)),
+        TideGauge(code) => telemetry
+            .tide_gauges
+            .iter()
+            .find(|t| &t.code == code)
+            .map(|t| ((t.lat_deg, t.lon_deg), COAST)),
+        Chokepoint(id) => telemetry
+            .chokepoints
+            .iter()
+            .find(|c| &c.id == id)
+            .map(|c| ((c.lat_deg, c.lon_deg), COAST)),
+        RiverFlood(id) => telemetry
+            .river_floods
+            .iter()
+            .find(|f| &f.id == id)
+            .map(|f| ((f.lat_deg, f.lon_deg), HAZARD)),
         WeatherPoint => telemetry
             .selected_weather
             .as_ref()

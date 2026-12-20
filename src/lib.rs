@@ -389,6 +389,31 @@ impl TerraApp {
                     self.camera.fly_to(rs.lat_deg, rs.lon_deg, 0.0, 45.0);
                 }
             }
+            SelectedTarget::WeatherBalloon(id) => {
+                if let Some(b) = tele.weather_balloons.iter().find(|b| b.id == *id) {
+                    self.camera.fly_to(b.lat_deg, b.lon_deg, b.alt_m / 1000.0, 320.0);
+                }
+            }
+            SelectedTarget::AirportDelay(iata) => {
+                if let Some(d) = tele.airport_delays.iter().find(|d| d.iata == *iata) {
+                    self.camera.fly_to(d.lat_deg, d.lon_deg, 0.0, 120.0);
+                }
+            }
+            SelectedTarget::TideGauge(code) => {
+                if let Some(t) = tele.tide_gauges.iter().find(|t| t.code == *code) {
+                    self.camera.fly_to(t.lat_deg, t.lon_deg, 0.0, 140.0);
+                }
+            }
+            SelectedTarget::Chokepoint(id) => {
+                if let Some(c) = tele.chokepoints.iter().find(|c| c.id == *id) {
+                    self.camera.fly_to(c.lat_deg, c.lon_deg, 0.0, 620.0);
+                }
+            }
+            SelectedTarget::RiverFlood(id) => {
+                if let Some(f) = tele.river_floods.iter().find(|f| f.id == *id) {
+                    self.camera.fly_to(f.lat_deg, f.lon_deg, 0.0, 380.0);
+                }
+            }
         }
     }
 
@@ -699,6 +724,72 @@ impl TerraApp {
                             best_dist = d;
                             best_target = Some(SelectedTarget::RailStatus(rs.id.clone()));
                         }
+                    }
+                }
+            }
+        }
+        if self.config.layers.weather_balloons {
+            for b in &tele.weather_balloons {
+                let vis_alt_m = (b.alt_m.clamp(0.0, 42_000.0) * 6.5).max(18_000.0);
+                let g = geodetic_to_world_vec3(b.lat_deg, b.lon_deg, vis_alt_m);
+                let f = geodetic_to_flat_vec2(b.lat_deg, b.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::WeatherBalloon(b.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.airport_delays {
+            for ad in &tele.airport_delays {
+                let g = geodetic_to_world_vec3(ad.lat_deg, ad.lon_deg, 5_100.0);
+                let f = geodetic_to_flat_vec2(ad.lat_deg, ad.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::AirportDelay(ad.iata.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.tide_gauges {
+            for tg in &tele.tide_gauges {
+                let g = geodetic_to_world_vec3(tg.lat_deg, tg.lon_deg, 4_100.0);
+                let f = geodetic_to_flat_vec2(tg.lat_deg, tg.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::TideGauge(tg.code.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.chokepoints {
+            for cp in &tele.chokepoints {
+                let g = geodetic_to_world_vec3(cp.lat_deg, cp.lon_deg, 4_950.0);
+                let f = geodetic_to_flat_vec2(cp.lat_deg, cp.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::Chokepoint(cp.id.clone()));
+                    }
+                }
+            }
+        }
+        if self.config.layers.river_floods {
+            for rf in &tele.river_floods {
+                let g = geodetic_to_world_vec3(rf.lat_deg, rf.lon_deg, 4_550.0);
+                let f = geodetic_to_flat_vec2(rf.lat_deg, rf.lon_deg);
+                if let Some((screen, _)) = cam.project_to_screen(g, f) {
+                    let d = screen.distance(click);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_target = Some(SelectedTarget::RiverFlood(rf.id.clone()));
                     }
                 }
             }

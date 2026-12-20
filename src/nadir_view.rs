@@ -456,6 +456,67 @@ pub fn resolve_nadir_target(
                 is_moving: false,
             })
         }
+        SelectedTarget::WeatherBalloon(id) => {
+            let b = telemetry.weather_balloons.iter().find(|b| &b.id == id)?;
+            let alt_km = (b.alt_m / 1000.0).max(0.2);
+            Some(NadirTargetInfo {
+                lat_deg: b.lat_deg,
+                lon_deg: b.lon_deg,
+                alt_km,
+                heading_deg: Some(b.heading_deg as f64),
+                base_swath_km: (alt_km * 0.55).clamp(1.2, 24.0),
+                is_orbital: false,
+                is_moving: true,
+            })
+        }
+        SelectedTarget::AirportDelay(iata) => {
+            let d = telemetry.airport_delays.iter().find(|d| &d.iata == iata)?;
+            Some(NadirTargetInfo {
+                lat_deg: d.lat_deg,
+                lon_deg: d.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                base_swath_km: 4.5,
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
+        SelectedTarget::TideGauge(code) => {
+            let tg = telemetry.tide_gauges.iter().find(|t| &t.code == code)?;
+            Some(NadirTargetInfo {
+                lat_deg: tg.lat_deg,
+                lon_deg: tg.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                base_swath_km: 2.2,
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
+        SelectedTarget::Chokepoint(id) => {
+            let cp = telemetry.chokepoints.iter().find(|c| &c.id == id)?;
+            Some(NadirTargetInfo {
+                lat_deg: cp.lat_deg,
+                lon_deg: cp.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                base_swath_km: 32.0,
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
+        SelectedTarget::RiverFlood(id) => {
+            let rf = telemetry.river_floods.iter().find(|f| &f.id == id)?;
+            Some(NadirTargetInfo {
+                lat_deg: rf.lat_deg,
+                lon_deg: rf.lon_deg,
+                alt_km: 0.0,
+                heading_deg: None,
+                base_swath_km: 14.0,
+                is_orbital: false,
+                is_moving: false,
+            })
+        }
     }
 }
 

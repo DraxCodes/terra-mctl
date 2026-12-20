@@ -1866,6 +1866,33 @@ fn draw_left_layer_browser(
                                 Some("TRUNK"),
                                 pal,
                             );
+                            layer_feed_row_meta(
+                                ui,
+                                "Weather Balloons",
+                                &mut config.layers.weather_balloons,
+                                &format_commas_u64(telemetry.weather_balloons.len() as u64),
+                                &telemetry.sondehub_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "FAA Airport Delays",
+                                &mut config.layers.airport_delays,
+                                &format_commas_u64(telemetry.airport_delays.len() as u64),
+                                &telemetry.faa_nas_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Maritime Chokepoints",
+                                &mut config.layers.chokepoints,
+                                &format_commas_u64(telemetry.chokepoints.len() as u64),
+                                &telemetry.portwatch_meta,
+                                now,
+                                pal,
+                            );
                         });
 
                         // ---- 2b. GLOBAL RAIL & TRANSIT (Phase 1) ----
@@ -1943,6 +1970,24 @@ fn draw_left_layer_browser(
                                 &mut config.layers.ocean_buoys,
                                 &format_commas_u64(ndbc_cnt as u64),
                                 &telemetry.buoy_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "IOC Tide Gauges",
+                                &mut config.layers.tide_gauges,
+                                &format_commas_u64(telemetry.tide_gauges.len() as u64),
+                                &telemetry.ioc_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Major River Floods",
+                                &mut config.layers.river_floods,
+                                &format_commas_u64(telemetry.river_floods.len() as u64),
+                                &telemetry.flood_meta,
                                 now,
                                 pal,
                             );
@@ -3393,6 +3438,11 @@ fn target_kind_header(sel: &SelectedTarget) -> &'static str {
         SelectedTarget::NearEarthObject(_) => "TGT // NEAR-EARTH ASTEROID",
         SelectedTarget::Train(_) => "TGT // LIVE RAIL SERVICE",
         SelectedTarget::RailStatus(_) => "TGT // LONDON TFL RAIL STATUS",
+        SelectedTarget::WeatherBalloon(_) => "TGT // SONDEHUB RADIOSONDE",
+        SelectedTarget::AirportDelay(_) => "TGT // FAA NAS AIRPORT DELAY",
+        SelectedTarget::TideGauge(_) => "TGT // IOC SEA-LEVEL GAUGE",
+        SelectedTarget::Chokepoint(_) => "TGT // IMF PORTWATCH STRAIT",
+        SelectedTarget::RiverFlood(_) => "TGT // RIVER DISCHARGE GAUGE",
     }
 }
 
@@ -4526,6 +4576,116 @@ fn draw_target_details(
                 }
                 kv_row(ui, "UPDATED", &rs.updated_at.format("%H:%M:%S UTC").to_string(), pal.text_dim, pal);
                 kv_row(ui, "SOURCE", &rs.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::WeatherBalloon(id) => {
+            let Some(b) = telemetry.weather_balloons.iter().find(|b| &b.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let desc = b.burst_detected || b.vel_v_mps < -1.5;
+            draw_inspector_title(
+                ui,
+                &format!("{} ({})", b.serial, b.sonde_type),
+                if desc { "DESCENDING" } else { "ASCENDING" },
+                if desc { pal.warn } else { pal.info },
+                pal,
+            );
+            crate::dossier::draw_primary_metric_strip(
+                ui,
+                &[
+                    ("ALT", format!("{:.1} km", b.alt_m / 1000.0), pal.ok),
+                    ("CLIMB", format!("{:+.1} m/s", b.vel_v_mps), pal.info),
+                    (
+                        "TEMP",
+                        b.temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into()),
+                        pal.warn,
+                    ),
+                ],
+                pal,
+            );
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "WIND", &format!("{:.1} m/s · {:03.0}°", b.vel_h_mps, b.heading_deg), pal.text, pal);
+                if let Some(h) = b.humidity_pct {
+                    kv_row(ui, "HUMIDITY", &format!("{h:.0}%"), pal.text, pal);
+                }
+                if let Some(p) = b.pressure_hpa {
+                    kv_row(ui, "PRESSURE", &format!("{p:.1} hPa"), pal.info, pal);
+                }
+                kv_row(ui, "POSITION", &format!("{:.4}°, {:.4}°", b.lat_deg, b.lon_deg), pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &b.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::AirportDelay(iata) => {
+            let Some(d) = telemetry.airport_delays.iter().find(|d| &d.iata == iata).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let col = if d.is_ground_stop { pal.err } else { pal.warn };
+            draw_inspector_title(ui, &format!("{} — {}", d.iata, d.airport_name), &d.program_type, col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "REASON", &truncate_label(&d.reason, 40), pal.text, pal);
+                if let Some(avg) = d.avg_delay_mins {
+                    kv_row(ui, "AVG DELAY", &format!("{avg} min"), col, pal);
+                }
+                if let Some(mx) = d.max_delay_mins {
+                    kv_row(ui, "MAX DELAY", &format!("{mx} min"), pal.err, pal);
+                }
+                kv_row(ui, "UPDATED", &d.updated_at.format("%H:%M UTC").to_string(), pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &d.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::TideGauge(code) => {
+            let Some(tg) = telemetry.tide_gauges.iter().find(|t| &t.code == code).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            draw_inspector_title(ui, &format!("{} ({})", tg.location, tg.code), &tg.country, pal.info, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "SENSOR", &tg.sensor_type, pal.text, pal);
+                if let Some(lvl) = tg.last_level_m {
+                    kv_row(ui, "SEA LEVEL", &format!("{lvl:.2} m"), pal.ok, pal);
+                }
+                kv_row(ui, "STATUS", &tg.status, pal.ok, pal);
+                kv_row(ui, "COORDS", &format!("{:.4}°, {:.4}°", tg.lat_deg, tg.lon_deg), pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &tg.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::Chokepoint(id) => {
+            let Some(cp) = telemetry.chokepoints.iter().find(|c| &c.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let col = if cp.stress_norm > 0.65 { pal.err } else if cp.stress_norm > 0.35 { pal.warn } else { pal.ok };
+            draw_inspector_title(ui, &cp.name, &format!("OBS {}", cp.obs_date), col, pal);
+            crate::dossier::draw_primary_metric_strip(
+                ui,
+                &[
+                    ("TRANSITS", format!("{}", cp.transits_total), pal.ok),
+                    ("TANKERS", format!("{}", cp.transits_tanker), pal.warn),
+                    ("CARGO", format!("{}", cp.transits_cargo), pal.info),
+                ],
+                pal,
+            );
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "CAPACITY", &format!("{:.1}M MT", cp.capacity_mt / 1_000_000.0), pal.info, pal);
+                kv_row(ui, "NOTE", "Daily satellite AIS (typical ~7d lag)", pal.warn, pal);
+                kv_row(ui, "SOURCE", &cp.attribution, pal.text_dim, pal);
+            });
+        }
+        SelectedTarget::RiverFlood(id) => {
+            let Some(rf) = telemetry.river_floods.iter().find(|f| &f.id == id).cloned() else {
+                draw_missing_target(ui, pal);
+                return;
+            };
+            let col = if rf.ratio >= 2.0 { pal.err } else if rf.ratio >= 1.4 { pal.warn } else { pal.info };
+            draw_inspector_title(ui, &format!("{} River", rf.river_name), &format!("{:.2}× BASE", rf.ratio), col, pal);
+            draw_kv_box(ui, pal, |ui| {
+                kv_row(ui, "BASIN", &rf.basin, pal.text, pal);
+                kv_row(ui, "DISCHARGE", &format!("{:.0} m³/s", rf.discharge_m3s), col, pal);
+                kv_row(ui, "BASELINE", &format!("{:.0} m³/s", rf.baseline_m3s), pal.text_dim, pal);
+                kv_row(ui, "DATE", &rf.obs_date, pal.text_dim, pal);
+                kv_row(ui, "SOURCE", &rf.attribution, pal.text_dim, pal);
             });
         }
     }

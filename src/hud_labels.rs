@@ -2318,6 +2318,61 @@ fn draw_selected_target_callout<F>(
                 Some(rs.status_desc.clone()),
             )
         }
+        SelectedTarget::WeatherBalloon(id) => {
+            let Some(b) = telemetry.weather_balloons.iter().find(|b| &b.id == id) else {
+                return;
+            };
+            (
+                9.0_f32,
+                pal.info,
+                format!("SONDE // {}", truncate_label(&b.serial, 14)),
+                Some(format!("{:.1} km · {:+.1} m/s", b.alt_m / 1000.0, b.vel_v_mps)),
+            )
+        }
+        SelectedTarget::AirportDelay(iata) => {
+            let Some(d) = telemetry.airport_delays.iter().find(|d| &d.iata == iata) else {
+                return;
+            };
+            (
+                10.0_f32,
+                if d.is_ground_stop { pal.err } else { pal.warn },
+                format!("FAA // {} {}", d.iata, d.program_type),
+                Some(truncate_label(&d.reason, 28)),
+            )
+        }
+        SelectedTarget::TideGauge(code) => {
+            let Some(tg) = telemetry.tide_gauges.iter().find(|t| &t.code == code) else {
+                return;
+            };
+            (
+                8.0_f32,
+                pal.info,
+                format!("IOC // {}", truncate_label(&tg.location, 18)),
+                Some(tg.country.clone()),
+            )
+        }
+        SelectedTarget::Chokepoint(id) => {
+            let Some(cp) = telemetry.chokepoints.iter().find(|c| &c.id == id) else {
+                return;
+            };
+            (
+                10.0_f32,
+                pal.ok,
+                format!("STRAIT // {}", truncate_label(&cp.name, 18)),
+                Some(format!("{} transits/d ({})", cp.transits_total, cp.obs_date)),
+            )
+        }
+        SelectedTarget::RiverFlood(id) => {
+            let Some(rf) = telemetry.river_floods.iter().find(|f| &f.id == id) else {
+                return;
+            };
+            (
+                9.0_f32,
+                if rf.ratio >= 1.5 { pal.warn } else { pal.info },
+                format!("RIVER // {}", truncate_label(&rf.river_name, 16)),
+                Some(format!("{:.0} m³/s ({:.2}×)", rf.discharge_m3s, rf.ratio)),
+            )
+        }
     };
 
     draw_tactical_callout(

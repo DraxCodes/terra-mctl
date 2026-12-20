@@ -14,6 +14,7 @@ pub mod global_intel;
 pub mod health;
 pub mod news;
 pub mod ocean;
+pub mod research_alpha;
 pub mod satellites;
 pub mod ships;
 pub mod space_weather;
@@ -109,6 +110,11 @@ pub enum SelectedTarget {
     NearEarthObject(String),
     Train(String),
     RailStatus(String),
+    WeatherBalloon(String),
+    AirportDelay(String),
+    TideGauge(String),
+    Chokepoint(String),
+    RiverFlood(String),
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +204,20 @@ pub struct TelemetryState {
     pub trains_meta: FeedMeta,
     pub rail_statuses: Vec<trains::RailLineStatus>,
     pub rail_status_meta: FeedMeta,
+    // Phases 2–4 Extended Live Telemetry (SondeHub, FAA NAS, IOC Tide Gauges, IMF PortWatch, EMSC, Smithsonian, Sensor.Community, Open-Meteo Flood)
+    pub weather_balloons: Vec<research_alpha::WeatherBalloon>,
+    pub sondehub_meta: FeedMeta,
+    pub airport_delays: Vec<research_alpha::AirportDelay>,
+    pub faa_nas_meta: FeedMeta,
+    pub tide_gauges: Vec<research_alpha::TideGauge>,
+    pub ioc_meta: FeedMeta,
+    pub chokepoints: Vec<research_alpha::MaritimeChokepoint>,
+    pub portwatch_meta: FeedMeta,
+    pub river_floods: Vec<research_alpha::RiverFloodGauge>,
+    pub flood_meta: FeedMeta,
+    pub emsc_meta: FeedMeta,
+    pub smithsonian_meta: FeedMeta,
+    pub sensor_comm_meta: FeedMeta,
     // Ocean Science
     pub buoys: Vec<OceanBuoy>,
     pub buoy_meta: FeedMeta,
@@ -450,6 +470,19 @@ impl TelemetryState {
             trains_meta: FeedMeta::default(),
             rail_statuses: Vec::new(),
             rail_status_meta: FeedMeta::default(),
+            weather_balloons: Vec::new(),
+            sondehub_meta: FeedMeta::default(),
+            airport_delays: Vec::new(),
+            faa_nas_meta: FeedMeta::default(),
+            tide_gauges: Vec::new(),
+            ioc_meta: FeedMeta::default(),
+            chokepoints: Vec::new(),
+            portwatch_meta: FeedMeta::default(),
+            river_floods: Vec::new(),
+            flood_meta: FeedMeta::default(),
+            emsc_meta: FeedMeta::default(),
+            smithsonian_meta: FeedMeta::default(),
+            sensor_comm_meta: FeedMeta::default(),
             buoys: Vec::new(),
             buoy_meta: FeedMeta::default(),
             argo_floats: Vec::new(),
@@ -4106,6 +4139,307 @@ async fn native_feed_supervisor(
         });
     }
 
+    // 15. Phases 2–4 Live Research Feeds (SondeHub, FAA NAS, IOC Sea-Level, IMF PortWatch, EMSC, Smithsonian Volcanoes, Sensor.Community, Open-Meteo Flood)
+    {
+        let client = client.clone();
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let health_reg = Arc::clone(&health_reg);
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            let mut cycle: u64 = 0;
+            let trp = transport_for_relay(&relay);
+            while is_active_gen(&gen_arc, my_gen) {
+                let now = Utc::now();
+
+                // --- Phase 2: SondeHub Weather Balloons (every 2m) ---
+                {
+                    let url = match relay.as_deref() {
+                        Some(r) => format!("{}/api/atmosphere/sondehub", r.trim_end_matches('/')),
+                        None => "https://api.v2.sondehub.org/sondes?lat=30&lon=0&distance=20000000".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let items = research_alpha::parse_sondehub_json(&txt, now);
+                                let cnt = items.len();
+                                if let Ok(mut g) = state.lock() {
+                                    g.weather_balloons = items;
+                                    g.sondehub_meta.mark_live("SONDEHUB-V2");
+                                }
+                                health::record_ok_shared(&health_reg, "atmosphere.sondehub", cnt, trp, Some(lat), Some(200), &tag);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("SondeHub HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.sondehub_meta.mark_http_error(code, "SondeHub"); }
+                            health::record_error_shared(&health_reg, "atmosphere.sondehub", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("SondeHub: {e}");
+                            if let Ok(mut g) = state.lock() { g.sondehub_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "atmosphere.sondehub", None, &msg, trp, true);
+                        }
+                    }
+                }
+
+                // --- Phase 2: FAA NAS Airport Delays (every 2m) ---
+                {
+                    let url = match relay.as_deref() {
+                        Some(r) => format!("{}/api/aviation/faa-nas", r.trim_end_matches('/')),
+                        None => "https://nasstatus.faa.gov/api/airport-status-information".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let items = research_alpha::parse_faa_nas_xml(&txt, now);
+                                let cnt = items.len();
+                                if let Ok(mut g) = state.lock() {
+                                    g.airport_delays = items;
+                                    g.faa_nas_meta.mark_live("FAA-NAS-XML");
+                                }
+                                health::record_ok_shared(&health_reg, "aviation.faa_nas", cnt, trp, Some(lat), Some(200), &tag);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("FAA NAS HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.faa_nas_meta.mark_http_error(code, "FAA NAS"); }
+                            health::record_error_shared(&health_reg, "aviation.faa_nas", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("FAA NAS: {e}");
+                            if let Ok(mut g) = state.lock() { g.faa_nas_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "aviation.faa_nas", None, &msg, trp, true);
+                        }
+                    }
+                }
+
+                // --- Phase 4: EMSC Rapid Seismic (every 2m, deduplicated into USGS) ---
+                {
+                    let url = match relay.as_deref() {
+                        Some(r) => format!("{}/api/hazards/emsc", r.trim_end_matches('/')),
+                        None => "https://www.seismicportal.eu/fdsnws/event/1/query?format=json&limit=100".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let emsc = research_alpha::parse_emsc_geojson(&txt);
+                                let cnt = emsc.len();
+                                if let Ok(mut g) = state.lock() {
+                                    research_alpha::merge_emsc_into_usgs(&mut g.earthquakes, emsc);
+                                    g.emsc_meta.mark_live("EMSC-FDSN");
+                                    g.ticker_dirty = true;
+                                }
+                                health::record_ok_shared(&health_reg, "hazards.emsc", cnt, trp, Some(lat), Some(200), &tag);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("EMSC HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.emsc_meta.mark_http_error(code, "EMSC"); }
+                            health::record_error_shared(&health_reg, "hazards.emsc", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("EMSC: {e}");
+                            if let Ok(mut g) = state.lock() { g.emsc_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "hazards.emsc", None, &msg, trp, true);
+                        }
+                    }
+                }
+
+                // --- Phase 3 & 4 slower-cadence feeds (every 15m = cycle % 8 == 0) ---
+                if cycle % 8 == 0 {
+                    // Sensor.Community PM2.5 spatial-binned QC
+                    let url = match relay.as_deref() {
+                        Some(r) => format!("{}/api/air/sensor-community", r.trim_end_matches('/')),
+                        None => "https://data.sensor.community/static/v2/data.1h.json".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let binned = research_alpha::parse_sensor_community_binned(&txt, now);
+                                let cnt = binned.len();
+                                if let Ok(mut g) = state.lock() {
+                                    g.air_quality_stations.retain(|s| !s.id.starts_with("sc:"));
+                                    g.air_quality_stations.extend(binned);
+                                    g.sensor_comm_meta.mark_live("SENSOR.COMMUNITY");
+                                }
+                                health::record_ok_shared(&health_reg, "weather.sensor_community", cnt, trp, Some(lat), Some(200), &tag);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("Sensor.Community HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.sensor_comm_meta.mark_http_error(code, "Sensor.Community"); }
+                            health::record_error_shared(&health_reg, "weather.sensor_community", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("Sensor.Community: {e}");
+                            if let Ok(mut g) = state.lock() { g.sensor_comm_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "weather.sensor_community", None, &msg, trp, true);
+                        }
+                    }
+                }
+
+                // --- Phase 3: IOC Sea-Level & IMF PortWatch + Phase 4: Smithsonian Volcanoes (every 30m = cycle % 15 == 0) ---
+                if cycle % 15 == 0 {
+                    // IOC Sea-Level Stations (v1)
+                    let url = match relay.as_deref() {
+                        Some(r) => format!("{}/api/ocean/ioc-stations", r.trim_end_matches('/')),
+                        None => "https://www.ioc-sealevelmonitoring.org/service.php?query=stationlist&format=json".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let gauges = research_alpha::parse_ioc_station_list(&txt, now);
+                                let cnt = gauges.len();
+                                if let Ok(mut g) = state.lock() {
+                                    g.tide_gauges = gauges;
+                                    g.ioc_meta.mark_live("UNESCO-IOC-V1");
+                                }
+                                health::record_ok_shared(&health_reg, "ocean.ioc_sealevel", cnt, trp, Some(lat), Some(200), &tag);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("IOC Sea-Level HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.ioc_meta.mark_http_error(code, "IOC Sea-Level"); }
+                            health::record_error_shared(&health_reg, "ocean.ioc_sealevel", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("IOC Sea-Level: {e}");
+                            if let Ok(mut g) = state.lock() { g.ioc_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "ocean.ioc_sealevel", None, &msg, trp, true);
+                        }
+                    }
+
+                    // IMF PortWatch Chokepoints
+                    let url = match relay.as_deref() {
+                        Some(r) => format!("{}/api/maritime/portwatch", r.trim_end_matches('/')),
+                        None => "https://services9.arcgis.com/weJ1QsnbMYJlCHdG/arcgis/rest/services/Daily_Chokepoints_Data/FeatureServer/0/query?where=1%3D1&outFields=*&orderByFields=date%20DESC&resultRecordCount=300&f=json".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let cps = research_alpha::parse_imf_portwatch_json(&txt);
+                                let cnt = cps.len();
+                                if let Ok(mut g) = state.lock() {
+                                    g.chokepoints = cps;
+                                    g.portwatch_meta.mark_live("IMF-PORTWATCH");
+                                }
+                                health::record_ok_shared(&health_reg, "maritime.portwatch", cnt, trp, Some(lat), Some(200), &tag);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("IMF PortWatch HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.portwatch_meta.mark_http_error(code, "IMF PortWatch"); }
+                            health::record_error_shared(&health_reg, "maritime.portwatch", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("IMF PortWatch: {e}");
+                            if let Ok(mut g) = state.lock() { g.portwatch_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "maritime.portwatch", None, &msg, trp, true);
+                        }
+                    }
+
+                    // Smithsonian Weekly Volcano Report RSS
+                    let url = match relay.as_deref() {
+                        Some(r) => format!("{}/api/hazards/smithsonian-volcanoes", r.trim_end_matches('/')),
+                        None => "https://volcano.si.edu/news/WeeklyVolcanoRSS.xml".to_string(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let vols = research_alpha::parse_smithsonian_volcano_rss(&txt, now);
+                                let cnt = vols.len();
+                                if let Ok(mut g) = state.lock() {
+                                    g.global_events.retain(|e| !e.id.starts_with("gvp:"));
+                                    g.global_events.extend(vols);
+                                    g.smithsonian_meta.mark_live("SMITHSONIAN-GVP");
+                                    g.ticker_dirty = true;
+                                }
+                                health::record_ok_shared(&health_reg, "hazards.smithsonian", cnt, trp, Some(lat), Some(200), &tag);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("Smithsonian GVP HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.smithsonian_meta.mark_http_error(code, "Smithsonian GVP"); }
+                            health::record_error_shared(&health_reg, "hazards.smithsonian", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("Smithsonian GVP: {e}");
+                            if let Ok(mut g) = state.lock() { g.smithsonian_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "hazards.smithsonian", None, &msg, trp, true);
+                        }
+                    }
+                }
+
+                // --- Phase 4: Open-Meteo Flood 32 Major River Basins (every 6h = cycle % 180 == 0, 4 calls/day!) ---
+                if cycle % 180 == 0 {
+                    let url = match relay.as_deref() {
+                        Some(r) => format!("{}/api/earth/floods", r.trim_end_matches('/')),
+                        None => research_alpha::open_meteo_flood_batch_url(),
+                    };
+                    let t0 = std::time::Instant::now();
+                    match client.get(&url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let tag = response_cache_tag(&r);
+                            let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            if let Ok(txt) = r.text().await {
+                                let floods = research_alpha::parse_open_meteo_flood_batch(&txt);
+                                let cnt = floods.len();
+                                if let Ok(mut g) = state.lock() {
+                                    g.river_floods = floods;
+                                    g.flood_meta.mark_live("OPEN-METEO-GLOFAS");
+                                }
+                                health::record_ok_shared(&health_reg, "hazards.openmeteo_flood", cnt, trp, Some(lat), Some(200), &tag);
+                            }
+                        }
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let msg = format!("Open-Meteo Flood HTTP {code}");
+                            if let Ok(mut g) = state.lock() { g.flood_meta.mark_http_error(code, "Open-Meteo Flood"); }
+                            health::record_error_shared(&health_reg, "hazards.openmeteo_flood", Some(code), &msg, trp, true);
+                        }
+                        Err(e) => {
+                            let msg = format!("Open-Meteo Flood: {e}");
+                            if let Ok(mut g) = state.lock() { g.flood_meta.mark_net_error(&msg); }
+                            health::record_error_shared(&health_reg, "hazards.openmeteo_flood", None, &msg, trp, true);
+                        }
+                    }
+                }
+
+                cycle = cycle.wrapping_add(1);
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            }
+        });
+    }
+
     // Keep tokio runtime alive until superseded by a newer feed generation
     while is_active_gen(&gen_arc, my_gen) {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -4724,6 +5058,84 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                     }
                 }
                 gloo_timers::future::TimeoutFuture::new(30_000).await;
+            }
+        });
+    }
+
+    // 5c. WASM Phases 2–4 (SondeHub, FAA NAS, IOC Sea-Level, IMF PortWatch, EMSC, Smithsonian, Sensor.Community, Open-Meteo Flood)
+    {
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            let mut cycle: u64 = 0;
+            while is_active_gen(&gen_arc, my_gen) {
+                let now = Utc::now();
+                let sh_url = match relay.as_deref() {
+                    Some(r) => format!("{}/api/atmosphere/sondehub", r.trim_end_matches('/')),
+                    None => "https://api.v2.sondehub.org/sondes?lat=30&lon=0&distance=20000000".to_string(),
+                };
+                if let Ok(txt) = wasm_fetch_text(&sh_url, &[]).await {
+                    let items = research_alpha::parse_sondehub_json(&txt, now);
+                    if let Ok(mut g) = state.lock() {
+                        g.weather_balloons = items;
+                        g.sondehub_meta.mark_live("SONDEHUB-V2");
+                    }
+                }
+                let emsc_url = match relay.as_deref() {
+                    Some(r) => format!("{}/api/hazards/emsc", r.trim_end_matches('/')),
+                    None => "https://www.seismicportal.eu/fdsnws/event/1/query?format=json&limit=100".to_string(),
+                };
+                if let Ok(txt) = wasm_fetch_text(&emsc_url, &[]).await {
+                    let emsc = research_alpha::parse_emsc_geojson(&txt);
+                    if let Ok(mut g) = state.lock() {
+                        research_alpha::merge_emsc_into_usgs(&mut g.earthquakes, emsc);
+                        g.emsc_meta.mark_live("EMSC-FDSN");
+                    }
+                }
+                if let Some(ref rbase) = relay {
+                    let rb = rbase.trim_end_matches('/');
+                    if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/aviation/faa-nas"), &[]).await {
+                        let items = research_alpha::parse_faa_nas_xml(&txt, now);
+                        if let Ok(mut g) = state.lock() {
+                            g.airport_delays = items;
+                            g.faa_nas_meta.mark_live("FAA-NAS-XML");
+                        }
+                    }
+                    if cycle % 10 == 0 {
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/ocean/ioc-stations"), &[]).await {
+                            let items = research_alpha::parse_ioc_station_list(&txt, now);
+                            if let Ok(mut g) = state.lock() {
+                                g.tide_gauges = items;
+                                g.ioc_meta.mark_live("UNESCO-IOC-V1");
+                            }
+                        }
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/maritime/portwatch"), &[]).await {
+                            let items = research_alpha::parse_imf_portwatch_json(&txt);
+                            if let Ok(mut g) = state.lock() {
+                                g.chokepoints = items;
+                                g.portwatch_meta.mark_live("IMF-PORTWATCH");
+                            }
+                        }
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/hazards/smithsonian-volcanoes"), &[]).await {
+                            let vols = research_alpha::parse_smithsonian_volcano_rss(&txt, now);
+                            if let Ok(mut g) = state.lock() {
+                                g.global_events.retain(|e| !e.id.starts_with("gvp:"));
+                                g.global_events.extend(vols);
+                                g.smithsonian_meta.mark_live("SMITHSONIAN-GVP");
+                            }
+                        }
+                        if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/earth/floods"), &[]).await {
+                            let items = research_alpha::parse_open_meteo_flood_batch(&txt);
+                            if let Ok(mut g) = state.lock() {
+                                g.river_floods = items;
+                                g.flood_meta.mark_live("OPEN-METEO-GLOFAS");
+                            }
+                        }
+                    }
+                }
+                cycle = cycle.wrapping_add(1);
+                gloo_timers::future::TimeoutFuture::new(120_000).await;
             }
         });
     }

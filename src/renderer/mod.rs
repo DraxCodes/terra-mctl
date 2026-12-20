@@ -3304,6 +3304,82 @@ impl PlanetRenderer {
             }
         }
 
+        // 2l-c. Phases 2–4: SondeHub Balloons, FAA NAS Delays, IOC Tide Gauges, IMF Chokepoints & River Floods
+        if config.layers.weather_balloons {
+            let sz = (7.2_f32 + (1.0_f32 - zoom) * 2.0_f32).clamp(6.2_f32, 9.8_f32);
+            for b in &telemetry.weather_balloons {
+                // Exaggerate stratospheric altitude cleanly above commercial flight levels
+                let vis_alt_m = (b.alt_m.clamp(0.0, 42_000.0) * 6.5).max(18_000.0);
+                let pg = geodetic_to_world_vec3(b.lat_deg, b.lon_deg, vis_alt_m);
+                let pf = geodetic_to_flat_vec2(b.lat_deg, b.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: b.heading_deg.to_radians(),
+                    size_px: sz,
+                    kind: 36,
+                    param1: if b.burst_detected || b.vel_v_mps < -1.5 { 1.0 } else { 0.0 },
+                });
+            }
+        }
+        if config.layers.airport_delays {
+            for d in &telemetry.airport_delays {
+                let pg = geodetic_to_world_vec3(d.lat_deg, d.lon_deg, 5_100.0);
+                let pf = geodetic_to_flat_vec2(d.lat_deg, d.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: if d.is_ground_stop { 11.5 } else { 9.2 },
+                    kind: 37,
+                    param1: if d.is_ground_stop { 1.0 } else { 0.25 },
+                });
+            }
+        }
+        if config.layers.tide_gauges {
+            let sz = (5.4_f32 + (1.0_f32 - zoom) * 1.8_f32).clamp(4.8_f32, 8.0_f32);
+            for tg in &telemetry.tide_gauges {
+                let pg = geodetic_to_world_vec3(tg.lat_deg, tg.lon_deg, 4_100.0);
+                let pf = geodetic_to_flat_vec2(tg.lat_deg, tg.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: sz,
+                    kind: 38,
+                    param1: 0.5,
+                });
+            }
+        }
+        if config.layers.chokepoints {
+            for cp in &telemetry.chokepoints {
+                let pg = geodetic_to_world_vec3(cp.lat_deg, cp.lon_deg, 4_950.0);
+                let pf = geodetic_to_flat_vec2(cp.lat_deg, cp.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 10.5,
+                    kind: 39,
+                    param1: cp.stress_norm,
+                });
+            }
+        }
+        if config.layers.river_floods {
+            for rf in &telemetry.river_floods {
+                let pg = geodetic_to_world_vec3(rf.lat_deg, rf.lon_deg, 4_550.0);
+                let pf = geodetic_to_flat_vec2(rf.lat_deg, rf.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: (7.0 + rf.severity_norm * 3.5).clamp(7.0, 11.0),
+                    kind: 40,
+                    param1: rf.severity_norm,
+                });
+            }
+        }
+
         // 2m. Selected target corner brackets (always drawn on top — suppressed for active Cockpit/Chase plane!)
         if let Some(sel) = &telemetry.selected {
             let hide_followed = matches!(
@@ -3823,6 +3899,47 @@ pub fn resolve_selected_pos(
                 (
                     geodetic_to_world_vec3(r.lat_deg, r.lon_deg, 4_450.0),
                     geodetic_to_flat_vec2(r.lat_deg, r.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::WeatherBalloon(id) => {
+            telemetry.weather_balloons.iter().find(|b| b.id == *id).map(|b| {
+                let vis_alt_m = (b.alt_m.clamp(0.0, 42_000.0) * 6.5).max(18_000.0);
+                (
+                    geodetic_to_world_vec3(b.lat_deg, b.lon_deg, vis_alt_m),
+                    geodetic_to_flat_vec2(b.lat_deg, b.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::AirportDelay(iata) => {
+            telemetry.airport_delays.iter().find(|d| d.iata == *iata).map(|d| {
+                (
+                    geodetic_to_world_vec3(d.lat_deg, d.lon_deg, 5_100.0),
+                    geodetic_to_flat_vec2(d.lat_deg, d.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::TideGauge(code) => {
+            telemetry.tide_gauges.iter().find(|t| t.code == *code).map(|t| {
+                (
+                    geodetic_to_world_vec3(t.lat_deg, t.lon_deg, 4_100.0),
+                    geodetic_to_flat_vec2(t.lat_deg, t.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::Chokepoint(id) => {
+            telemetry.chokepoints.iter().find(|c| c.id == *id).map(|c| {
+                (
+                    geodetic_to_world_vec3(c.lat_deg, c.lon_deg, 4_950.0),
+                    geodetic_to_flat_vec2(c.lat_deg, c.lon_deg),
+                )
+            })
+        }
+        SelectedTarget::RiverFlood(id) => {
+            telemetry.river_floods.iter().find(|f| f.id == *id).map(|f| {
+                (
+                    geodetic_to_world_vec3(f.lat_deg, f.lon_deg, 4_550.0),
+                    geodetic_to_flat_vec2(f.lat_deg, f.lon_deg),
                 )
             })
         }

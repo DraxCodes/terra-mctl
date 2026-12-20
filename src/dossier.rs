@@ -1719,6 +1719,45 @@ fn dossier_header_info(
                 ("RAIL LINE STATUS", id.clone(), "UNKNOWN".into(), pal.text_dim)
             }
         }
+        SelectedTarget::WeatherBalloon(id) => {
+            if let Some(b) = telemetry.weather_balloons.iter().find(|b| &b.id == id) {
+                let st = if b.burst_detected || b.vel_v_mps < -1.5 { "DESCENDING" } else { "ASCENDING" };
+                ("STRATOSPHERIC RADIOSONDE", format!("{} ({})", b.serial, b.sonde_type), st.into(), pal.info)
+            } else {
+                ("WEATHER BALLOON", id.clone(), "OFFLINE".into(), pal.text_dim)
+            }
+        }
+        SelectedTarget::AirportDelay(iata) => {
+            if let Some(d) = telemetry.airport_delays.iter().find(|d| &d.iata == iata) {
+                let col = if d.is_ground_stop { pal.err } else { pal.warn };
+                ("FAA NAS STATUS", format!("{} — {}", d.iata, d.airport_name), d.program_type.clone(), col)
+            } else {
+                ("FAA NAS STATUS", iata.clone(), "CLEAR".into(), pal.ok)
+            }
+        }
+        SelectedTarget::TideGauge(code) => {
+            if let Some(tg) = telemetry.tide_gauges.iter().find(|t| &t.code == code) {
+                ("IOC SEA-LEVEL GAUGE", format!("{} ({})", tg.location, tg.country), tg.status.to_ascii_uppercase(), pal.info)
+            } else {
+                ("TIDE GAUGE", code.clone(), "OFFLINE".into(), pal.text_dim)
+            }
+        }
+        SelectedTarget::Chokepoint(id) => {
+            if let Some(cp) = telemetry.chokepoints.iter().find(|c| &c.id == id) {
+                let col = if cp.stress_norm > 0.65 { pal.err } else if cp.stress_norm > 0.35 { pal.warn } else { pal.ok };
+                ("MARITIME CHOKEPOINT", cp.name.clone(), format!("OBS {}", cp.obs_date), col)
+            } else {
+                ("CHOKEPOINT", id.clone(), "OFFLINE".into(), pal.text_dim)
+            }
+        }
+        SelectedTarget::RiverFlood(id) => {
+            if let Some(rf) = telemetry.river_floods.iter().find(|f| &f.id == id) {
+                let col = if rf.severity_norm > 0.65 { pal.err } else if rf.severity_norm > 0.35 { pal.warn } else { pal.info };
+                ("RIVER HYDROLOGY", format!("{} ({})", rf.river_name, rf.basin), format!("{:.2}× BASELINE", rf.ratio), col)
+            } else {
+                ("RIVER GAUGE", id.clone(), "OFFLINE".into(), pal.text_dim)
+            }
+        }
         _ => ("TARGET DOSSIER", format!("{sel:?}"), "ACTIVE".into(), pal.accent),
     }
 }
@@ -1902,6 +1941,64 @@ fn draw_dossier_specs_column(
                             dossier_kv(ui, "REASON", reason, pal.text, pal);
                         }
                         dossier_kv(ui, "ATTRIBUTION", &rs.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::WeatherBalloon(id) => {
+                    if let Some(b) = telemetry.weather_balloons.iter().find(|b| &b.id == id) {
+                        dossier_kv(ui, "SERIAL / TYPE", &format!("{} · {}", b.serial, b.sonde_type), pal.accent_bright, pal);
+                        dossier_kv(ui, "ALTITUDE", &format!("{:.0} m ({:.1} km)", b.alt_m, b.alt_m / 1000.0), pal.ok, pal);
+                        dossier_kv(ui, "VERTICAL RATE", &format!("{:+.1} m/s", b.vel_v_mps), pal.info, pal);
+                        dossier_kv(ui, "WIND SPEED", &format!("{:.1} m/s · {:03.0}°", b.vel_h_mps, b.heading_deg), pal.text, pal);
+                        if let Some(t) = b.temp_c {
+                            dossier_kv(ui, "TEMPERATURE", &format!("{t:.1} °C"), pal.info, pal);
+                        }
+                        if let Some(h) = b.humidity_pct {
+                            dossier_kv(ui, "HUMIDITY", &format!("{h:.0}%"), pal.text, pal);
+                        }
+                        if let Some(p) = b.pressure_hpa {
+                            dossier_kv(ui, "PRESSURE", &format!("{p:.1} hPa"), pal.text, pal);
+                        }
+                        dossier_kv(ui, "ATTRIBUTION", &b.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::AirportDelay(iata) => {
+                    if let Some(d) = telemetry.airport_delays.iter().find(|d| &d.iata == iata) {
+                        dossier_kv(ui, "AIRPORT", &format!("{} — {}", d.iata, d.airport_name), pal.accent_bright, pal);
+                        dossier_kv(ui, "PROGRAM", &d.program_type, if d.is_ground_stop { pal.err } else { pal.warn }, pal);
+                        dossier_kv(ui, "REASON", &d.reason, pal.text, pal);
+                        if let Some(m) = d.avg_delay_mins {
+                            dossier_kv(ui, "AVG DELAY", &format!("{m} min"), pal.warn, pal);
+                        }
+                        dossier_kv(ui, "ATTRIBUTION", &d.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::TideGauge(code) => {
+                    if let Some(tg) = telemetry.tide_gauges.iter().find(|t| &t.code == code) {
+                        dossier_kv(ui, "STATION", &format!("{} ({})", tg.location, tg.code), pal.accent_bright, pal);
+                        dossier_kv(ui, "COUNTRY", &tg.country, pal.info, pal);
+                        dossier_kv(ui, "SENSOR", &tg.sensor_type, pal.text, pal);
+                        if let Some(lvl) = tg.last_level_m {
+                            dossier_kv(ui, "SEA LEVEL", &format!("{lvl:.2} m"), pal.ok, pal);
+                        }
+                        dossier_kv(ui, "ATTRIBUTION", &tg.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::Chokepoint(id) => {
+                    if let Some(cp) = telemetry.chokepoints.iter().find(|c| &c.id == id) {
+                        dossier_kv(ui, "CHOKEPOINT", &cp.name, pal.accent_bright, pal);
+                        dossier_kv(ui, "DAILY TRANSITS", &format!("{} total ({} tanker · {} cargo)", cp.transits_total, cp.transits_tanker, cp.transits_cargo), pal.ok, pal);
+                        dossier_kv(ui, "CAPACITY", &format!("{:.1}M MT", cp.capacity_mt / 1_000_000.0), pal.info, pal);
+                        dossier_kv(ui, "OBSERVATION DATE", &format!("{} (lagged daily AIS)", cp.obs_date), pal.warn, pal);
+                        dossier_kv(ui, "ATTRIBUTION", &cp.attribution, pal.text_dim, pal);
+                    }
+                }
+                SelectedTarget::RiverFlood(id) => {
+                    if let Some(rf) = telemetry.river_floods.iter().find(|f| &f.id == id) {
+                        dossier_kv(ui, "RIVER / BASIN", &format!("{} · {}", rf.river_name, rf.basin), pal.accent_bright, pal);
+                        dossier_kv(ui, "DISCHARGE", &format!("{:.0} m³/s (baseline {:.0})", rf.discharge_m3s, rf.baseline_m3s), pal.info, pal);
+                        dossier_kv(ui, "FLOW RATIO", &format!("{:.2}× normal", rf.ratio), if rf.ratio >= 1.5 { pal.warn } else { pal.ok }, pal);
+                        dossier_kv(ui, "DATE", &rf.obs_date, pal.text_dim, pal);
+                        dossier_kv(ui, "ATTRIBUTION", &rf.attribution, pal.text_dim, pal);
                     }
                 }
                 _ => {
