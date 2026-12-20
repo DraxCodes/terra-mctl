@@ -72,6 +72,12 @@ struct TerraApp {
     last_focus_lon: f64,
     last_focus_alt: f64,
     cam_settled_sec: f32,
+    /// Continuous pan velocity & light throttle for live zero-wait vector tile streaming
+    prev_vtile_lat: f64,
+    prev_vtile_lon: f64,
+    pan_vel_lat: f64,
+    pan_vel_lon: f64,
+    vtile_poll_accum: f32,
     #[cfg(not(target_arch = "wasm32"))]
     last_frame: Instant,
     #[cfg(target_arch = "wasm32")]
@@ -117,6 +123,11 @@ impl TerraApp {
             last_focus_lon: init_lon,
             last_focus_alt: init_alt,
             cam_settled_sec: 1.0,
+            prev_vtile_lat: init_lat,
+            prev_vtile_lon: init_lon,
+            pan_vel_lat: 0.0,
+            pan_vel_lon: 0.0,
+            vtile_poll_accum: 1.0,
             #[cfg(not(target_arch = "wasm32"))]
             last_frame: Instant::now(),
             #[cfg(target_arch = "wasm32")]
@@ -900,10 +911,45 @@ impl TerraApp {
             self.config.auto_rotate_speed,
         );
 
-        // Debounced zoom-in detail triggers (350ms settle window prevents burning API quotas mid-scroll!)
+        // Debounced zoom-in detail triggers for quota-sensitive external APIs,
+        // PLUS live zero-wait vector tile streaming during pan/zoom!
         // Uses camera.focus_lat_lon() so BOTH 3D Globe and 2D Flat Map trigger detail at the true focus!
         let cam_alt_km = self.camera.altitude_km();
+        let eff_ground_alt_km = self.camera.effective_ground_alt_km();
         let (focus_lat, focus_lon) = self.camera.focus_lat_lon();
+
+        // Smooth pan velocity vector for predictive vector-tile preloading
+        let step_dlat = focus_lat - self.prev_vtile_lat;
+        let mut step_dlon = focus_lon - self.prev_vtile_lon;
+        if step_dlon > 180.0 {
+            step_dlon -= 360.0;
+        } else if step_dlon < -180.0 {
+            step_dlon += 360.0;
+        }
+        self.prev_vtile_lat = focus_lat;
+        self.prev_vtile_lon = focus_lon;
+        self.pan_vel_lat = self.pan_vel_lat * 0.78 + step_dlat * 0.22;
+        self.pan_vel_lon = self.pan_vel_lon * 0.78 + step_dlon * 0.22;
+
+        // Live streaming vector tiles (20 Hz check, key-deduped in microseconds — ZERO 220ms drag stall!)
+        self.vtile_poll_accum += dt;
+        if self.config.layers.street_detail
+            && eff_ground_alt_km < 1_450.0
+            && self.vtile_poll_accum >= 0.045
+        {
+            self.vtile_poll_accum = 0.0;
+            request_vector_map_tiles(
+                self.telemetry.clone(),
+                focus_lat,
+                focus_lon,
+                eff_ground_alt_km,
+                self.camera.aspect,
+                self.pan_vel_lat,
+                self.pan_vel_lon,
+                self.config.relay_url.clone(),
+            );
+        }
+
         let moved = (focus_lat - self.last_focus_lat).abs() > 0.08
             || (focus_lon - self.last_focus_lon).abs() > 0.08
             || ((cam_alt_km - self.last_focus_alt).abs() / self.last_focus_alt.max(100.0)) > 0.035;
@@ -917,16 +963,6 @@ impl TerraApp {
         }
 
         if self.cam_settled_sec >= 0.22 {
-            if self.config.layers.street_detail && cam_alt_km < 1_400.0 {
-                request_vector_map_tiles(
-                    self.telemetry.clone(),
-                    focus_lat,
-                    focus_lon,
-                    cam_alt_km,
-                    self.camera.aspect,
-                    self.config.relay_url.clone(),
-                );
-            }
             if self.config.layers.street_detail && cam_alt_km < 250.0 {
                 request_street_labels(
                     self.telemetry.clone(),
@@ -1491,13 +1527,15 @@ pub fn render_headless_screenshot(
                 config.initial_altitude_km,
             );
         }
-        if config.layers.street_detail && config.initial_altitude_km < 1_400.0 {
+        if config.layers.street_detail && config.initial_altitude_km < 1_450.0 {
             request_vector_map_tiles(
                 telemetry.clone(),
                 config.initial_lat_deg,
                 config.initial_lon_deg,
                 config.initial_altitude_km,
                 config.screenshot_width as f64 / config.screenshot_height.max(1) as f64,
+                0.0,
+                0.0,
                 config.relay_url.clone(),
             );
         }

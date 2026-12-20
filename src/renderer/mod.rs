@@ -88,8 +88,8 @@ struct VectorMapUniforms {
     outline_col: [f32; 4],
 }
 
-const MAX_VEC_POLY_VERTS: usize = 380_000;
-const MAX_VEC_SEG_INSTS: usize = 260_000;
+const MAX_VEC_POLY_VERTS: usize = crate::feeds::vector_tiles::MAX_SCENE_POLY_VERTS;
+const MAX_VEC_SEG_INSTS: usize = crate::feeds::vector_tiles::MAX_SCENE_ROAD_SEGS;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -1403,12 +1403,15 @@ impl PlanetRenderer {
         }
 
         let alt_km_wx = camera.altitude_km();
+        let eff_alt_vec = camera.effective_ground_alt_km();
         let vec_opacity = if config.layers.street_detail && telemetry.vector_scene.valid {
-            ((1_350.0 - alt_km_wx) / 480.0).clamp(0.0, 1.0) as f32
+            ((1_420.0 - eff_alt_vec) / 460.0).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
-        let px_scale = ((18.0 / alt_km_wx.max(1.8)).powf(0.28)).clamp(0.75, 1.45) as f32;
+        // Smooth altitude-adaptive line width: crisp fine motorways at 750 km regional view (0.58x),
+        // rich detailed streets & buildings at 2-30 km metro zoom (0.95-1.40x).
+        let px_scale = ((20.0 / eff_alt_vec.max(1.8)).powf(0.24)).clamp(0.56, 1.42) as f32;
         let vec_uniforms = match config.theme {
             crate::config::StyleTheme::MctlGreen => VectorMapUniforms {
                 params: [vec_opacity, 0.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],

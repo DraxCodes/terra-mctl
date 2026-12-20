@@ -373,6 +373,19 @@ impl PlanetCamera {
         self.altitude_km
     }
 
+    /// Effective perspective-equivalent ground altitude (km) for viewport tile frustum sizing.
+    /// In 3D Globe mode equals `altitude_km`; in 2D Flat MCTL mode matches the exact orthographic
+    /// half-height so vector tiles fill 100% edge-to-edge in BOTH 3D and 2D projections!
+    pub fn effective_ground_alt_km(&self) -> f64 {
+        let m = self.morph as f64;
+        if m <= 0.001 {
+            return self.altitude_km;
+        }
+        let flat_half_h_km = self.flat_half_height() * 90.0 * 111.32;
+        let flat_equiv_alt = (flat_half_h_km / 0.383864).clamp(Self::MIN_ALTITUDE_KM, Self::MAX_ALTITUDE_KM);
+        self.altitude_km + (flat_equiv_alt - self.altitude_km) * m
+    }
+
     /// Ellipsoid-aware 3D eye: `surface_point + geodetic_up * (altitude_km + LAND_DATUM_KM) / WGS84_A_KM`.
     /// Offsetting by the 3.45 km land/street mesh datum ensures `altitude_km` is true height AGL above
     /// the rendered terrain & street-tile patch so zooming to 0.8 km NEVER plunges beneath the +3.2 km land mesh!

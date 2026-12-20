@@ -16,7 +16,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -272,11 +274,60 @@ struct PmtilesDirEntry {
     run_length: u32,
 }
 
+struct LeafDirLru {
+    entries: HashMap<(u64, u32), (u64, Arc<Vec<PmtilesDirEntry>>)>,
+    tick: u64,
+    max_entries: usize,
+}
+
+impl LeafDirLru {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(max_entries.min(512)),
+            tick: 0,
+            max_entries: max_entries.max(32),
+        }
+    }
+
+    fn get(&mut self, key: (u64, u32)) -> Option<Arc<Vec<PmtilesDirEntry>>> {
+        if let Some((t, arc)) = self.entries.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            *t = self.tick;
+            Some(Arc::clone(arc))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: (u64, u32), val: Arc<Vec<PmtilesDirEntry>>) {
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (self.tick, val));
+        if self.entries.len() > self.max_entries {
+            let target = (self.max_entries * 80) / 100;
+            let drop_n = self.entries.len().saturating_sub(target);
+            if drop_n > 0 {
+                let mut ages: Vec<((u64, u32), u64)> =
+                    self.entries.iter().map(|(&k, &(t, _))| (k, t)).collect();
+                ages.select_nth_unstable_by_key(drop_n, |&(_, t)| t);
+                for (k, _) in ages.into_iter().take(drop_n) {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 struct LoadedPmtiles {
     path: PathBuf,
+    file: File,
     file_size: u64,
     header: PmtilesHeader,
     root_entries: Vec<PmtilesDirEntry>,
+    leaf_cache: std::sync::Mutex<LeafDirLru>,
 }
 
 impl LoadedPmtiles {
@@ -286,9 +337,8 @@ impl LoadedPmtiles {
         if file_size < 127 {
             return None;
         }
-        let mut f = File::open(path).ok()?;
-        let mut hdr = [0u8; 127];
-        f.read_exact(&mut hdr).ok()?;
+        let f = File::open(path).ok()?;
+        let hdr = read_file_range_at(&f, path, 0, 127)?;
         if &hdr[0..7] != b"PMTiles" || hdr[7] != 3 {
             return None;
         }
@@ -305,20 +355,39 @@ impl LoadedPmtiles {
             min_zoom: hdr[100],
             max_zoom: hdr[101],
         };
-        let root_raw = read_file_range(&mut f, header.root_dir_offset, header.root_dir_length as usize)?;
+        let root_raw = read_file_range_at(
+            &f,
+            path,
+            header.root_dir_offset,
+            header.root_dir_length as usize,
+        )?;
         let root_bytes = pmtiles_decompress(&root_raw, header.internal_compression)?;
         let root_entries = parse_pmtiles_directory(&root_bytes)?;
         Some(Self {
             path: path.to_path_buf(),
+            file: f,
             file_size,
             header,
             root_entries,
+            leaf_cache: std::sync::Mutex::new(LeafDirLru::new(256)),
         })
     }
 
-    /// Look up and read raw MVT `.pbf` bytes for `(z, x, y)` from the local PMTiles v3 archive.
-    /// Returns `Ok(Some(bytes))` if tile exists, `Ok(None)` if empty ocean/absent tile.
-    fn get_tile(&self, z: u8, x: u32, y: u32) -> Result<Option<Vec<u8>>, String> {
+    fn leaf_cache_len(&self) -> usize {
+        self.leaf_cache.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Look up and read MVT `.pbf` bytes for `(z, x, y)` from the local PMTiles v3 archive.
+    /// Returns `Ok(Some((bytes, is_precompressed_gzip)))` if tile exists, `Ok(None)` if empty ocean/absent tile.
+    /// Uses cached Hilbert leaf directories (~12 MiB RAM LRU), lock-free `pread64` on Unix, and
+    /// zero-recompression gzip passthrough when `accept_gzip && tile_compression == 2`!
+    fn get_tile_for_wire(
+        &self,
+        z: u8,
+        x: u32,
+        y: u32,
+        accept_gzip: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
         if z < self.header.min_zoom || z > self.header.max_zoom {
             return Ok(None);
         }
@@ -327,7 +396,6 @@ impl LoadedPmtiles {
             return Ok(None);
         };
 
-        let mut f = File::open(&self.path).map_err(|e| format!("pmtiles open: {e}"))?;
         let mut current = entry;
         let mut depth = 0u8;
         while current.run_length == 0 {
@@ -335,42 +403,89 @@ impl LoadedPmtiles {
             if depth > 4 {
                 return Ok(None);
             }
-            let leaf_raw = read_file_range(
-                &mut f,
-                self.header.leaf_dirs_offset + current.offset,
-                current.length as usize,
-            )
-            .ok_or_else(|| "pmtiles leaf range read failed".to_string())?;
-            let leaf_bytes = pmtiles_decompress(&leaf_raw, self.header.internal_compression)
-                .ok_or_else(|| "pmtiles leaf decompress failed".to_string())?;
-            let leaf_entries = parse_pmtiles_directory(&leaf_bytes)
-                .ok_or_else(|| "pmtiles leaf directory parse failed".to_string())?;
+            let leaf_key = (current.offset, current.length);
+            let leaf_entries = if let Some(cached) = self
+                .leaf_cache
+                .lock()
+                .ok()
+                .and_then(|mut g| g.get(leaf_key))
+            {
+                cached
+            } else {
+                let leaf_raw = read_file_range_at(
+                    &self.file,
+                    &self.path,
+                    self.header.leaf_dirs_offset + current.offset,
+                    current.length as usize,
+                )
+                .ok_or_else(|| "pmtiles leaf range read failed".to_string())?;
+                let leaf_bytes = pmtiles_decompress(&leaf_raw, self.header.internal_compression)
+                    .ok_or_else(|| "pmtiles leaf decompress failed".to_string())?;
+                let parsed = Arc::new(
+                    parse_pmtiles_directory(&leaf_bytes)
+                        .ok_or_else(|| "pmtiles leaf directory parse failed".to_string())?,
+                );
+                if let Ok(mut g) = self.leaf_cache.lock() {
+                    g.insert(leaf_key, Arc::clone(&parsed));
+                }
+                parsed
+            };
+
             match find_dir_entry(&leaf_entries, tile_id) {
                 Some(next) => current = next,
                 None => return Ok(None),
             }
         }
 
-        let raw = read_file_range(
-            &mut f,
+        let raw = read_file_range_at(
+            &self.file,
+            &self.path,
             self.header.tile_data_offset + current.offset,
             current.length as usize,
         )
         .ok_or_else(|| "pmtiles tile range read failed".to_string())?;
+
+        // Zero-CPU passthrough when tile is already gzipped in planet.pmtiles AND client accepts gzip!
+        if self.header.tile_compression == 2 && accept_gzip {
+            return Ok(Some((raw, true)));
+        }
+
         let data = pmtiles_decompress(&raw, self.header.tile_compression)
             .ok_or_else(|| "pmtiles tile decompress failed".to_string())?;
-        Ok(Some(data))
+        Ok(Some((data, false)))
     }
 }
 
-fn read_file_range(f: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
+/// Lock-free stateless positional read (`pread64` on Linux/Unix -> zero `open()`/`close()` syscalls
+/// and 100% parallel reads across all CPU cores!). Falls back cleanly on non-Unix platforms.
+fn read_file_range_at(file: &File, path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
     if len == 0 || len > 32 * 1024 * 1024 {
         return None;
     }
-    f.seek(SeekFrom::Start(offset)).ok()?;
-    let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf).ok()?;
-    Some(buf)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let _ = path;
+        let mut buf = vec![0u8; len];
+        let mut done = 0usize;
+        while done < len {
+            let n = file.read_at(&mut buf[done..], offset + done as u64).ok()?;
+            if n == 0 {
+                return None;
+            }
+            done += n;
+        }
+        Some(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        let mut f = File::open(path).ok()?;
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
 }
 
 fn pmtiles_decompress(data: &[u8], compression: u8) -> Option<Vec<u8>> {
@@ -1666,37 +1781,72 @@ async fn run_global_satellites_collector(state: AppState) {
 // HTTP Server, Compression & Tile Handler
 // ============================================================================
 
-async fn read_http_head(stream: &TcpStream) -> Result<String, String> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-    let deadline = Instant::now() + REQUEST_READ_TIMEOUT;
+fn find_http_head_end(buf: &[u8]) -> Option<usize> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(pos + 4);
+    }
+    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+        return Some(pos + 2);
+    }
+    None
+}
+
+async fn read_http_head_buffered(
+    stream: &TcpStream,
+    read_buf: &mut Vec<u8>,
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    if let Some(end) = find_http_head_end(read_buf) {
+        let head: Vec<u8> = read_buf.drain(..end).collect();
+        return String::from_utf8(head)
+            .map(Some)
+            .map_err(|_| "Request head is not valid UTF-8".into());
+    }
+
+    let mut tmp = [0u8; 2048];
+    let deadline = Instant::now() + timeout;
 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            if read_buf.is_empty() {
+                // Clean keep-alive idle timeout between requests
+                return Ok(None);
+            }
             return Err("Timed out reading HTTP request".into());
         }
 
-        tokio::time::timeout(remaining, stream.readable())
-            .await
-            .map_err(|_| "Timed out waiting for readable socket".to_string())?
-            .map_err(|e| format!("Socket readable error: {e}"))?;
+        let readable = tokio::time::timeout(remaining, stream.readable()).await;
+        match readable {
+            Err(_) => {
+                if read_buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err("Timed out waiting for readable socket".into());
+            }
+            Ok(Err(e)) => return Err(format!("Socket readable error: {e}")),
+            Ok(Ok(())) => {}
+        }
 
         match stream.try_read(&mut tmp) {
             Ok(0) => {
-                if buf.is_empty() {
-                    return Ok(String::new());
+                if read_buf.is_empty() {
+                    return Ok(None);
                 }
-                break;
+                let head = std::mem::take(read_buf);
+                return String::from_utf8(head)
+                    .map(Some)
+                    .map_err(|_| "Request head is not valid UTF-8".into());
             }
             Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n")
-                    || buf.windows(2).any(|w| w == b"\n\n")
-                {
-                    break;
+                read_buf.extend_from_slice(&tmp[..n]);
+                if let Some(end) = find_http_head_end(read_buf) {
+                    let head: Vec<u8> = read_buf.drain(..end).collect();
+                    return String::from_utf8(head)
+                        .map(Some)
+                        .map_err(|_| "Request head is not valid UTF-8".into());
                 }
-                if buf.len() >= MAX_REQUEST_BYTES {
+                if read_buf.len() >= MAX_REQUEST_BYTES {
                     return Err("Request headers exceed maximum allowed size".into());
                 }
             }
@@ -1704,8 +1854,31 @@ async fn read_http_head(stream: &TcpStream) -> Result<String, String> {
             Err(e) => return Err(format!("Socket read error: {e}")),
         }
     }
+}
 
-    String::from_utf8(buf).map_err(|_| "Request head is not valid UTF-8".into())
+fn client_wants_keep_alive(raw_head: &str) -> bool {
+    let request_line = raw_head.lines().next().unwrap_or_default();
+    let is_http_10 = request_line.ends_with("HTTP/1.0");
+    let mut conn_close = false;
+    let mut conn_keep = false;
+    for line in raw_head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("connection") {
+                let low = v.to_ascii_lowercase();
+                if low.contains("close") {
+                    conn_close = true;
+                }
+                if low.contains("keep-alive") {
+                    conn_keep = true;
+                }
+            }
+        }
+    }
+    if is_http_10 {
+        conn_keep && !conn_close
+    } else {
+        !conn_close
+    }
 }
 
 async fn write_all(stream: &TcpStream, data: &[u8]) -> Result<(), String> {
@@ -1783,7 +1956,7 @@ async fn send_response(
     if !extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control")) {
         hdrs.push_str("Cache-Control: no-store\r\n");
     }
-    hdrs.push_str("Connection: close\r\n\r\n");
+    hdrs.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=15, max=256\r\n\r\n");
 
     write_all(stream, hdrs.as_bytes()).await?;
     if !wire_body.is_empty() {
@@ -1888,9 +2061,28 @@ async fn handle_tile_request(
     if use_pmtiles {
         let pm_opt = state.pmtiles.read().await.clone();
         if let Some(pm) = pm_opt {
-            let res = tokio::task::spawn_blocking(move || pm.get_tile(z, x, y)).await;
+            let res =
+                tokio::task::spawn_blocking(move || pm.get_tile_for_wire(z, x, y, accept_gzip))
+                    .await;
             match res {
-                Ok(Ok(Some(bytes))) => {
+                Ok(Ok(Some((bytes, is_precompressed_gz)))) => {
+                    if is_precompressed_gz {
+                        return send_response(
+                            stream,
+                            200,
+                            "OK",
+                            "application/vnd.mapbox-vector-tile",
+                            Some("HIT-NVME-ZERO-COPY"),
+                            &[
+                                ("Content-Encoding", "gzip"),
+                                ("X-Terra-Tile-Source", "LOCAL-PMTILES"),
+                                ("Cache-Control", "public, max-age=86400"),
+                            ],
+                            false,
+                            &bytes,
+                        )
+                        .await;
+                    }
                     return send_response(
                         stream,
                         200,
@@ -2021,11 +2213,36 @@ async fn handle_tile_request(
 }
 
 async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), String> {
-    let raw = read_http_head(&stream).await?;
-    if raw.is_empty() {
-        return Ok(());
+    let _ = stream.set_nodelay(true);
+    let mut read_buf = Vec::with_capacity(2048);
+
+    for req_idx in 0..256u32 {
+        let timeout = if req_idx == 0 {
+            REQUEST_READ_TIMEOUT
+        } else {
+            Duration::from_secs(15)
+        };
+        let Some(raw) = read_http_head_buffered(&stream, &mut read_buf, timeout).await? else {
+            return Ok(());
+        };
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let keep_alive = client_wants_keep_alive(&raw);
+        handle_single_request(&stream, &state, &raw).await?;
+        if !keep_alive {
+            return Ok(());
+        }
     }
-    let accept_gzip = client_accepts_gzip(&raw);
+    Ok(())
+}
+
+async fn handle_single_request(
+    stream: &TcpStream,
+    state: &AppState,
+    raw: &str,
+) -> Result<(), String> {
+    let accept_gzip = client_accepts_gzip(raw);
 
     let request_line = raw.lines().next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
@@ -2034,7 +2251,7 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
 
     if method == "OPTIONS" {
         return send_response(
-            &stream,
+            stream,
             204,
             "No Content",
             "text/plain; charset=utf-8",
@@ -2048,7 +2265,7 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
 
     if method != "GET" {
         return send_json_error(
-            &stream,
+            stream,
             405,
             "Method Not Allowed",
             "Only GET and OPTIONS are supported",
@@ -2065,6 +2282,7 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
         let pm = state.pmtiles.read().await;
         let pm_ready = pm.is_some();
         let pm_size = pm.as_ref().map(|p| p.file_size).unwrap_or(0);
+        let pm_leaf_cache_entries = pm.as_ref().map(|p| p.leaf_cache_len()).unwrap_or(0);
         drop(pm);
         let air = state.global_aircraft.read().await;
         let air_count = air.count;
@@ -2092,6 +2310,7 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
             "pmtiles_ready": pm_ready,
             "pmtiles_path": state.pmtiles_path.display().to_string(),
             "pmtiles_size_bytes": pm_size,
+            "pmtiles_leaf_cache_entries": pm_leaf_cache_entries,
             "static_airframes_count": airframes_count,
             "static_airports_count": airports_count,
             "routes_cached": routes_cached,
@@ -2107,7 +2326,7 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
         });
         let body = serde_json::to_vec(&health).unwrap_or_else(|_| br#"{"status":"ok"}"#.to_vec());
         return send_response(
-            &stream,
+            stream,
             200,
             "OK",
             "application/json; charset=utf-8",
@@ -2121,7 +2340,7 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
 
     // Native PMTiles v3 + OpenFreeMap NVMe-cached vector tiles
     if let Some((z, x, y)) = parse_tile_path(path) {
-        return handle_tile_request(&stream, &state, z, x, y, query, accept_gzip).await;
+        return handle_tile_request(stream, state, z, x, y, query, accept_gzip).await;
     }
 
     // Unified Active Global ADS-B Snapshot (instant RAM hit!)
@@ -2131,7 +2350,7 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
         let src = snap.source.clone();
         drop(snap);
         return send_response(
-            &stream,
+            stream,
             200,
             "OK",
             "application/json; charset=utf-8",
@@ -2145,7 +2364,7 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
 
     // Local OpenSky + tar1090-db + OurAirports + shared 12h flight-plan route enrichment (<1 ms!)
     if path == "/api/aircraft/enrich" {
-        return handle_aircraft_enrich(&stream, &state, query, accept_gzip).await;
+        return handle_aircraft_enrich(stream, state, query, accept_gzip).await;
     }
 
     // Unified 24/7 Active Global AIS Ships Snapshot (instant RAM hit!)
@@ -4280,5 +4499,24 @@ mod tests {
         // Localhost / non-allowlisted / HTTP SSRF attempts MUST be rejected!
         assert!(resolve_upstream("/api/news/article", "url=http%3A%2F%2F127.0.0.1%3A8787%2Fhealth").is_err());
         assert!(resolve_upstream("/api/news/article", "url=https%3A%2F%2F169.254.169.254%2Flatest").is_err());
+    }
+
+    #[test]
+    fn pmtiles_leaf_lru_and_http_keep_alive_work() {
+        let mut lru = LeafDirLru::new(32);
+        for i in 0..48u64 {
+            lru.insert((i * 1024, 512), Arc::new(Vec::new()));
+        }
+        assert!(lru.len() <= 32);
+        assert!(lru.get((47 * 1024, 512)).is_some());
+
+        assert!(client_wants_keep_alive("GET /health HTTP/1.1\r\nHost: x\r\n\r\n"));
+        assert!(!client_wants_keep_alive(
+            "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(!client_wants_keep_alive("GET /health HTTP/1.0\r\n\r\n"));
+        assert!(client_wants_keep_alive(
+            "GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+        ));
     }
 }

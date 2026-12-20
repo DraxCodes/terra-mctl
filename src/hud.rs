@@ -823,10 +823,13 @@ fn draw_screen_callouts(
             }
         }
         // Native GPU Vector Map Typography (Highway Shields, Airports, Neighborhoods & Street Names — zero raster blur!)
-        if config.layers.street_detail && alt_km < 900.0 && telemetry.vector_scene.valid {
+        if config.layers.street_detail && alt_km < 1_150.0 && telemetry.vector_scene.valid {
             use crate::feeds::vector_tiles::VectorLabelKind;
             for lbl in &telemetry.vector_scene.labels {
                 if lbl.kind == VectorLabelKind::StreetName && alt_km > 18.0 {
+                    continue;
+                }
+                if lbl.kind == VectorLabelKind::HighwayShield && alt_km > 320.0 && lbl.priority > 1 {
                     continue;
                 }
                 let g = geodetic_to_world_vec3(lbl.lat_deg, lbl.lon_deg, 3_600.0);

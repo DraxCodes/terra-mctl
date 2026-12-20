@@ -4,32 +4,58 @@
 //! classified road/runway/rail polylines, and native vector typography labels (highway shields,
 //! street names, neighborhoods, airports) — zero raster PNGs, zero 5x5 cutout seams, infinite sharpness!
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::io::Read;
+use std::sync::Arc;
 
-use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3};
+use crate::geodesy::{geodetic_to_flat_vec2, geodetic_to_world_vec3, WGS84_A_KM};
 
-/// Exact Web Mercator tile zoom level for vector tiles (`z = 7..=14`).
-/// Note: OpenMapTiles `z = 14` tiles carry 4096x4096 sub-pixel coordinates (~0.58m precision),
-/// including every building footprint, runway, taxiway, street, and label — so overzooming z=14
-/// stays mathematically razor-sharp down to 0.8 km AGL with zero pixelation!
-pub fn select_vector_zoom(alt_km: f64) -> u32 {
-    if alt_km < 16.0 {
-        14
-    } else if alt_km < 38.0 {
-        13
-    } else if alt_km < 90.0 {
-        12
-    } else if alt_km < 210.0 {
-        11
-    } else if alt_km < 460.0 {
-        10
-    } else if alt_km < 950.0 {
-        9
-    } else {
-        8
+/// Default bounded on-disk vector tile cache budget (512 MiB ≈ 25,000–40,000 gzipped `.pbf` tiles).
+/// Keeps revisited metros, countries & flight corridors instant (<1 ms) without ever hoarding 130 GB!
+pub const DEFAULT_DISK_VCACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Hysteresis trim target when the disk cache exceeds `DEFAULT_DISK_VCACHE_MAX_BYTES`.
+pub const DEFAULT_DISK_VCACHE_TRIM_BYTES: u64 = 420 * 1024 * 1024;
+/// Default decoded RAM LRU cache capacity (640 tiles ≈ 50–85 MiB RAM).
+/// Keeps visible tiles + 1-ring pan preload + parent/child zoom layers hot for 0 ms pan/zoom!
+pub const DEFAULT_RAM_VTILE_CAPACITY: usize = 640;
+/// Maximum GPU vector polygon vertices & road segments composed into a single viewport scene.
+pub const MAX_SCENE_POLY_VERTS: usize = 650_000;
+pub const MAX_SCENE_ROAD_SEGS: usize = 450_000;
+/// Number of back-to-front segment draw-order buckets.
+pub const SEG_BUCKET_COUNT: usize = 9;
+
+#[inline]
+pub fn seg_draw_bucket(kind: u32) -> usize {
+    match kind {
+        8 => 0, // BuildingOutline
+        7 => 1, // Waterway
+        3 => 2, // MinorStreet
+        4 => 3, // Rail
+        2 => 4, // Secondary
+        6 => 5, // Taxiway
+        1 => 6, // TrunkPrimary
+        5 => 7, // Runway
+        _ => 8, // Motorway
     }
+}
+
+/// Latitude-aware Web Mercator zoom selector (`z = 6..=14`).
+/// Targets ~3.5–4.8 tiles vertically (~6–9 tiles horizontally on 16:9), guaranteeing full edge-to-edge
+/// viewport coverage (~24–64 tiles) at EVERY altitude from 0.8 km street level to 1,400 km regional view
+/// and EVERY latitude from the equator to Scandinavia without rectangular center patches!
+pub fn select_vector_zoom_for_lat(alt_km: f64, lat_deg: f64) -> u32 {
+    let cos_lat = lat_deg.to_radians().cos().abs().max(0.18);
+    // 42° vertical FOV -> ground height ≈ 0.768 * alt_km.
+    // Targeting tile_km ≈ 0.215 * alt_km places ~3.6 tiles vertically and ~6.4 tiles horizontally at 16:9.
+    let desired_tile_km = (alt_km.max(0.5) * 0.215).max(0.25);
+    let z_f = (40_075.0167 * cos_lat / desired_tile_km).log2();
+    (z_f.round() as i32).clamp(6, 14) as u32
+}
+
+/// Backwards-compatible mid-latitude zoom selector helper.
+pub fn select_vector_zoom(alt_km: f64) -> u32 {
+    select_vector_zoom_for_lat(alt_km, 45.0)
 }
 
 pub fn lon_lat_to_tile_f(lat_deg: f64, lon_deg: f64, z: u32) -> (f64, f64) {
@@ -51,6 +77,52 @@ pub fn tile_y_to_lat(y: f64, z: u32) -> f64 {
     (PI * (1.0 - 2.0 * y / n)).sinh().atan().to_degrees()
 }
 
+/// Exact spherical ground arc half-extent (km) seen from `alt_km` at half-angle `half_angle_rad`.
+/// Accounts for Earth curvature at high altitudes (300–1,400 km) so outer viewport corners stay filled!
+#[inline]
+fn spherical_ground_half_km(alt_km: f64, half_angle_rad: f64) -> f64 {
+    let r = WGS84_A_KM + alt_km.max(0.5);
+    let sin_alpha = ((r / WGS84_A_KM) * half_angle_rad.sin()).min(0.992);
+    let psi = (sin_alpha.asin() - half_angle_rad).max(0.0);
+    let curved = WGS84_A_KM * psi;
+    let flat = alt_km.max(0.5) * half_angle_rad.tan();
+    curved.max(flat)
+}
+
+/// Computes the viewport bounding box in continuous tile coordinates `(z, tx0, tx1, ty0, ty1, cx, cy)`.
+fn viewport_tile_bounds(
+    lat_deg: f64,
+    lon_deg: f64,
+    alt_km: f64,
+    aspect: f64,
+    overscan: f64,
+) -> (u32, i64, i64, i64, i64, f64, f64) {
+    let z = select_vector_zoom_for_lat(alt_km, lat_deg);
+    let n = (1u32 << z) as i64;
+    let asp = aspect.clamp(0.75, 2.6);
+
+    let half_fov_y = 21.0_f64.to_radians();
+    let half_fov_x = (half_fov_y.tan() * asp).atan();
+    let half_h_km = (spherical_ground_half_km(alt_km, half_fov_y) * overscan).max(1.0);
+    let half_w_km = (spherical_ground_half_km(alt_km, half_fov_x) * overscan).max(1.4);
+
+    let half_lat = (half_h_km / 111.0).clamp(0.008, 18.0);
+    let cos_lat = lat_deg.to_radians().cos().abs().max(0.18);
+    let half_lon = (half_w_km / (111.0 * cos_lat)).clamp(0.012, 42.0);
+
+    let (_, fy0) = lon_lat_to_tile_f((lat_deg + half_lat).min(84.5), lon_deg, z);
+    let (_, fy1) = lon_lat_to_tile_f((lat_deg - half_lat).max(-84.5), lon_deg, z);
+    let (cx, cy) = lon_lat_to_tile_f(lat_deg, lon_deg, z);
+
+    // Continuous X range allows seamless wrapping across the ±180° antimeridian!
+    let half_tiles_x = (half_lon / 360.0) * (n as f64);
+    let tx0 = (cx - half_tiles_x).floor() as i64;
+    let tx1 = (cx + half_tiles_x).floor() as i64;
+    let ty0 = (fy0.floor() as i64).clamp(0, n - 1);
+    let ty1 = (fy1.floor() as i64).clamp(0, n - 1);
+    (z, tx0, tx1, ty0, ty1, cx, cy)
+}
+
 /// Computes the seamless edge-to-edge set of visible `(z, tx, ty)` tiles covering the entire
 /// viewport frustum (plus slight overscan) for either 3D Globe or 2D Flat projection.
 pub fn visible_vector_tiles(
@@ -59,53 +131,121 @@ pub fn visible_vector_tiles(
     alt_km: f64,
     aspect: f64,
 ) -> Vec<(u32, u32, u32)> {
-    let z = select_vector_zoom(alt_km);
+    let (z, tx0, tx1, ty0, ty1, cx, cy) = viewport_tile_bounds(lat_deg, lon_deg, alt_km, aspect, 1.24);
     let n = (1u32 << z) as i64;
+    let asp = aspect.clamp(0.75, 2.6);
 
-    // 42 deg vertical FOV: half-height on ground ≈ alt_km * tan(21°) * overscan
-    let half_h_km = (alt_km * 0.384 * 1.38).max(1.2);
-    let half_w_km = half_h_km * aspect.clamp(0.75, 2.5);
-    let half_lat = (half_h_km / 111.0).clamp(0.008, 12.0);
-    let cos_lat = lat_deg.to_radians().cos().abs().max(0.18);
-    let half_lon = (half_w_km / (111.0 * cos_lat)).clamp(0.012, 24.0);
-
-    let (fx0, fy0) = lon_lat_to_tile_f(
-        (lat_deg + half_lat).min(84.5),
-        (lon_deg - half_lon).max(-179.9),
-        z,
-    );
-    let (fx1, fy1) = lon_lat_to_tile_f(
-        (lat_deg - half_lat).max(-84.5),
-        (lon_deg + half_lon).min(179.9),
-        z,
-    );
-
-    let (cx, cy) = lon_lat_to_tile_f(lat_deg, lon_deg, z);
-    let tx0 = (fx0.floor() as i64).clamp(0, n - 1);
-    let tx1 = (fx1.floor() as i64).clamp(0, n - 1);
-    let ty0 = (fy0.floor() as i64).clamp(0, n - 1);
-    let ty1 = (fy1.floor() as i64).clamp(0, n - 1);
-
-    // Keep radius centered & capped cleanly (at most 5x5 = 25 tiles)
-    let mut out = Vec::new();
+    let mut ranked: Vec<((u32, u32, u32), f64)> = Vec::new();
+    let mut seen: HashSet<(u32, u32, u32)> = HashSet::new();
     for ty in ty0..=ty1 {
         for tx in tx0..=tx1 {
-            out.push((z, tx as u32, ty as u32));
+            let wx = tx.rem_euclid(n) as u32;
+            let key = (z, wx, ty as u32);
+            if seen.insert(key) {
+                let d = ((tx as f64 + 0.5 - cx) / asp).powi(2) + (ty as f64 + 0.5 - cy).powi(2);
+                ranked.push((key, d));
+            }
         }
     }
-    // Sort center-outward using aspect-normalized distance so 16:9 widescreen fills edge-to-edge!
-    let asp = aspect.clamp(0.75, 2.5);
-    out.sort_by(|a, b| {
-        let da = ((a.1 as f64 + 0.5 - cx) / asp).powi(2) + (a.2 as f64 + 0.5 - cy).powi(2);
-        let db = ((b.1 as f64 + 0.5 - cx) / asp).powi(2) + (b.2 as f64 + 0.5 - cy).powi(2);
-        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    out.truncate(35);
+    ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.truncate(84);
+    ranked.into_iter().map(|(k, _)| k).collect()
+}
+
+/// Computes a prioritized background preload wave around the visible frustum:
+/// 1. 1-tile perimeter ring around the viewport (biased toward current camera pan velocity!)
+/// 2. Parent zoom (`z - 1`) tiles covering the viewport (0 ms zoom-out & seamless overzoom fallback!)
+/// 3. Next zoom-in (`z + 1`) center tiles around focus (0 ms zoom-in!)
+pub fn preload_vector_tiles(
+    visible: &[(u32, u32, u32)],
+    lat_deg: f64,
+    lon_deg: f64,
+    alt_km: f64,
+    aspect: f64,
+    pan_dlat: f64,
+    pan_dlon: f64,
+) -> Vec<(u32, u32, u32)> {
+    let (z, tx0, tx1, ty0, ty1, cx, cy) = viewport_tile_bounds(lat_deg, lon_deg, alt_km, aspect, 1.24);
+    let n = (1u32 << z) as i64;
+    let visible_set: HashSet<(u32, u32, u32)> = visible.iter().copied().collect();
+    let mut out: Vec<(u32, u32, u32)> = Vec::with_capacity(64);
+    let mut added: HashSet<(u32, u32, u32)> = visible_set.clone();
+
+    // 1. 1-tile perimeter ring around viewport, prioritized in the direction of camera motion
+    let pan_mag = (pan_dlat * pan_dlat + pan_dlon * pan_dlon).sqrt();
+    let (bias_x, bias_y) = if pan_mag > 1e-5 {
+        // In Web Mercator tile coords: +lon -> +x, +lat -> -y
+        ((pan_dlon / pan_mag) * 1.4, (-pan_dlat / pan_mag) * 1.4)
+    } else {
+        (0.0, 0.0)
+    };
+    let r_tx0 = tx0 - 1;
+    let r_tx1 = tx1 + 1;
+    let r_ty0 = (ty0 - 1).max(0);
+    let r_ty1 = (ty1 + 1).min(n - 1);
+    let mut ring: Vec<((u32, u32, u32), f64)> = Vec::new();
+    for ty in r_ty0..=r_ty1 {
+        for tx in r_tx0..=r_tx1 {
+            if ty >= ty0 && ty <= ty1 && tx >= tx0 && tx <= tx1 {
+                continue;
+            }
+            let wx = tx.rem_euclid(n) as u32;
+            let key = (z, wx, ty as u32);
+            if !visible_set.contains(&key) {
+                let score = (tx as f64 + 0.5 - (cx + bias_x)).powi(2)
+                    + (ty as f64 + 0.5 - (cy + bias_y)).powi(2);
+                ring.push((key, score));
+            }
+        }
+    }
+    ring.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    for (k, _) in ring.into_iter().take(34) {
+        if added.insert(k) {
+            out.push(k);
+        }
+    }
+
+    // 2. Parent zoom (z - 1) tiles for instant zoom-out & fallback coverage
+    if z > 6 {
+        let pz = z - 1;
+        for &(_, x, y) in visible {
+            let pk = (pz, x / 2, y / 2);
+            if added.insert(pk) {
+                out.push(pk);
+            }
+        }
+    }
+
+    // 3. Center next zoom-in (z + 1) tiles (4x3 around focus) for instant zoom-in!
+    if z < 14 {
+        let cz = z + 1;
+        let cn = (1u32 << cz) as i64;
+        let (fcx, fcy) = lon_lat_to_tile_f(lat_deg, lon_deg, cz);
+        let base_x = fcx.floor() as i64;
+        let base_y = fcy.floor() as i64;
+        let mut children: Vec<((u32, u32, u32), f64)> = Vec::with_capacity(12);
+        for dy in -1..=1 {
+            for dx in -2..=1 {
+                let cy_i = (base_y + dy).clamp(0, cn - 1);
+                let cx_i = (base_x + dx).rem_euclid(cn);
+                let d = (base_x as f64 + dx as f64 + 0.5 - fcx).powi(2)
+                    + (cy_i as f64 + 0.5 - fcy).powi(2);
+                children.push(((cz, cx_i as u32, cy_i as u32), d));
+            }
+        }
+        children.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (k, _) in children.into_iter().take(12) {
+            if added.insert(k) {
+                out.push(k);
+            }
+        }
+    }
+
     out
 }
 
 // ============================================================================
-// GPU-READY DECODED VECTOR TILE GEOMETRY
+// GPU-READY DECODED VECTOR TILE GEOMETRY + TRUE RAM LRU CACHE
 // ============================================================================
 
 #[repr(C)]
@@ -152,8 +292,138 @@ pub struct DecodedVectorTile {
     pub x: u32,
     pub y: u32,
     pub poly_verts: Vec<VecPolyVertex>,
+    /// Pre-sorted back-to-front by `seg_draw_bucket(kind)` at decode time (off main thread!)
     pub road_segs: Vec<VecSegInstance>,
+    /// Slice `(start, end)` inside `road_segs` for each of the 9 priority buckets -> O(N) zero-sort compose!
+    pub seg_buckets: [(usize, usize); SEG_BUCKET_COUNT],
     pub labels: Vec<VectorLabel>,
+}
+
+/// True O(1)-touch RAM LRU cache holding `Arc<DecodedVectorTile>` for zero-copy off-lock scene composition.
+#[derive(Debug)]
+pub struct VectorTileRamCache {
+    entries: HashMap<(u32, u32, u32), (u64, Arc<DecodedVectorTile>)>,
+    tick: u64,
+    max_tiles: usize,
+    pub ram_hits: u64,
+    pub disk_hits: u64,
+    pub net_fetches: u64,
+    pub preloads_stored: u64,
+}
+
+impl VectorTileRamCache {
+    pub fn new(max_tiles: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(max_tiles.min(1024)),
+            tick: 0,
+            max_tiles: max_tiles.max(64),
+            ram_hits: 0,
+            disk_hits: 0,
+            net_fetches: 0,
+            preloads_stored: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_key(&self, key: &(u32, u32, u32)) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn get_touch(&mut self, key: &(u32, u32, u32)) -> Option<Arc<DecodedVectorTile>> {
+        if let Some((t, arc)) = self.entries.get_mut(key) {
+            self.tick = self.tick.wrapping_add(1);
+            *t = self.tick;
+            Some(Arc::clone(arc))
+        } else {
+            None
+        }
+    }
+
+    pub fn get_peek(&self, key: &(u32, u32, u32)) -> Option<Arc<DecodedVectorTile>> {
+        self.entries.get(key).map(|(_, arc)| Arc::clone(arc))
+    }
+
+    pub fn insert(&mut self, key: (u32, u32, u32), tile: Arc<DecodedVectorTile>) {
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (self.tick, tile));
+        if self.entries.len() > self.max_tiles {
+            self.evict_oldest_batch();
+        }
+    }
+
+    /// Snapshots all available tiles for `visible_keys` (including seamless parent/child fallback tiles
+    /// for any key not yet loaded!) in microseconds so scene composition runs 100% OFF-LOCK!
+    pub fn snapshot_for_viewport(
+        &mut self,
+        visible_keys: &[(u32, u32, u32)],
+    ) -> (Vec<Arc<DecodedVectorTile>>, usize) {
+        let mut selected: Vec<Arc<DecodedVectorTile>> = Vec::with_capacity(visible_keys.len());
+        let mut used_fallback: HashSet<(u32, u32, u32)> = HashSet::new();
+        let mut exact_hits = 0usize;
+
+        for &key in visible_keys {
+            if let Some(tile) = self.get_touch(&key) {
+                exact_hits += 1;
+                selected.push(tile);
+                continue;
+            }
+            // Seamless overzoom fallback: check parent (z-1) and grandparent (z-2)
+            let mut found_fallback = false;
+            if key.0 > 6 {
+                let p1 = (key.0 - 1, key.1 / 2, key.2 / 2);
+                if let Some(tile) = self.get_touch(&p1) {
+                    if used_fallback.insert(p1) {
+                        selected.push(tile);
+                    }
+                    found_fallback = true;
+                } else if key.0 > 7 {
+                    let p2 = (key.0 - 2, key.1 / 4, key.2 / 4);
+                    if let Some(tile) = self.get_touch(&p2) {
+                        if used_fallback.insert(p2) {
+                            selected.push(tile);
+                        }
+                        found_fallback = true;
+                    }
+                }
+            }
+            // Seamless underzoom fallback (when zooming OUT): reuse already-cached children (z+1)
+            if !found_fallback && key.0 < 14 {
+                let cz = key.0 + 1;
+                for dy in 0..=1u32 {
+                    for dx in 0..=1u32 {
+                        let ck = (cz, key.1 * 2 + dx, key.2 * 2 + dy);
+                        if let Some(tile) = self.get_touch(&ck) {
+                            if used_fallback.insert(ck) {
+                                selected.push(tile);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (selected, exact_hits)
+    }
+
+    fn evict_oldest_batch(&mut self) {
+        let target_len = (self.max_tiles * 85) / 100;
+        let to_remove = self.entries.len().saturating_sub(target_len);
+        if to_remove == 0 {
+            return;
+        }
+        let mut ages: Vec<((u32, u32, u32), u64)> =
+            self.entries.iter().map(|(&k, &(t, _))| (k, t)).collect();
+        ages.select_nth_unstable_by_key(to_remove, |&(_, t)| t);
+        for (k, _) in ages.into_iter().take(to_remove) {
+            self.entries.remove(&k);
+        }
+    }
 }
 
 /// Active merged viewport vector scene ready for zero-copy GPU upload and crisp `egui` typography.
@@ -182,46 +452,79 @@ impl VectorMapScene {
     }
 }
 
-/// Composes the active visible tiles from RAM cache into a single GPU-ready `VectorMapScene`.
-pub fn compose_vector_scene(
-    visible_keys: &[(u32, u32, u32)],
-    cache: &HashMap<(u32, u32, u32), DecodedVectorTile>,
+/// Zero-sort O(N) off-lock viewport scene composer!
+/// Merges exact visible tiles + any parent/child fallbacks using pre-sorted segment buckets.
+pub fn compose_vector_scene_from_tiles(
+    tiles: &[Arc<DecodedVectorTile>],
+    target_zoom: u32,
     version: u64,
 ) -> VectorMapScene {
-    let mut poly_verts = Vec::with_capacity(24_000);
-    let mut road_segs = Vec::with_capacity(32_000);
-    let mut labels = Vec::with_capacity(256);
-    let mut tile_count = 0usize;
-    let mut zoom = 0u32;
+    let est_poly: usize = tiles
+        .iter()
+        .map(|t| t.poly_verts.len())
+        .sum::<usize>()
+        .min(MAX_SCENE_POLY_VERTS);
+    let est_segs: usize = tiles
+        .iter()
+        .map(|t| t.road_segs.len())
+        .sum::<usize>()
+        .min(MAX_SCENE_ROAD_SEGS);
 
-    for key in visible_keys {
-        if let Some(tile) = cache.get(key) {
-            tile_count += 1;
-            zoom = tile.z;
-            if poly_verts.len() + tile.poly_verts.len() <= 380_000 {
-                poly_verts.extend_from_slice(&tile.poly_verts);
-            }
-            if road_segs.len() + tile.road_segs.len() <= 260_000 {
-                road_segs.extend_from_slice(&tile.road_segs);
-            }
-            if labels.len() < 420 {
-                labels.extend(tile.labels.iter().cloned());
-            }
+    let mut poly_verts = Vec::with_capacity(est_poly);
+    let mut road_segs = Vec::with_capacity(est_segs);
+    let mut labels = Vec::with_capacity(320);
+
+    for tile in tiles {
+        let avail_poly = MAX_SCENE_POLY_VERTS.saturating_sub(poly_verts.len());
+        if avail_poly >= tile.poly_verts.len() {
+            poly_verts.extend_from_slice(&tile.poly_verts);
+        }
+        if labels.len() < 560 {
+            labels.extend(tile.labels.iter().cloned());
         }
     }
 
-    // Sort segments back-to-front by kind priority (building outlines & minor streets first, motorways & runways on top!)
-    road_segs.sort_by_key(|s| match s.kind {
-        8 => 0u8,
-        7 => 1,
-        3 => 2,
-        4 => 3,
-        2 => 4,
-        6 => 5,
-        1 => 6,
-        5 => 7,
-        _ => 8,
-    });
+    // Allocate segment budget TOP-DOWN from highest visual importance (Motorways -> Runways -> Primary ->
+    // Taxiways -> Secondary -> Rail -> Minor -> Waterways -> BuildingOutlines) so dense megacities like
+    // Tokyo NEVER starve highways/streets due to building hairline outlines, while STILL emitting in
+    // exact back-to-front draw order (buckets 0..9)!
+    let mut bucket_totals = [0usize; SEG_BUCKET_COUNT];
+    for tile in tiles {
+        for bucket in 0..SEG_BUCKET_COUNT {
+            let (s, e) = tile.seg_buckets[bucket];
+            if s < e && e <= tile.road_segs.len() {
+                bucket_totals[bucket] += e - s;
+            }
+        }
+    }
+    let mut bucket_quotas = [0usize; SEG_BUCKET_COUNT];
+    let mut remaining_segs = MAX_SCENE_ROAD_SEGS;
+    for bucket in (0..SEG_BUCKET_COUNT).rev() {
+        let alloc = bucket_totals[bucket].min(remaining_segs);
+        bucket_quotas[bucket] = alloc;
+        remaining_segs -= alloc;
+    }
+
+    // Merge segments back-to-front by precomputed bucket ranges (ZERO O(N log N) sorting!)
+    for bucket in 0..SEG_BUCKET_COUNT {
+        let mut left = bucket_quotas[bucket];
+        if left == 0 {
+            continue;
+        }
+        for tile in tiles {
+            let (s, e) = tile.seg_buckets[bucket];
+            if s >= e || e > tile.road_segs.len() {
+                continue;
+            }
+            let slice = &tile.road_segs[s..e];
+            let take = slice.len().min(left);
+            road_segs.extend_from_slice(&slice[..take]);
+            left -= take;
+            if left == 0 {
+                break;
+            }
+        }
+    }
 
     // Deduplicate labels with identical text & nearby coordinates across tile boundaries
     labels.sort_by(|a, b| {
@@ -229,7 +532,7 @@ pub fn compose_vector_scene(
             .cmp(&b.priority)
             .then_with(|| a.text.cmp(&b.text))
     });
-    let mut deduped: Vec<VectorLabel> = Vec::with_capacity(labels.len().min(220));
+    let mut deduped: Vec<VectorLabel> = Vec::with_capacity(labels.len().min(260));
     for lbl in labels {
         let too_close = deduped.iter().any(|d| {
             d.text.eq_ignore_ascii_case(&lbl.text)
@@ -238,21 +541,32 @@ pub fn compose_vector_scene(
         });
         if !too_close {
             deduped.push(lbl);
-            if deduped.len() >= 200 {
+            if deduped.len() >= 240 {
                 break;
             }
         }
     }
 
     VectorMapScene {
-        valid: tile_count > 0,
-        zoom,
-        tile_count,
+        valid: !tiles.is_empty(),
+        zoom: target_zoom,
+        tile_count: tiles.len(),
         poly_verts,
         road_segs,
         labels: deduped,
         version,
     }
+}
+
+/// Convenience helper for composing directly from a `VectorTileRamCache`.
+pub fn compose_vector_scene(
+    visible_keys: &[(u32, u32, u32)],
+    cache: &mut VectorTileRamCache,
+    version: u64,
+) -> VectorMapScene {
+    let target_zoom = visible_keys.first().map(|k| k.0).unwrap_or(0);
+    let (tiles, _) = cache.snapshot_for_viewport(visible_keys);
+    compose_vector_scene_from_tiles(&tiles, target_zoom, version)
 }
 
 // ============================================================================
@@ -561,12 +875,26 @@ pub fn decode_mvt_tile(z: u32, tx: u32, ty: u32, raw_bytes: &[u8]) -> Option<Dec
         }
     }
 
+    // Pre-sort segments into back-to-front draw-order buckets ONCE on the background decode worker
+    // so viewport scene composition is pure O(N) memcpy with zero sorting!
+    road_segs.sort_by_key(|s| seg_draw_bucket(s.kind));
+    let mut seg_buckets = [(0usize, 0usize); SEG_BUCKET_COUNT];
+    let mut cursor = 0usize;
+    for b in 0..SEG_BUCKET_COUNT {
+        let start = cursor;
+        while cursor < road_segs.len() && seg_draw_bucket(road_segs[cursor].kind) == b {
+            cursor += 1;
+        }
+        seg_buckets[b] = (start, cursor);
+    }
+
     Some(DecodedVectorTile {
         z,
         x: tx,
         y: ty,
         poly_verts,
         road_segs,
+        seg_buckets,
         labels,
     })
 }
@@ -730,7 +1058,7 @@ fn decode_mvt_layer(
                         Some(1u32)
                     }
                     "aeroway" => Some(2u32),
-                    "building" | "buildings" if z >= 13 => Some(3u32),
+                    "building" | "buildings" if z >= 14 => Some(3u32),
                     _ => None,
                 };
                 let Some(pkind) = poly_kind_opt else {
@@ -836,29 +1164,30 @@ fn decode_mvt_layer(
             "transportation" | "roads" | "aeroway" | "waterway" if geom_type == 2 => {
                 let (lkind, width_px, alt_m) = match name.as_str() {
                     "aeroway" => match class {
-                        "runway" => (5u32, 3.6_f32, 3_470.0),
-                        "taxiway" => (6u32, 1.35_f32, 3_455.0),
+                        "runway" if z >= 9 => (5u32, 3.6_f32, 3_470.0),
+                        "taxiway" if z >= 11 => (6u32, 1.35_f32, 3_455.0),
                         _ => continue,
                     },
-                    "waterway" => (7u32, 1.15_f32, 3_340.0),
+                    "waterway" if z >= 8 => (7u32, 1.15_f32, 3_340.0),
+                    "waterway" => continue,
                     _ => match class {
-                        "runway" => (5u32, 3.6_f32, 3_470.0),
-                        "taxiway" => (6u32, 1.35_f32, 3_455.0),
+                        "runway" if z >= 9 => (5u32, 3.6_f32, 3_470.0),
+                        "taxiway" if z >= 11 => (6u32, 1.35_f32, 3_455.0),
                         "motorway" | "motorway_link" => (0u32, 2.55_f32, 3_520.0),
                         "trunk" | "primary" | "highway" => (1u32, 1.85_f32, 3_500.0),
-                        "secondary" | "tertiary" | "major_road" | "medium_road" => {
-                            (2u32, 1.25_f32, 3_480.0)
-                        }
+                        "secondary" if z >= 8 => (2u32, 1.25_f32, 3_480.0),
+                        "tertiary" | "medium_road" if z >= 10 => (2u32, 1.15_f32, 3_480.0),
+                        "major_road" => (1u32, 1.80_f32, 3_500.0),
                         "minor" | "service" | "residential" | "unclassified" | "minor_road"
                             if z >= 12 =>
                         {
                             (3u32, 0.72_f32, 3_445.0)
                         }
-                        "rail" | "transit" => (4u32, 0.90_f32, 3_460.0),
+                        "rail" | "transit" if z >= 8 => (4u32, 0.90_f32, 3_460.0),
                         _ if pmap_kind == "highway" => (0u32, 2.55_f32, 3_520.0),
                         _ if pmap_kind == "major_road" => (1u32, 1.85_f32, 3_500.0),
-                        _ if pmap_kind == "medium_road" => (2u32, 1.25_f32, 3_480.0),
-                        _ if pmap_kind == "rail" => (4u32, 0.90_f32, 3_460.0),
+                        _ if pmap_kind == "medium_road" && z >= 10 => (2u32, 1.25_f32, 3_480.0),
+                        _ if pmap_kind == "rail" && z >= 8 => (4u32, 0.90_f32, 3_460.0),
                         _ => continue,
                     },
                 };
@@ -1136,36 +1465,147 @@ pub fn find_pmtiles_entry(entries: &[PmtilesEntry], tile_id: u64) -> Option<Pmti
 }
 
 // ============================================================================
-// LOCAL SSD VECTOR TILE CACHE (`.pbf`, 30-day TTL — instant offline revisit!)
+// LOCAL BOUNDED SSD VECTOR TILE CACHE (Gzipped `.pbf`, 512 MiB LRU cap!)
 // ============================================================================
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn disk_vtile_path(z: u32, x: u32, y: u32) -> Option<std::path::PathBuf> {
+static DISK_VTILE_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn disk_vcache_root() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
+    Some(base.join("terra-mctl").join("vcache"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn disk_vtile_path(z: u32, x: u32, y: u32) -> Option<std::path::PathBuf> {
     Some(
-        base.join("terra-mctl")
-            .join("vcache")
-            .join(format!("{z}_{x}_{y}.pbf")),
+        disk_vcache_root()?
+            .join(z.to_string())
+            .join(format!("{x}_{y}.pbf")),
     )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn legacy_disk_vtile_path(z: u32, x: u32, y: u32) -> Option<std::path::PathBuf> {
+    Some(disk_vcache_root()?.join(format!("{z}_{x}_{y}.pbf")))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_disk_vtile(z: u32, x: u32, y: u32) -> Option<Vec<u8>> {
-    let path = disk_vtile_path(z, x, y)?;
-    std::fs::read(path).ok()
+    if let Some(path) = disk_vtile_path(z, x, y) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Some(bytes);
+        }
+    }
+    // Seamless backwards-compat read from legacy flat vcache layout
+    if let Some(legacy) = legacy_disk_vtile_path(z, x, y) {
+        if let Ok(bytes) = std::fs::read(&legacy) {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_disk_vtile(z: u32, x: u32, y: u32, pbf_bytes: &[u8]) {
-    if let Some(path) = disk_vtile_path(z, x, y) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, pbf_bytes);
+    let Some(path) = disk_vtile_path(z, x, y) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
+    // Store gzip-compressed on SSD (~3-4x smaller -> 512 MiB holds ~30,000-40,000 vector tiles!).
+    // Empty tiles (ocean) are stored as 0-byte markers so ocean panning stays instant!
+    let already_gz = pbf_bytes.len() >= 2 && pbf_bytes[0] == 0x1F && pbf_bytes[1] == 0x8B;
+    let compressed: Vec<u8>;
+    let to_write: &[u8] = if !pbf_bytes.is_empty() && !already_gz {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        if enc.write_all(pbf_bytes).is_ok() {
+            if let Ok(gz) = enc.finish() {
+                compressed = gz;
+                &compressed
+            } else {
+                pbf_bytes
+            }
+        } else {
+            pbf_bytes
+        }
+    } else {
+        pbf_bytes
+    };
+
+    // Atomic-ish write via temp file to avoid partial reads by concurrent workers
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, to_write).is_ok() {
+        let _ = std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, to_write));
+    }
+
+    // Periodically enforce the 512 MiB LRU ceiling on SSD without blocking every single write
+    let writes = DISK_VTILE_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if writes % 400 == 0 {
+        if let Some(root) = disk_vcache_root() {
+            let _ = enforce_disk_vcache_budget_at(
+                &root,
+                DEFAULT_DISK_VCACHE_MAX_BYTES,
+                DEFAULT_DISK_VCACHE_TRIM_BYTES,
+            );
+        }
+    }
+}
+
+/// Bounded LRU disk cache sweeper: deletes oldest `.pbf` files ONLY when total size exceeds `max_bytes`,
+/// trimming back down to `trim_to_bytes`. Safe to call from any background worker!
+#[cfg(not(target_arch = "wasm32"))]
+pub fn enforce_disk_vcache_budget_at(
+    root: &std::path::Path,
+    max_bytes: u64,
+    trim_to_bytes: u64,
+) -> (usize, u64) {
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    fn scan_dir(
+        dir: &std::path::Path,
+        out: &mut Vec<(std::path::PathBuf, u64, std::time::SystemTime)>,
+        total: &mut u64,
+    ) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                scan_dir(&path, out, total);
+            } else if meta.is_file() {
+                let len = meta.len();
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                *total = total.saturating_add(len);
+                out.push((path, len, mtime));
+            }
+        }
+    }
+
+    scan_dir(root, &mut files, &mut total_bytes);
+    if total_bytes <= max_bytes {
+        return (0, total_bytes);
+    }
+
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut removed = 0usize;
+    for (path, len, _) in files {
+        if total_bytes <= trim_to_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    (removed, total_bytes)
 }
 
 #[cfg(test)]
@@ -1179,9 +1619,88 @@ mod tests {
         assert_eq!(pmtiles_zxy_to_id(1, 0, 1), 2);
         assert_eq!(pmtiles_zxy_to_id(1, 1, 1), 3);
         assert_eq!(pmtiles_zxy_to_id(1, 1, 0), 4);
-        let tiles = visible_vector_tiles(53.3537, -2.2750, 3.2, 16.0 / 9.0);
-        assert!(!tiles.is_empty());
-        assert_eq!(tiles[0].0, 14);
+
+        // Manchester Airport close zoom (3.2 km): crisp z=14
+        let man = visible_vector_tiles(53.3537, -2.2750, 3.2, 16.0 / 9.0);
+        assert!(!man.is_empty());
+        assert_eq!(man[0].0, 14);
+
+        // Sheffield mid zoom (28 km): z=12 covers full 16:9 viewport cleanly (no rectangular center cutout!)
+        let shef = visible_vector_tiles(53.3811, -1.4701, 28.0, 16.0 / 9.0);
+        assert_eq!(shef[0].0, 12);
+        assert!(shef.len() >= 24 && shef.len() <= 84);
+
+        // UK regional overview (750 km): z=7 covers all of UK + Ireland edge-to-edge!
+        let uk = visible_vector_tiles(53.5, -2.0, 750.0, 16.0 / 9.0);
+        assert_eq!(uk[0].0, 7);
+        assert!(uk.len() >= 20 && uk.len() <= 84);
+    }
+
+    #[test]
+    fn preload_planner_includes_ring_parent_and_children() {
+        let vis = visible_vector_tiles(53.3811, -1.4701, 28.0, 16.0 / 9.0);
+        let z = vis[0].0;
+        let pre = preload_vector_tiles(&vis, 53.3811, -1.4701, 28.0, 16.0 / 9.0, 0.0, 0.05);
+        assert!(pre.iter().any(|k| k.0 == z), "missing same-zoom perimeter ring");
+        assert!(pre.iter().any(|k| k.0 == z - 1), "missing parent zoom-out preload");
+        assert!(pre.iter().any(|k| k.0 == z + 1), "missing child zoom-in preload");
+        for k in &pre {
+            assert!(!vis.contains(k), "preload should not duplicate visible tiles");
+        }
+    }
+
+    #[test]
+    fn ram_lru_and_parent_child_fallback_work() {
+        let mut cache = VectorTileRamCache::new(64);
+        let mk_tile = |z: u32, x: u32, y: u32| {
+            Arc::new(DecodedVectorTile {
+                z,
+                x,
+                y,
+                poly_verts: Vec::new(),
+                road_segs: Vec::new(),
+                seg_buckets: [(0, 0); SEG_BUCKET_COUNT],
+                labels: Vec::new(),
+            })
+        };
+        // Insert parent tile (11, 100, 200) and verify child (12, 200, 400) seamlessly falls back to parent!
+        cache.insert((11, 100, 200), mk_tile(11, 100, 200));
+        let (snap, exact) = cache.snapshot_for_viewport(&[(12, 200, 400), (12, 201, 400)]);
+        assert_eq!(exact, 0);
+        assert_eq!(snap.len(), 1, "both children should deduplicate to 1 parent fallback tile");
+        assert_eq!((snap[0].z, snap[0].x, snap[0].y), (11, 100, 200));
+
+        // Insert exact child -> should now report exact hit!
+        cache.insert((12, 200, 400), mk_tile(12, 200, 400));
+        let (snap2, exact2) = cache.snapshot_for_viewport(&[(12, 200, 400)]);
+        assert_eq!(exact2, 1);
+        assert_eq!(snap2.len(), 1);
+        assert_eq!((snap2[0].z, snap2[0].x, snap2[0].y), (12, 200, 400));
+
+        // Eviction test: inserting >64 tiles trims oldest batch cleanly without nuking recent tiles
+        for i in 0..80u32 {
+            cache.insert((12, 1000 + i, 500), mk_tile(12, 1000 + i, 500));
+        }
+        assert!(cache.len() <= 64);
+        assert!(cache.contains_key(&(12, 1079, 500)));
+    }
+
+    #[test]
+    fn disk_vcache_budget_sweeper_trims_oldest_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "terra_vcache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let zdir = tmp.join("12");
+        std::fs::create_dir_all(&zdir).unwrap();
+        for i in 0..10u32 {
+            std::fs::write(zdir.join(format!("{i}_0.pbf")), vec![42u8; 1024]).unwrap();
+        }
+        let (removed, remaining) = enforce_disk_vcache_budget_at(&tmp, 6 * 1024, 4 * 1024);
+        assert!(removed >= 6);
+        assert!(remaining <= 4 * 1024);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

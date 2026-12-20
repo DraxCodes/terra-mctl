@@ -20,7 +20,7 @@ pub mod vector_tiles;
 pub mod weather;
 
 use chrono::{DateTime, Utc};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -263,10 +263,11 @@ pub struct TelemetryState {
     pub street_tile_cache: HashMap<(u32, u32, u32), Vec<u8>>,
     pub street_patch_key: Option<(u32, u32, u32)>,
     pub street_patch_gen: u64,
-    // Native GPU Vector Map (MVT / PMTiles) viewport scene + RAM tile cache
+    // Native GPU Vector Map (MVT / PMTiles) viewport scene + true RAM LRU + inflight deduplication
     pub vector_scene: vector_tiles::VectorMapScene,
-    pub vector_tile_cache: HashMap<(u32, u32, u32), vector_tiles::DecodedVectorTile>,
-    pub vector_scene_key: Option<(u32, i32, i32)>,
+    pub vector_tile_cache: vector_tiles::VectorTileRamCache,
+    pub vector_tiles_inflight: HashSet<(u32, u32, u32)>,
+    pub vector_scene_key: Option<(u32, i32, i32, u16)>,
     pub vector_scene_gen: u64,
     pub openfreemap_tile_template: Option<String>,
     // Cached alert ticker (rebuilt only when feeds update!)
@@ -471,7 +472,10 @@ impl TelemetryState {
             street_patch_key: None,
             street_patch_gen: 0,
             vector_scene: vector_tiles::VectorMapScene::empty(),
-            vector_tile_cache: HashMap::new(),
+            vector_tile_cache: vector_tiles::VectorTileRamCache::new(
+                vector_tiles::DEFAULT_RAM_VTILE_CAPACITY,
+            ),
+            vector_tiles_inflight: HashSet::new(),
             vector_scene_key: None,
             vector_scene_gen: 0,
             openfreemap_tile_template: None,
@@ -850,6 +854,28 @@ async fn native_feed_supervisor(
     if let Ok(mut g) = state.lock() {
         g.active_relay_url = relay_url.clone();
     }
+
+    // 0. Deferred 512 MiB local SSD vector-tile LRU sweeper (runs once 12s after startup, off-thread)
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+        let _ = tokio::task::spawn_blocking(|| {
+            if let Some(root) = vector_tiles::disk_vcache_root() {
+                let (removed, remaining) = vector_tiles::enforce_disk_vcache_budget_at(
+                    &root,
+                    vector_tiles::DEFAULT_DISK_VCACHE_MAX_BYTES,
+                    vector_tiles::DEFAULT_DISK_VCACHE_TRIM_BYTES,
+                );
+                if removed > 0 {
+                    log::info!(
+                        "Vector SSD LRU trimmed {removed} old tiles (now {:.1} MiB / {:.0} MiB cap)",
+                        remaining as f64 / (1024.0 * 1024.0),
+                        vector_tiles::DEFAULT_DISK_VCACHE_MAX_BYTES as f64 / (1024.0 * 1024.0),
+                    );
+                }
+            }
+        })
+        .await;
+    });
 
     // 1. Satellites (CelesTrak GP/OMM + SatNOGS DB & IvanStanojevic live TLE fallbacks + 4h disk cache!)
     {
@@ -4335,7 +4361,8 @@ pub(crate) fn shared_http_client() -> &'static reqwest::Client {
             .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
             .timeout(std::time::Duration::from_secs(10))
             .gzip(true)
-            .pool_max_idle_per_host(12)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(32)
             .build()
             .expect("failed to build shared HTTP client")
     })
@@ -5546,29 +5573,103 @@ pub fn request_viewport_aircraft(
     }
 }
 
-/// On-demand Native GPU Vector Map (MVT `.pbf` / self-hosted PMTiles) viewport-frustum loader.
-/// Fills 100% of the viewport edge-to-edge (zero 5x5 cutout box!), decodes polygons/roads/buildings/runways
-/// off the main thread, caches `.pbf` tiles on local SSD (`%LOCALAPPDATA%/terra-mctl/vcache/`),
-/// and pulls from `relay_url/api/tiles/{z}/{x}/{y}.pbf` (your Hetzner `antax` PMTiles/cache) when configured
-/// or OpenFreeMap raw `.pbf` vector tiles as zero-config fallback.
+/// RAII cleanup guard ensuring every claimed in-flight vector tile key is ALWAYS released on drop
+/// (even on cancellation/timeout/early exit), so no tile can ever get stuck permanently in-flight.
+#[cfg(not(target_arch = "wasm32"))]
+struct InflightTileGuard {
+    state: SharedTelemetry,
+    remaining: HashSet<(u32, u32, u32)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl InflightTileGuard {
+    fn new(state: SharedTelemetry, keys: impl IntoIterator<Item = (u32, u32, u32)>) -> Self {
+        Self {
+            state,
+            remaining: keys.into_iter().collect(),
+        }
+    }
+
+    fn mark_done(&mut self, tk: (u32, u32, u32)) {
+        self.remaining.remove(&tk);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for InflightTileGuard {
+    fn drop(&mut self) {
+        if !self.remaining.is_empty() {
+            if let Ok(mut g) = self.state.lock() {
+                for tk in self.remaining.drain() {
+                    g.vector_tiles_inflight.remove(&tk);
+                }
+            }
+        }
+    }
+}
+
+/// Publishes a freshly composed `VectorMapScene` OFF-LOCK so the render thread never stalls!
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_vector_scene_offlock(
+    state: &SharedTelemetry,
+    visible: &[(u32, u32, u32)],
+    my_gen: u64,
+) {
+    let target_zoom = visible.first().map(|k| k.0).unwrap_or(0);
+    let tiles = {
+        let Ok(mut g) = state.lock() else { return };
+        if g.vector_scene_gen != my_gen {
+            return;
+        }
+        let (snap, _) = g.vector_tile_cache.snapshot_for_viewport(visible);
+        snap
+    };
+    if tiles.is_empty() {
+        return;
+    }
+    // Pure O(N) zero-sort bucket merge completely outside the TelemetryState mutex!
+    let scene = vector_tiles::compose_vector_scene_from_tiles(&tiles, target_zoom, 0);
+    if !scene.valid {
+        return;
+    }
+    if let Ok(mut g) = state.lock() {
+        if g.vector_scene_gen == my_gen {
+            let mut s = scene;
+            s.version = g.vector_scene.version.wrapping_add(1);
+            g.vector_scene = s;
+        }
+    }
+}
+
+/// On-demand Native GPU Vector Map (MVT `.pbf` / self-hosted PMTiles) high-concurrency viewport loader
+/// with true 640-tile RAM LRU, 512 MiB bounded gzipped SSD cache, seamless parent/child zoom fallback,
+/// in-flight deduplication, parallel CPU decoding (`spawn_blocking`), and predictive ring/zoom preloading!
 pub fn request_vector_map_tiles(
     state: SharedTelemetry,
     lat_deg: f64,
     lon_deg: f64,
     alt_km: f64,
     aspect: f64,
+    pan_dlat: f64,
+    pan_dlon: f64,
     relay_url: Option<String>,
 ) {
-    if alt_km > 1_400.0 {
+    if alt_km > 1_450.0 {
         return;
     }
     let visible = vector_tiles::visible_vector_tiles(lat_deg, lon_deg, alt_km, aspect);
     let Some(&(z, cx, cy)) = visible.first() else {
         return;
     };
-    let key = (z, cx as i32, cy as i32);
+    let key = (z, cx as i32, cy as i32, visible.len() as u16);
 
-    let (missing, my_gen, cached_template) = {
+    let (
+        init_tiles,
+        missing_visible,
+        missing_preload,
+        my_gen,
+        cached_template,
+    ) = {
         let Ok(mut g) = state.lock() else { return };
         if g.vector_scene_key == Some(key) {
             return;
@@ -5577,79 +5678,117 @@ pub fn request_vector_map_tiles(
         g.vector_scene_gen = g.vector_scene_gen.wrapping_add(1);
         let vgen = g.vector_scene_gen;
 
-        let mut miss = Vec::new();
+        let (snap, exact_hits) = g.vector_tile_cache.snapshot_for_viewport(&visible);
+        g.vector_tile_cache.ram_hits = g.vector_tile_cache.ram_hits.saturating_add(exact_hits as u64);
+
+        let mut miss_vis = Vec::new();
         for &tk in &visible {
-            if !g.vector_tile_cache.contains_key(&tk) {
-                miss.push(tk);
+            if !g.vector_tile_cache.contains_key(&tk) && g.vector_tiles_inflight.insert(tk) {
+                miss_vis.push(tk);
             }
         }
-        if miss.len() < visible.len() {
-            let next_ver = g.vector_scene.version.wrapping_add(1);
-            let scene = vector_tiles::compose_vector_scene(&visible, &g.vector_tile_cache, next_ver);
-            if scene.valid {
-                g.vector_scene = scene;
+
+        let preload = vector_tiles::preload_vector_tiles(
+            &visible, lat_deg, lon_deg, alt_km, aspect, pan_dlat, pan_dlon,
+        );
+        let mut miss_pre = Vec::new();
+        for tk in preload {
+            if !g.vector_tile_cache.contains_key(&tk) && g.vector_tiles_inflight.insert(tk) {
+                miss_pre.push(tk);
             }
         }
-        (miss, vgen, g.openfreemap_tile_template.clone())
+        (
+            snap,
+            miss_vis,
+            miss_pre,
+            vgen,
+            g.openfreemap_tile_template.clone(),
+        )
     };
 
-    if missing.is_empty() {
+    // Instant off-lock scene publish from RAM hits + seamless parent/child zoom fallbacks (0 ms flash!)
+    if !init_tiles.is_empty() {
+        let scene = vector_tiles::compose_vector_scene_from_tiles(&init_tiles, z, 0);
+        if scene.valid {
+            if let Ok(mut g) = state.lock() {
+                if g.vector_scene_gen == my_gen {
+                    let mut s = scene;
+                    s.version = g.vector_scene.version.wrapping_add(1);
+                    g.vector_scene = s;
+                }
+            }
+        }
+    }
+
+    if missing_visible.is_empty() && missing_preload.is_empty() {
         return;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
         shared_bg_runtime().spawn(async move {
-            let client = shared_http_client();
-            let mut from_disk: Vec<((u32, u32, u32), vector_tiles::DecodedVectorTile)> = Vec::new();
-            let mut to_fetch: Vec<(u32, u32, u32)> = Vec::new();
+            use futures_util::stream::{self, StreamExt};
 
-            // 1. Instant local SSD `.pbf` cache check (zero network wait!)
-            //    When `TERRA_TILE_SOURCE` is set (for A/B testing `pmtiles` vs `openfreemap`),
-            //    bypass local disk cache so we test the live relay source cleanly!
+            let mut inflight_guard = InflightTileGuard::new(
+                state.clone(),
+                missing_visible
+                    .iter()
+                    .copied()
+                    .chain(missing_preload.iter().copied()),
+            );
+
+            let client = shared_http_client();
             let ab_source = std::env::var("TERRA_TILE_SOURCE")
                 .ok()
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
+            let use_disk = ab_source.is_none();
 
-            for tk in missing {
-                if ab_source.is_none() {
-                    if let Some(pbf) = vector_tiles::load_disk_vtile(tk.0, tk.1, tk.2) {
-                        if let Some(decoded) = vector_tiles::decode_mvt_tile(tk.0, tk.1, tk.2, &pbf)
-                        {
-                            from_disk.push((tk, decoded));
-                            continue;
+            // ------------------------------------------------------------------
+            // STAGE 1: Parallel local SSD `.pbf` read + parallel MVT decode!
+            // ------------------------------------------------------------------
+            let mut to_fetch_visible: Vec<(u32, u32, u32)> = Vec::new();
+            if !missing_visible.is_empty() {
+                if use_disk {
+                    let disk_results: Vec<((u32, u32, u32), Option<Arc<vector_tiles::DecodedVectorTile>>)> =
+                        stream::iter(missing_visible.into_iter().map(|tk| async move {
+                            let dec = tokio::task::spawn_blocking(move || {
+                                let pbf = vector_tiles::load_disk_vtile(tk.0, tk.1, tk.2)?;
+                                vector_tiles::decode_mvt_tile(tk.0, tk.1, tk.2, &pbf).map(Arc::new)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            (tk, dec)
+                        }))
+                        .buffer_unordered(16)
+                        .collect()
+                        .await;
+
+                    let mut disk_hits = 0usize;
+                    if let Ok(mut g) = state.lock() {
+                        for (tk, dec_opt) in disk_results {
+                            if let Some(dec) = dec_opt {
+                                g.vector_tile_cache.insert(tk, dec);
+                                g.vector_tiles_inflight.remove(&tk);
+                                inflight_guard.mark_done(tk);
+                                disk_hits += 1;
+                            } else {
+                                to_fetch_visible.push(tk);
+                            }
                         }
+                        g.vector_tile_cache.disk_hits =
+                            g.vector_tile_cache.disk_hits.saturating_add(disk_hits as u64);
                     }
-                }
-                to_fetch.push(tk);
-            }
-
-            if !from_disk.is_empty() {
-                if let Ok(mut g) = state.lock() {
-                    if g.vector_tile_cache.len() > 180 {
-                        g.vector_tile_cache.retain(|k, _| visible.contains(k));
+                    if disk_hits > 0 {
+                        publish_vector_scene_offlock(&state, &visible, my_gen);
                     }
-                    for (tk, dec) in from_disk {
-                        g.vector_tile_cache.insert(tk, dec);
-                    }
-                    if g.vector_scene_gen == my_gen {
-                        let next_ver = g.vector_scene.version.wrapping_add(1);
-                        let scene =
-                            vector_tiles::compose_vector_scene(&visible, &g.vector_tile_cache, next_ver);
-                        if scene.valid {
-                            g.vector_scene = scene;
-                        }
-                    }
+                } else {
+                    to_fetch_visible = missing_visible;
                 }
             }
 
-            if to_fetch.is_empty() {
-                return;
-            }
-
-            // 2. Resolve tile URL template: prefer user's self-hosted Hetzner `terra-relay` (`/api/tiles/{z}/{x}/{y}.pbf`),
-            //    falling back cleanly to OpenFreeMap's latest raw OpenMapTiles `.pbf` template.
+            // Resolve tile URL template once if we have any network fetches (visible or preload)
             let tile_template = if let Some(ref relay) = relay_url {
                 let q = match ab_source.as_deref() {
                     Some(src) => format!("?source={src}"),
@@ -5690,62 +5829,194 @@ pub fn request_vector_map_tiles(
                 resolved
             };
 
-            // 3. Stream missing vector tiles center-outward in batches of 6 (tiny 15-40 KB `.pbf` files!)
-            let save_disk = ab_source.is_none();
-            for chunk in to_fetch.chunks(6) {
-                if let Ok(g) = state.lock() {
-                    if g.vector_scene_gen != my_gen {
-                        return;
-                    }
-                }
-                let futs = chunk.iter().copied().map(|(tz, tx, ty)| {
+            let vis_concurrency = if relay_url.is_some() { 24 } else { 10 };
+            let pre_concurrency = if relay_url.is_some() { 10 } else { 4 };
+
+            // ------------------------------------------------------------------
+            // STAGE 2: High-concurrency visible tile streaming (`buffer_unordered`)
+            // + parallel `spawn_blocking` MVT decode + progressive off-lock publish!
+            // ------------------------------------------------------------------
+            if !to_fetch_visible.is_empty() {
+                let mut stream_vis = stream::iter(to_fetch_visible.into_iter().map(|tk| {
                     let tmpl = tile_template.clone();
                     async move {
+                        let (tz, tx, ty) = tk;
                         let url = tmpl
                             .replace("{z}", &tz.to_string())
                             .replace("{x}", &tx.to_string())
                             .replace("{y}", &ty.to_string());
-                        if let Ok(resp) = client
+                        let Ok(resp) = client
                             .get(&url)
                             .timeout(std::time::Duration::from_secs(7))
                             .send()
                             .await
-                        {
-                            if resp.status().is_success() {
-                                if let Ok(bytes) = resp.bytes().await {
-                                    if let Some(dec) =
-                                        vector_tiles::decode_mvt_tile(tz, tx, ty, &bytes)
-                                    {
-                                        if save_disk {
-                                            vector_tiles::save_disk_vtile(tz, tx, ty, &bytes);
-                                        }
-                                        return Some(((tz, tx, ty), dec));
-                                    }
+                        else {
+                            return (tk, None);
+                        };
+                        let code = resp.status().as_u16();
+                        if code == 204 {
+                            // Empty ocean tile: cache an empty decoded tile so we never re-fetch!
+                            let dec = tokio::task::spawn_blocking(move || {
+                                if use_disk {
+                                    vector_tiles::save_disk_vtile(tz, tx, ty, b"");
                                 }
+                                vector_tiles::decode_mvt_tile(tz, tx, ty, b"").map(Arc::new)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            return (tk, dec);
+                        }
+                        if !resp.status().is_success() {
+                            return (tk, None);
+                        }
+                        let Ok(bytes) = resp.bytes().await else {
+                            return (tk, None);
+                        };
+                        let dec = tokio::task::spawn_blocking(move || {
+                            let decoded = vector_tiles::decode_mvt_tile(tz, tx, ty, &bytes)?;
+                            if use_disk {
+                                vector_tiles::save_disk_vtile(tz, tx, ty, &bytes);
                             }
-                        }
-                        None
+                            Some(Arc::new(decoded))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        (tk, dec)
                     }
-                });
+                }))
+                .buffer_unordered(vis_concurrency);
 
-                let fetched = futures_util::future::join_all(futs).await;
-                let mut any_new = false;
-                if let Ok(mut g) = state.lock() {
-                    if g.vector_tile_cache.len() > 180 {
-                        g.vector_tile_cache.retain(|k, _| visible.contains(k));
+                let mut pending_publish = 0usize;
+                let mut last_pub = std::time::Instant::now();
+                while let Some((tk, dec_opt)) = stream_vis.next().await {
+                    let mut still_current = true;
+                    if let Ok(mut g) = state.lock() {
+                        g.vector_tiles_inflight.remove(&tk);
+                        inflight_guard.mark_done(tk);
+                        if let Some(dec) = dec_opt {
+                            // ALWAYS keep finished tiles in RAM LRU even if user already panned!
+                            g.vector_tile_cache.insert(tk, dec);
+                            g.vector_tile_cache.net_fetches =
+                                g.vector_tile_cache.net_fetches.saturating_add(1);
+                            pending_publish += 1;
+                        }
+                        still_current = g.vector_scene_gen == my_gen;
                     }
-                    for item in fetched.into_iter().flatten() {
-                        g.vector_tile_cache.insert(item.0, item.1);
-                        any_new = true;
+                    if !still_current {
+                        // Yield immediately to the newer camera position (guard drops remaining inflight keys!)
+                        return;
                     }
-                    if any_new && g.vector_scene_gen == my_gen {
-                        let next_ver = g.vector_scene.version.wrapping_add(1);
-                        let scene =
-                            vector_tiles::compose_vector_scene(&visible, &g.vector_tile_cache, next_ver);
-                        if scene.valid {
-                            g.vector_scene = scene;
+                    if pending_publish >= 5 || (pending_publish > 0 && last_pub.elapsed() >= std::time::Duration::from_millis(35)) {
+                        publish_vector_scene_offlock(&state, &visible, my_gen);
+                        pending_publish = 0;
+                        last_pub = std::time::Instant::now();
+                    }
+                }
+                if pending_publish > 0 {
+                    publish_vector_scene_offlock(&state, &visible, my_gen);
+                }
+            }
+
+            // ------------------------------------------------------------------
+            // STAGE 3: Predictive Background Preload Wave (Perimeter Ring + z-1 + z+1)
+            // Runs ONLY after visible tiles complete & yields immediately if user moves!
+            // ------------------------------------------------------------------
+            if missing_preload.is_empty() {
+                return;
+            }
+            if let Ok(g) = state.lock() {
+                if g.vector_scene_gen != my_gen {
+                    return;
+                }
+            }
+
+            let mut stream_pre = stream::iter(missing_preload.into_iter().map(|tk| {
+                let tmpl = tile_template.clone();
+                async move {
+                    let (tz, tx, ty) = tk;
+                    if use_disk {
+                        let disk_dec = tokio::task::spawn_blocking(move || {
+                            let pbf = vector_tiles::load_disk_vtile(tz, tx, ty)?;
+                            vector_tiles::decode_mvt_tile(tz, tx, ty, &pbf).map(Arc::new)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if disk_dec.is_some() {
+                            return (tk, disk_dec, true);
                         }
                     }
+
+                    let url = tmpl
+                        .replace("{z}", &tz.to_string())
+                        .replace("{x}", &tx.to_string())
+                        .replace("{y}", &ty.to_string());
+                    let Ok(resp) = client
+                        .get(&url)
+                        .timeout(std::time::Duration::from_secs(7))
+                        .send()
+                        .await
+                    else {
+                        return (tk, None, false);
+                    };
+                    let code = resp.status().as_u16();
+                    if code == 204 {
+                        let dec = tokio::task::spawn_blocking(move || {
+                            if use_disk {
+                                vector_tiles::save_disk_vtile(tz, tx, ty, b"");
+                            }
+                            vector_tiles::decode_mvt_tile(tz, tx, ty, b"").map(Arc::new)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        return (tk, dec, false);
+                    }
+                    if !resp.status().is_success() {
+                        return (tk, None, false);
+                    }
+                    let Ok(bytes) = resp.bytes().await else {
+                        return (tk, None, false);
+                    };
+                    let dec = tokio::task::spawn_blocking(move || {
+                        let decoded = vector_tiles::decode_mvt_tile(tz, tx, ty, &bytes)?;
+                        if use_disk {
+                            vector_tiles::save_disk_vtile(tz, tx, ty, &bytes);
+                        }
+                        Some(Arc::new(decoded))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    (tk, dec, false)
+                }
+            }))
+            .buffer_unordered(pre_concurrency);
+
+            while let Some((tk, dec_opt, from_disk)) = stream_pre.next().await {
+                let still_current = if let Ok(mut g) = state.lock() {
+                    g.vector_tiles_inflight.remove(&tk);
+                    inflight_guard.mark_done(tk);
+                    if let Some(dec) = dec_opt {
+                        g.vector_tile_cache.insert(tk, dec);
+                        g.vector_tile_cache.preloads_stored =
+                            g.vector_tile_cache.preloads_stored.saturating_add(1);
+                        if from_disk {
+                            g.vector_tile_cache.disk_hits =
+                                g.vector_tile_cache.disk_hits.saturating_add(1);
+                        } else {
+                            g.vector_tile_cache.net_fetches =
+                                g.vector_tile_cache.net_fetches.saturating_add(1);
+                        }
+                    }
+                    g.vector_scene_gen == my_gen
+                } else {
+                    false
+                };
+                if !still_current {
+                    return;
                 }
             }
         });
@@ -5753,7 +6024,7 @@ pub fn request_vector_map_tiles(
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (missing, my_gen, cached_template, relay_url);
+        let _ = (missing_visible, missing_preload, my_gen, cached_template, relay_url);
     }
 }
 
