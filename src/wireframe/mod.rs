@@ -10,6 +10,7 @@
 
 mod aircraft;
 mod buildings;
+pub mod geometry;
 mod mesh;
 mod ships;
 pub mod solid_aircraft;
@@ -68,6 +69,10 @@ pub struct WireframeModel {
     pub spin_axis: Option<(Vec3, Vec3)>,
     pub spin_vert_start: usize,
     pub spin_speed_rad: f32,
+    /// Optional closed metre-scale surface mesh + face-linked technical edges (feeds GPU CAD & CPU hidden-line!)
+    pub surface_geo: Option<Arc<geometry::ModelGeometry>>,
+    /// Short provenance tag shown in viewport chrome (e.g. "CURATED BLUEPRINT", "META ARCHETYPE", "TYPE REP")
+    pub provenance_label: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -611,6 +616,8 @@ pub fn build_wireframe(kind: WireframeKind) -> WireframeModel {
         spin_axis,
         spin_vert_start,
         spin_speed_rad,
+        surface_geo: None,
+        provenance_label: if dimensioned { "DIMENSIONED" } else { "TYPE REP" },
     }
 }
 
@@ -776,6 +783,95 @@ pub fn draw_wireframe_viewport(
         StyleTheme::MctlGreen | StyleTheme::MctlAmber => (32u8, 1.04_f32),
     };
 
+    // Enhanced CPU hidden-line + subtle depth-shaded face fill when `surface_geo` is present!
+    let mut edge_vis_flags: Option<Vec<u8>> = None; // 0 = obscured, 1 = crease/front, 2 = silhouette contour
+    if let Some(geo) = &model.surface_geo {
+        if !geo.triangles.is_empty() && rotated.len() == geo.positions.len() {
+            let light_dir = Vec3::new(0.42, 0.72, 0.55).normalize();
+            let mut front_flags = vec![false; geo.triangles.len()];
+            let mut draw_tris: Vec<(f32, usize, f32)> = Vec::with_capacity(geo.triangles.len() / 2);
+
+            for (ti, &[ia, ib, ic]) in geo.triangles.iter().enumerate() {
+                let pa = rotated[ia as usize];
+                let pb = rotated[ib as usize];
+                let pc = rotated[ic as usize];
+                // Screen-space signed area / view-space normal (+Z faces camera)
+                let n = (pb - pa).cross(pc - pa);
+                if n.z > 1e-6 {
+                    front_flags[ti] = true;
+                    let z_avg = (pa.z + pb.z + pc.z) * (1.0 / 3.0);
+                    let nu = n.normalize_or_zero();
+                    let ndotl = nu.dot(light_dir).clamp(0.0, 1.0);
+                    draw_tris.push((z_avg, ti, ndotl));
+                }
+            }
+            draw_tris.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            let bg_mix = pal.bg_deep;
+            let fill_alpha = match theme {
+                StyleTheme::CrispModern => 220u8,
+                StyleTheme::NostromoBlueprint => 210u8,
+                _ => 205u8,
+            };
+            for &(_, ti, ndotl) in &draw_tris {
+                let [ia, ib, ic] = geo.triangles[ti];
+                let p0 = Pos2::new(center.x + rotated[ia as usize].x * scale, center.y - rotated[ia as usize].y * scale);
+                let p1 = Pos2::new(center.x + rotated[ib as usize].x * scale, center.y - rotated[ib as usize].y * scale);
+                let p2 = Pos2::new(center.x + rotated[ic as usize].x * scale, center.y - rotated[ic as usize].y * scale);
+                let mat_rgba = geo.tri_materials.get(ti).copied().unwrap_or(geometry::SurfaceMaterial::Concrete).base_rgba();
+                let shade = 0.20 + 0.32 * ndotl;
+                let tint = if matches!(theme, StyleTheme::CrispModern | StyleTheme::NostromoBlueprint) {
+                    Color32::from_rgba_unmultiplied(
+                        (bg_mix.r() as f32 * (1.0 - shade) + mat_rgba[0] as f32 * shade * 0.72) as u8,
+                        (bg_mix.g() as f32 * (1.0 - shade) + mat_rgba[1] as f32 * shade * 0.72) as u8,
+                        (bg_mix.b() as f32 * (1.0 - shade) + mat_rgba[2] as f32 * shade * 0.72) as u8,
+                        fill_alpha,
+                    )
+                } else {
+                    // Phosphor tactical themes keep clean dark occluded silhouette fills tinted gently by accent
+                    let accent_w = 0.08 + 0.16 * ndotl;
+                    Color32::from_rgba_unmultiplied(
+                        (bg_mix.r() as f32 * (1.0 - accent_w) + pal.accent.r() as f32 * accent_w) as u8,
+                        (bg_mix.g() as f32 * (1.0 - accent_w) + pal.accent.g() as f32 * accent_w) as u8,
+                        (bg_mix.b() as f32 * (1.0 - accent_w) + pal.accent.b() as f32 * accent_w) as u8,
+                        fill_alpha,
+                    )
+                };
+                painter.add(egui::Shape::convex_polygon(
+                    vec![p0, p1, p2],
+                    tint,
+                    Stroke::NONE,
+                ));
+            }
+
+            // Compute exact face-adjacency silhouette vs visible vs hidden flags per technical edge
+            if geo.edges.len() == model.edges.len() {
+                let mut flags = Vec::with_capacity(geo.edges.len());
+                for te in &geo.edges {
+                    let vis = match (te.face_a, te.face_b) {
+                        (Some(fa), Some(fb)) => {
+                            let fa_f = front_flags.get(fa as usize).copied().unwrap_or(false);
+                            let fb_f = front_flags.get(fb as usize).copied().unwrap_or(false);
+                            if fa_f != fb_f {
+                                2u8 // True outer/horizon silhouette!
+                            } else if fa_f {
+                                1u8 // Front-facing crease
+                            } else {
+                                0u8 // Back-facing occluded
+                            }
+                        }
+                        (Some(fa), None) | (None, Some(fa)) => {
+                            if front_flags.get(fa as usize).copied().unwrap_or(false) { 1u8 } else { 0u8 }
+                        }
+                        (None, None) => 1u8,
+                    };
+                    flags.push(vis);
+                }
+                edge_vis_flags = Some(flags);
+            }
+        }
+    }
+
     // Sort edges back-to-front so foreground silhouettes draw cleanly over obscured back lines
     let mut edge_order: Vec<(f32, usize)> = model
         .edges
@@ -793,13 +889,28 @@ pub fn draw_wireframe_viewport(
         let sb_pt = Pos2::new(center.x + pb.x * scale, center.y - pb.y * scale);
 
         let z_norm = ((z_mid / max_r) * 0.5 + 0.5).clamp(0.0, 1.0);
-        let back_facing = e.normal.is_some_and(|n| rot(Vec3::from_array(n)).z < -0.18);
-        let is_obscured = back_facing || (e.kind == EdgeKind::Detail && z_norm < 0.34);
+        let (is_obscured, is_sil_edge) = if let Some(flags) = &edge_vis_flags {
+            let f = flags[ei];
+            (f == 0, f == 2)
+        } else {
+            let back_facing = e.normal.is_some_and(|n| rot(Vec3::from_array(n)).z < -0.18);
+            (back_facing || (e.kind == EdgeKind::Detail && z_norm < 0.34), false)
+        };
 
         let (base_col, width) = if is_obscured {
             (
-                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 46),
-                0.58_f32 * stroke_mul,
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 36),
+                0.52_f32 * stroke_mul,
+            )
+        } else if is_sil_edge {
+            (
+                Color32::from_rgba_unmultiplied(
+                    pal.accent_bright.r(),
+                    pal.accent_bright.g(),
+                    pal.accent_bright.b(),
+                    252,
+                ),
+                1.55_f32 * stroke_mul,
             )
         } else {
             match e.kind {
@@ -866,10 +977,10 @@ pub fn draw_wireframe_viewport(
         FontId::monospace(8.6_f32),
         pal.accent_bright,
     );
-    let fidelity = if model.dimensioned {
-        format!("DIMENSIONED · {}E", model.edges.len())
+    let fidelity = if let Some(geo) = &model.surface_geo {
+        format!("{} · {}T/{}E", model.provenance_label, geo.triangles.len(), model.edges.len())
     } else {
-        format!("TYPE REP · {}E", model.edges.len())
+        format!("{} · {}E", model.provenance_label, model.edges.len())
     };
     painter.text(
         Pos2::new(rect.right() - 8.0, rect.top() + 5.0),
