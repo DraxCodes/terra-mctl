@@ -25,7 +25,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::camera::{CameraViewMode, PlanetCamera};
-use crate::config::{AppConfig, ProjectionMode, StyleTheme};
+use crate::config::{AppConfig, HudMode, ProjectionMode, StyleTheme};
 use crate::quality::{
     negotiate_device_descriptor, AdapterCaps, FrameDiagnostics, QualityOverrides, QualityPreset,
     RenderQuality, RuntimeHost,
@@ -75,6 +75,7 @@ struct TerraApp {
     camera: PlanetCamera,
     gpu: Option<GpuState>,
     diagnostics: FrameDiagnostics,
+    paused_by_host: bool,
     dragging: bool,
     press_dragging: bool,
     press_cursor: Option<(f64, f64)>,
@@ -130,6 +131,7 @@ impl TerraApp {
             camera,
             gpu: None,
             diagnostics: FrameDiagnostics::default(),
+            paused_by_host: false,
             dragging: false,
             press_dragging: false,
             press_cursor: None,
@@ -180,6 +182,23 @@ impl TerraApp {
         }
         if let Some(hud) = upd.pending_show_hud {
             self.config.show_hud = hud;
+        }
+        if let Some(wm) = upd.pending_wallpaper_mode {
+            self.config.wallpaper_mode = wm;
+            self.config.hud_mode = if wm {
+                HudMode::Passive
+            } else {
+                HudMode::Interactive
+            };
+        }
+        if let Some(fps) = upd.pending_fps_limit {
+            self.config.quality_overrides.wallpaper_fps_cap = Some(fps);
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.quality.target_fps_cap = Some(fps);
+            }
+        }
+        if let Some(paused) = upd.pending_paused {
+            self.paused_by_host = paused;
         }
         if let Some(layers) = upd.pending_layers {
             for (name, enabled) in layers {
@@ -950,6 +969,9 @@ impl TerraApp {
 
     fn render_frame(&mut self) {
         self.apply_wallpaper_bridge_updates();
+        if self.paused_by_host {
+            return;
+        }
 
         // Avoid burning GPU/CPU when native window is minimized
         #[cfg(not(target_arch = "wasm32"))]
@@ -1595,7 +1617,22 @@ impl ApplicationHandler<GpuState> for TerraApp {
                 if !consumed_by_hud && event.state == ElementState::Pressed {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         if code == KeyCode::Escape {
-                            if self.camera.view_mode.is_flight_view() {
+                            let closed_modal = self
+                                .telemetry
+                                .lock()
+                                .ok()
+                                .map(|mut tele| {
+                                    if tele.dossier_open {
+                                        tele.dossier_open = false;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if closed_modal {
+                                // Overlay dismissed cleanly without exiting the application
+                            } else if self.camera.view_mode.is_flight_view() {
                                 self.camera.exit_flight_view();
                             } else if !self.config.wallpaper_mode {
                                 event_loop.exit();

@@ -39,6 +39,11 @@
 
     let wasmApi = null;
     const pendingProps = {};
+    let initialPropsApplied = false;
+    let activePreset = "all";
+    let generalFpsLimit = null;
+    let wallpaperPaused = false;
+    let isWallpaperHost = false;
 
     const LAYER_KEYS = [
       "satellites",
@@ -91,11 +96,17 @@
       if (props.projection !== undefined && typeof wasmApi.set_projection === "function") {
         wasmApi.set_projection(String(props.projection.value));
       }
-      if (props.layer_preset !== undefined && typeof wasmApi.set_preset === "function") {
-        wasmApi.set_preset(String(props.layer_preset.value));
+      if (props.layer_preset !== undefined) {
+        activePreset = String(props.layer_preset.value || "all");
+        if (activePreset !== "custom" && typeof wasmApi.set_preset === "function") {
+          wasmApi.set_preset(activePreset);
+        }
       }
 
-      if (typeof wasmApi.set_layer === "function") {
+      // Only apply per-layer toggles in 'custom' preset mode OR when a user explicitly flips
+      // an individual layer toggle after initial startup (prevents overwriting chosen presets!).
+      const shouldApplyLayers = activePreset === "custom" || initialPropsApplied;
+      if (shouldApplyLayers && typeof wasmApi.set_layer === "function") {
         for (const key of LAYER_KEYS) {
           if (props[key] !== undefined) {
             wasmApi.set_layer(key, Boolean(props[key].value));
@@ -138,10 +149,29 @@
       }
     }
 
-    // Wire Wallpaper Engine live property listener immediately (before WASM resolves).
+    // Wire Wallpaper Engine live property & performance listeners immediately (before WASM resolves).
     window.wallpaperPropertyListener = {
       applyUserProperties(properties) {
+        isWallpaperHost = true;
+        if (wasmApi && typeof wasmApi.set_wallpaper_mode === "function") {
+          wasmApi.set_wallpaper_mode(true);
+        }
         applyProperties(properties);
+      },
+      applyGeneralProperties(properties) {
+        isWallpaperHost = true;
+        if (properties && properties.fps !== undefined) {
+          generalFpsLimit = Number(properties.fps);
+          if (wasmApi && typeof wasmApi.set_fps_limit === "function") {
+            wasmApi.set_fps_limit(generalFpsLimit);
+          }
+        }
+      },
+      setPaused(isPaused) {
+        wallpaperPaused = Boolean(isPaused);
+        if (wasmApi && typeof wasmApi.set_paused === "function") {
+          wasmApi.set_paused(wallpaperPaused);
+        }
       },
     };
 
@@ -164,8 +194,18 @@
           await mod.default();
         }
         wasmApi = mod;
+        if (isWallpaperHost && typeof wasmApi.set_wallpaper_mode === "function") {
+          wasmApi.set_wallpaper_mode(true);
+        }
+        if (generalFpsLimit && typeof wasmApi.set_fps_limit === "function") {
+          wasmApi.set_fps_limit(generalFpsLimit);
+        }
+        if (wallpaperPaused && typeof wasmApi.set_paused === "function") {
+          wasmApi.set_paused(true);
+        }
         // Replay any Wallpaper Engine properties delivered prior to WASM init.
         applyProperties({ ...pendingProps });
+        initialPropsApplied = true;
         hideStatus();
       } catch (err) {
         console.error("TERRA-MCTL failed to initialize:", err);

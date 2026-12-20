@@ -16,6 +16,9 @@ pub struct WallpaperBridgeState {
     pub pending_crt_intensity: Option<f32>,
     pub pending_bloom: Option<f32>,
     pub pending_show_hud: Option<bool>,
+    pub pending_wallpaper_mode: Option<bool>,
+    pub pending_fps_limit: Option<u32>,
+    pub pending_paused: Option<bool>,
     pub pending_layers: Option<Vec<(String, bool)>>,
     pub pending_openweather_key: Option<String>,
     pub pending_openwaters_key: Option<String>,
@@ -37,6 +40,9 @@ impl WallpaperBridgeState {
             && self.pending_crt_intensity.is_none()
             && self.pending_bloom.is_none()
             && self.pending_show_hud.is_none()
+            && self.pending_wallpaper_mode.is_none()
+            && self.pending_fps_limit.is_none()
+            && self.pending_paused.is_none()
             && self.pending_layers.is_none()
             && self.pending_openweather_key.is_none()
             && self.pending_openwaters_key.is_none()
@@ -183,6 +189,29 @@ pub fn set_auto_rotate(enabled: bool) {
 #[wasm_bindgen]
 pub fn set_show_hud(enabled: bool) {
     with_bridge(|state| state.pending_show_hud = Some(enabled));
+}
+
+/// Switches between interactive web app and passive Wallpaper Engine mode (keeps labels & attribution).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn set_wallpaper_mode(enabled: bool) {
+    with_bridge(|state| state.pending_wallpaper_mode = Some(enabled));
+}
+
+/// Sets the host-requested FPS limit (from Wallpaper Engine `applyGeneralProperties`).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn set_fps_limit(fps: u32) {
+    if fps > 0 {
+        with_bridge(|state| state.pending_fps_limit = Some(fps.clamp(10, 120)));
+    }
+}
+
+/// Pauses or resumes rendering when Wallpaper Engine pauses background playback.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn set_paused(paused: bool) {
+    with_bridge(|state| state.pending_paused = Some(paused));
 }
 
 /// Sets or clears the optional free OpenWeatherMap API key for global multi-zoom weather tiles.
