@@ -23,6 +23,9 @@ pub mod streets;
 pub mod satellite_tiles;
 pub mod trains;
 pub mod vector_tiles;
+pub mod wave2_enrichment;
+pub mod wave2_osint_transit;
+pub mod wave2_science;
 pub mod weather;
 
 use chrono::{DateTime, Utc};
