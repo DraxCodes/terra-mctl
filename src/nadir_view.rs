@@ -692,7 +692,7 @@ pub fn draw_nadir_viewport(
             pal.accent_bright,
         );
         if m_resp
-            .on_hover_text("Click to cycle imagery source: AUTO (8-country 10–30cm + Esri 0.3m + Auto Night) → DAY → LIVE VIIRS → BLACK MARBLE NIGHT → ESRI CLARITY")
+            .on_hover_text("Click to cycle imagery source: AUTO (8-country 8–30cm + Esri 0.3m + Auto Night) → ESRI 0.3m → ESRI CLARITY → LIVE VIIRS → BLACK MARBLE NIGHT")
             .clicked()
         {
             st.mode = st.mode.next();

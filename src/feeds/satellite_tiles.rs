@@ -624,34 +624,34 @@ pub enum NadirImageryMode {
     /// EOX Sentinel-2 -> NASA Blue Marble (and Black Marble Night when orbital target is on dark side!)
     #[default]
     Auto,
-    /// Always daytime cloudless mosaic (open national aerials + client-direct Esri z19 + Sentinel-2)
-    Cloudless,
+    /// Global client-direct Esri World Imagery (0.3 m/px, bypasses national ZICAD blurs, never disk-cached)
+    EsriWorld,
+    /// Client-direct Esri Clarity Beta archive mosaic (sharper/less hazy in cloudy regions, z0..z19)
+    EsriClarity,
     /// NASA GIBS VIIRS SNPP Near-Real-Time daily true color (actual live clouds & storms, z0..z9)
     LiveViirs,
     /// NASA GIBS Black Marble city night lights (z0..z8)
     NightLights,
-    /// Client-direct Esri Clarity Beta archive mosaic (sharper/less hazy in cloudy regions, z0..z19)
-    EsriClarity,
 }
 
 impl NadirImageryMode {
     pub fn next(self) -> Self {
         match self {
-            Self::Auto => Self::Cloudless,
-            Self::Cloudless => Self::LiveViirs,
+            Self::Auto => Self::EsriWorld,
+            Self::EsriWorld => Self::EsriClarity,
+            Self::EsriClarity => Self::LiveViirs,
             Self::LiveViirs => Self::NightLights,
-            Self::NightLights => Self::EsriClarity,
-            Self::EsriClarity => Self::Auto,
+            Self::NightLights => Self::Auto,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "AUTO",
-            Self::Cloudless => "DAY",
+            Self::EsriWorld => "ESRI 0.3m",
+            Self::EsriClarity => "CLARITY",
             Self::LiveViirs => "VIIRS",
             Self::NightLights => "NIGHT",
-            Self::EsriClarity => "CLARITY",
         }
     }
 
@@ -659,7 +659,7 @@ impl NadirImageryMode {
         match self {
             Self::LiveViirs => 9,
             Self::NightLights => 8,
-            Self::Auto | Self::Cloudless | Self::EsriClarity => 19,
+            Self::Auto | Self::EsriWorld | Self::EsriClarity => 19,
         }
     }
 }
@@ -809,7 +809,8 @@ pub struct NadirTileFetchSpec {
 pub fn nadir_mode_bucket(mode: NadirImageryMode, is_night_orbital: bool) -> u8 {
     match mode {
         NadirImageryMode::Auto if is_night_orbital => 3,
-        NadirImageryMode::Auto | NadirImageryMode::Cloudless => 0,
+        NadirImageryMode::Auto => 0,
+        NadirImageryMode::EsriWorld => 4,
         NadirImageryMode::LiveViirs => 1,
         NadirImageryMode::NightLights => 3,
         NadirImageryMode::EsriClarity => 2,
@@ -887,7 +888,20 @@ pub fn resolve_nadir_tile_source(
                 short_tag: "CLARITY 0.3m",
             };
         }
-        NadirImageryMode::Auto | NadirImageryMode::Cloudless => {}
+        NadirImageryMode::EsriWorld => {
+            return NadirTileFetchSpec {
+                url: format!(
+                    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+                ),
+                fallback_url: None,
+                cacheable_disk: false,
+                disk_ttl_secs: None,
+                cache_prefix: "esri",
+                attribution: "Powered by Esri · Maxar, Earthstar Geographics",
+                short_tag: "ESRI 0.3m",
+            };
+        }
+        NadirImageryMode::Auto => {}
     }
 
     // 1. Sub-meter open national orthophotos (z14..=19, 8–30 cm, cached on antax + rcache!)
@@ -961,11 +975,12 @@ pub fn resolve_nadir_tile_source(
     }
 }
 
-/// Picks the optimal Web Mercator zoom `z` whose ground pixel resolution matches a viewport of
-/// `viewport_px` width spanning `swath_km` across at latitude `lat_deg`.
+/// Picks the optimal Web Mercator zoom `z` whose ground pixel resolution gives crisp HiDPI
+/// (~1.75× supersampled) clarity for a viewport of `viewport_px` width spanning `swath_km` across.
 pub fn select_nadir_zoom(lat_deg: f64, swath_km: f64, viewport_px: f32, max_z: u32) -> u32 {
     let cos_lat = lat_deg.to_radians().cos().abs().max(0.12);
-    let target_m_per_px = (swath_km.max(0.05) * 1000.0) / viewport_px.max(64.0) as f64;
+    let eff_px = (viewport_px.max(64.0) as f64) * 1.75;
+    let target_m_per_px = (swath_km.max(0.05) * 1000.0) / eff_px;
     // Standard Web Mercator meters/pixel at zoom z: 156543.03392 * cos(lat) / 2^z
     let z_f = ((156_543.033_92 * cos_lat) / target_m_per_px).log2();
     (z_f.round() as i32).clamp(2, max_z as i32) as u32

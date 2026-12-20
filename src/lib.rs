@@ -2098,33 +2098,25 @@ pub fn render_headless_screenshot(
                 }
         // Prefer an airborne aircraft near the requested lat/lon for headless cockpit/chase testing!
                 "aircraft" | "plane" | "b737" => {
-                    let want_flight = config
-                        .screenshot_camera_view
-                        .as_deref()
-                        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "cockpit" | "chase"))
-                        .unwrap_or(false);
-                    let best = if want_flight {
-                        tele.aircraft
-                            .iter()
-                            .filter(|a| !a.on_ground && a.alt_m >= 1_500.0 && a.velocity_mps >= 80.0)
-                            .min_by(|a, b| {
-                                let da = crate::geodesy::haversine_km(
-                                    config.initial_lat_deg,
-                                    config.initial_lon_deg,
-                                    a.lat_deg,
-                                    a.lon_deg,
-                                );
-                                let db = crate::geodesy::haversine_km(
-                                    config.initial_lat_deg,
-                                    config.initial_lon_deg,
-                                    b.lat_deg,
-                                    b.lon_deg,
-                                );
-                                da.total_cmp(&db)
-                            })
-                    } else {
-                        None
-                    };
+                    let best = tele
+                        .aircraft
+                        .iter()
+                        .filter(|a| !a.on_ground && a.alt_m >= 600.0 && a.velocity_mps >= 60.0)
+                        .min_by(|a, b| {
+                            let da = crate::geodesy::haversine_km(
+                                config.initial_lat_deg,
+                                config.initial_lon_deg,
+                                a.lat_deg,
+                                a.lon_deg,
+                            );
+                            let db = crate::geodesy::haversine_km(
+                                config.initial_lat_deg,
+                                config.initial_lon_deg,
+                                b.lat_deg,
+                                b.lon_deg,
+                            );
+                            da.total_cmp(&db)
+                        });
                     if let Some(ac) = best
                         .or_else(|| {
                             tele.aircraft
