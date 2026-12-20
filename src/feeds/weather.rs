@@ -614,6 +614,82 @@ pub fn avwx_metar_bbox_url(
     )
 }
 
+pub fn avwx_metar_bbox_url_with_relay(
+    min_lat: f64,
+    min_lon: f64,
+    max_lat: f64,
+    max_lon: f64,
+    relay: Option<&str>,
+) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/weather/metar-bbox?min_lat={:.2}&min_lon={:.2}&max_lat={:.2}&max_lon={:.2}",
+            r.trim_end_matches('/'),
+            min_lat.clamp(-85.0, 85.0),
+            min_lon.clamp(-180.0, 180.0),
+            max_lat.clamp(-85.0, 85.0),
+            max_lon.clamp(-180.0, 180.0),
+        )
+    } else {
+        avwx_metar_bbox_url(min_lat, min_lon, max_lat, max_lon)
+    }
+}
+
+pub fn open_meteo_ensemble_url_with_relay(lat: f64, lon: f64, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/weather/point?kind=ensemble&lat={lat:.4}&lon={lon:.4}",
+            r.trim_end_matches('/')
+        )
+    } else {
+        open_meteo_ensemble_url(lat, lon)
+    }
+}
+
+pub fn open_meteo_aq_url_with_relay(lat: f64, lon: f64, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/weather/point?kind=aq&lat={lat:.4}&lon={lon:.4}",
+            r.trim_end_matches('/')
+        )
+    } else {
+        open_meteo_aq_url(lat, lon)
+    }
+}
+
+pub fn open_meteo_marine_url_with_relay(lat: f64, lon: f64, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/weather/point?kind=marine&lat={lat:.4}&lon={lon:.4}",
+            r.trim_end_matches('/')
+        )
+    } else {
+        open_meteo_marine_url(lat, lon)
+    }
+}
+
+pub fn met_norway_url_with_relay(lat: f64, lon: f64, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/weather/point?kind=metno&lat={lat:.4}&lon={lon:.4}",
+            r.trim_end_matches('/')
+        )
+    } else {
+        met_norway_url(lat, lon)
+    }
+}
+
+pub fn brightsky_url_with_relay(lat: f64, lon: f64, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/weather/point?kind=brightsky&lat={lat:.4}&lon={lon:.4}",
+            r.trim_end_matches('/')
+        )
+    } else {
+        brightsky_url(lat, lon)
+    }
+}
+
 pub fn open_meteo_ensemble_url(lat: f64, lon: f64) -> String {
     format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max&models=ecmwf_ifs025,gfs_seamless,icon_seamless&forecast_days=5&timezone=UTC"
@@ -927,6 +1003,22 @@ pub fn fog_density_from_obs(visibility_m: Option<f32>, humidity_pct: Option<f32>
     vis_fog.max(hum_boost).clamp(0.0, 1.0)
 }
 
+pub fn open_meteo_global_grid_url_with_relay(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/weather/global-wx", r.trim_end_matches('/'))
+    } else {
+        open_meteo_global_grid_url()
+    }
+}
+
+pub fn open_meteo_global_aq_grid_url_with_relay(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/weather/global-aq", r.trim_end_matches('/'))
+    } else {
+        open_meteo_global_aq_grid_url()
+    }
+}
+
 pub fn open_meteo_global_grid_url() -> String {
     let (lats, lons) = GlobalWeatherGrid::grid_coords();
     let lat_s: Vec<String> = lats.iter().map(|v| format!("{v:.1}")).collect();
@@ -1137,6 +1229,25 @@ impl RegionalWindGrid {
     }
 }
 
+pub fn open_meteo_regional_wind_url_with_relay(
+    lats: &[f64],
+    lons: &[f64],
+    relay: Option<&str>,
+) -> String {
+    if let Some(r) = relay {
+        let lat_s: Vec<String> = lats.iter().map(|v| format!("{v:.2}")).collect();
+        let lon_s: Vec<String> = lons.iter().map(|v| format!("{v:.2}")).collect();
+        format!(
+            "{}/api/weather/batch?kind=wind&lats={}&lons={}",
+            r.trim_end_matches('/'),
+            lat_s.join(","),
+            lon_s.join(",")
+        )
+    } else {
+        open_meteo_regional_wind_url(lats, lons)
+    }
+}
+
 pub fn open_meteo_regional_wind_url(lats: &[f64], lons: &[f64]) -> String {
     let lat_s: Vec<String> = lats.iter().map(|v| format!("{v:.3}")).collect();
     let lon_s: Vec<String> = lons.iter().map(|v| format!("{v:.3}")).collect();
@@ -1253,6 +1364,14 @@ impl LocalRadarPatch {
     }
 }
 
+pub fn rainviewer_maps_url_with_relay(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/weather/rainviewer-manifest", r.trim_end_matches('/'))
+    } else {
+        rainviewer_maps_url().to_string()
+    }
+}
+
 pub fn rainviewer_maps_url() -> &'static str {
     "https://api.rainviewer.com/public/weather-maps.json"
 }
@@ -1352,6 +1471,23 @@ impl GlobalSatWeatherGrid {
 }
 
 /// NASA GIBS EPSG:4326 `2km` tile URL (zero API key, global NRT).
+pub fn gibs_2km_tile_url_with_relay(
+    layer: &str,
+    z: u32,
+    row: u32,
+    col: u32,
+    relay: Option<&str>,
+) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/weather/gibs-tile?layer={layer}&z={z}&row={row}&col={col}",
+            r.trim_end_matches('/')
+        )
+    } else {
+        gibs_2km_tile_url(layer, z, row, col)
+    }
+}
+
 pub fn gibs_2km_tile_url(layer: &str, z: u32, row: u32, col: u32) -> String {
     format!(
         "https://gibs.earthdata.nasa.gov/wmts/epsg4326/best/{layer}/default/default/2km/{z}/{row}/{col}.png"
@@ -1659,6 +1795,25 @@ pub fn parse_rainviewer_latest_radar(json: &str) -> Option<(String, String, i64)
         .find(|f| !f.is_nowcast)
         .or_else(|| frames.last())?;
     Some((host, latest.path.clone(), latest.time))
+}
+
+pub fn rainviewer_tile_url_sized_with_relay(
+    host: &str,
+    path: &str,
+    tile_size_px: u32,
+    z: u32,
+    x: u32,
+    y: u32,
+    relay: Option<&str>,
+) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/weather/rainviewer-tile?path={path}&size={tile_size_px}&z={z}&x={x}&y={y}",
+            r.trim_end_matches('/')
+        )
+    } else {
+        rainviewer_tile_url_sized(host, path, tile_size_px, z, x, y)
+    }
 }
 
 pub fn rainviewer_tile_url_sized(
@@ -2087,6 +2242,42 @@ pub fn select_visible_cities(
         .take(max_count)
         .map(|(_, n, la, lo)| (n.to_string(), la, lo))
         .collect()
+}
+
+pub fn open_meteo_batch_url_with_relay(
+    coords: &[(String, f64, f64)],
+    relay: Option<&str>,
+) -> String {
+    if let Some(r) = relay {
+        let lats: Vec<String> = coords.iter().map(|c| format!("{:.2}", c.1)).collect();
+        let lons: Vec<String> = coords.iter().map(|c| format!("{:.2}", c.2)).collect();
+        format!(
+            "{}/api/weather/batch?kind=wx&lats={}&lons={}",
+            r.trim_end_matches('/'),
+            lats.join(","),
+            lons.join(",")
+        )
+    } else {
+        open_meteo_batch_url(coords)
+    }
+}
+
+pub fn open_meteo_aq_batch_url_with_relay(
+    coords: &[(String, f64, f64)],
+    relay: Option<&str>,
+) -> String {
+    if let Some(r) = relay {
+        let lats: Vec<String> = coords.iter().map(|c| format!("{:.2}", c.1)).collect();
+        let lons: Vec<String> = coords.iter().map(|c| format!("{:.2}", c.2)).collect();
+        format!(
+            "{}/api/weather/batch?kind=aq&lats={}&lons={}",
+            r.trim_end_matches('/'),
+            lats.join(","),
+            lons.join(",")
+        )
+    } else {
+        open_meteo_aq_batch_url(coords)
+    }
 }
 
 pub fn open_meteo_batch_url(coords: &[(String, f64, f64)]) -> String {

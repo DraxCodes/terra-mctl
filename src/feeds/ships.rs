@@ -4,6 +4,7 @@
 //! 3. Vessel class distinction (Military/Naval, Fishing, Passenger, Cargo, Tanker, Special) + MMSI Flag-State MID lookup
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::geodesy::dead_reckon;
@@ -416,6 +417,79 @@ pub fn parse_aisstream_static(json: &str) -> Option<ShipStaticMeta> {
         length_m,
         beam_m,
     })
+}
+
+pub fn relay_global_ships_url(relay_url: &str) -> String {
+    format!("{}/api/ships/global", relay_url.trim_end_matches('/'))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayShipWire {
+    pub m: u64,
+    #[serde(default)]
+    pub n: String,
+    #[serde(default)]
+    pub cs: String,
+    #[serde(default)]
+    pub imo: Option<u64>,
+    #[serde(default)]
+    pub d: String,
+    #[serde(default)]
+    pub st: u8,
+    #[serde(default)]
+    pub dr: Option<f32>,
+    #[serde(default)]
+    pub ln: Option<u16>,
+    #[serde(default)]
+    pub bm: Option<u16>,
+    pub la: f64,
+    pub lo: f64,
+    #[serde(default)]
+    pub sog: f64,
+    #[serde(default)]
+    pub cog: f64,
+    #[serde(default)]
+    pub nav: u8,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RelayGlobalShipsResponse {
+    source: String,
+    ships: Vec<RelayShipWire>,
+}
+
+/// Parse `terra-relay` `/api/ships/global` unified snapshot into live `Ship` structs.
+pub fn parse_relay_global_ships(json: &str) -> Option<(String, Vec<Ship>)> {
+    let parsed: RelayGlobalShipsResponse = serde_json::from_str(json).ok()?;
+    let mut out = Vec::with_capacity(parsed.ships.len());
+    for w in parsed.ships {
+        if !w.la.is_finite() || !w.lo.is_finite() || w.la.abs() > 90.0 || w.lo.abs() > 180.0 {
+            continue;
+        }
+        let updated_utc = DateTime::<Utc>::from_timestamp(w.ts, 0).unwrap_or_else(Utc::now);
+        out.push(Ship {
+            mmsi: w.m,
+            name: w.n,
+            callsign: w.cs,
+            imo: w.imo,
+            destination: w.d,
+            ship_type: w.st,
+            category: ShipCategory::from_ais_type(w.st),
+            flag_country: mmsi_flag_country(w.m),
+            draught_m: w.dr,
+            length_m: w.ln,
+            beam_m: w.bm,
+            lat_deg: w.la,
+            lon_deg: w.lo,
+            sog_knots: w.sog,
+            cog_deg: w.cog,
+            nav_status: w.nav,
+            updated_utc,
+            source: "TERRA-RELAY-AIS",
+        });
+    }
+    Some((parsed.source, out))
 }
 
 pub fn digitraffic_url(relay_url: Option<&str>) -> String {

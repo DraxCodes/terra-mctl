@@ -279,6 +279,8 @@ pub struct TelemetryState {
     pub elapsed_sec: f32,
     // Monotonic generation counter to cancel superseded background feed supervisors cleanly
     pub feed_generation: Arc<AtomicU64>,
+    /// Active configured `terra-relay` URL shared across all on-demand & background helpers
+    pub active_relay_url: Option<String>,
 }
 
 impl TelemetryState {
@@ -480,6 +482,7 @@ impl TelemetryState {
             track_iss: false,
             elapsed_sec: 0.0,
             feed_generation: Arc::new(AtomicU64::new(0)),
+            active_relay_url: None,
         }
     }
 
@@ -824,6 +827,9 @@ async fn native_feed_supervisor(
         .expect("reqwest client");
 
     let relay_url = cfg.relay_url.clone().filter(|s| !s.trim().is_empty());
+    if let Ok(mut g) = state.lock() {
+        g.active_relay_url = relay_url.clone();
+    }
 
     // 1. Satellites (CelesTrak GP/OMM + SatNOGS DB & IvanStanojevic live TLE fallbacks + 4h disk cache!)
     {
@@ -1483,7 +1489,7 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 5a. Ships AIS (Digitraffic Finland zero-key REST + Vessel Static Metadata every 10m)
+    // 5a. Ships AIS (Fast unified `terra-relay` `/api/ships/global` when configured, else Digitraffic Finland REST)
     {
         let client = client.clone();
         let state = state.clone();
@@ -1492,6 +1498,34 @@ async fn native_feed_supervisor(
         tokio::spawn(async move {
             let mut cycle = 0u64;
             while is_active_gen(&gen_arc, my_gen) {
+                if let Some(ref rbase) = relay {
+                    let gurl = ships::relay_global_ships_url(rbase);
+                    if let Ok(resp) = client
+                        .get(&gurl)
+                        .timeout(std::time::Duration::from_secs(10))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                if let Some((src, parsed)) = ships::parse_relay_global_ships(&body) {
+                                    if !parsed.is_empty() {
+                                        if let Ok(mut g) = state.lock() {
+                                            prune_stale_ships(&mut g.ships);
+                                            for s in parsed {
+                                                g.ships.insert(s.mmsi, s);
+                                            }
+                                            g.ship_meta.mark_live(format!("RELAY/{src}"));
+                                        }
+                                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Fetch vessel static metadata (real vessel names, shipType 30=Fishing/35=Military, dimensions, destination) every 10m
                 if cycle % 10 == 0 {
                     let meta_url = ships::digitraffic_vessels_url(relay.as_deref());
@@ -1569,8 +1603,8 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 5b. Ships AIS (Open Waters AIS WebSocket — works anonymously, expanded globally with token)
-    {
+    // 5b. Ships AIS (Open Waters AIS WebSocket — skipped when `terra-relay` already collects it 24/7!)
+    if relay_url.is_none() {
         let state = state.clone();
         let gen_arc = gen_arc.clone();
         let ow_key = cfg
@@ -2280,10 +2314,11 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 9. Global Atmospheric Grid (24x12 Open-Meteo Forecast + AQI, 25m disk cache + Retry-After 429 backoff)
+    // 9. Global Atmospheric Grid (24x12 Open-Meteo Forecast + AQI — via `terra-relay` 30m collector when set!)
     {
         let client = client.clone();
         let state = state.clone();
+        let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
             let mut first_pass = true;
@@ -2291,28 +2326,36 @@ async fn native_feed_supervisor(
                 // Skip burning 576 Open-Meteo weighted calls on quick restarts if disk cache is < 25 min old!
                 if first_pass {
                     first_pass = false;
-                    if let Some((_b, age)) =
-                        crate::config::read_cache_file("open_meteo_global_wx.json", 1_500)
-                    {
-                        let remaining = 1_500u64.saturating_sub(age).max(60);
-                        tokio::time::sleep(std::time::Duration::from_secs(remaining)).await;
+                    if relay.is_none() {
+                        if let Some((_b, age)) =
+                            crate::config::read_cache_file("open_meteo_global_wx.json", 1_500)
+                        {
+                            let remaining = 1_500u64.saturating_sub(age).max(60);
+                            tokio::time::sleep(std::time::Duration::from_secs(remaining)).await;
+                            continue;
+                        }
+                    }
+                }
+
+                // Respect any active global Open-Meteo cooldown (only when hitting Open-Meteo directly)
+                if relay.is_none() {
+                    let cooldown_wait = state
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.open_meteo_cooldown_until)
+                        .and_then(|t| t.checked_duration_since(std::time::Instant::now()));
+                    if let Some(wait) = cooldown_wait {
+                        tokio::time::sleep(wait.min(std::time::Duration::from_secs(600))).await;
                         continue;
                     }
                 }
 
-                // Respect any active global Open-Meteo cooldown
-                let cooldown_wait = state
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.open_meteo_cooldown_until)
-                    .and_then(|t| t.checked_duration_since(std::time::Instant::now()));
-                if let Some(wait) = cooldown_wait {
-                    tokio::time::sleep(wait.min(std::time::Duration::from_secs(600))).await;
-                    continue;
-                }
-
-                let wx_fut = client.get(weather::open_meteo_global_grid_url()).send();
-                let aq_fut = client.get(weather::open_meteo_global_aq_grid_url()).send();
+                let wx_fut = client
+                    .get(weather::open_meteo_global_grid_url_with_relay(relay.as_deref()))
+                    .send();
+                let aq_fut = client
+                    .get(weather::open_meteo_global_aq_grid_url_with_relay(relay.as_deref()))
+                    .send();
                 let (wx_r, aq_r) = tokio::join!(wx_fut, aq_fut);
                 let mut next_sleep_secs = 1_500u64;
                 let wx_body = match wx_r {
@@ -2378,10 +2421,11 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 10. Global Live Doppler Precipitation Radar (RainViewer z=2 4x4 512px tiles + polite timeline cache)
+    // 10. Global Live Doppler Precipitation Radar (RainViewer z=2 4x4 512px tiles + NVMe relay cache)
     {
         let client = client.clone();
         let state = state.clone();
+        let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
             async fn fetch_tile_512_or_256(
@@ -2391,8 +2435,10 @@ async fn native_feed_supervisor(
                 z: u32,
                 tx: u32,
                 ty: u32,
+                relay: Option<&str>,
             ) -> Option<Vec<u8>> {
-                let url512 = weather::rainviewer_tile_url_sized(host, path, 512, z, tx, ty);
+                let url512 =
+                    weather::rainviewer_tile_url_sized_with_relay(host, path, 512, z, tx, ty, relay);
                 if let Ok(resp) = client.get(&url512).send().await {
                     if resp.status().is_success() {
                         if let Ok(bytes) = resp.bytes().await {
@@ -2402,7 +2448,8 @@ async fn native_feed_supervisor(
                         }
                     }
                 }
-                let url256 = weather::rainviewer_tile_url_sized(host, path, 256, z, tx, ty);
+                let url256 =
+                    weather::rainviewer_tile_url_sized_with_relay(host, path, 256, z, tx, ty, relay);
                 match client.get(&url256).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         resp.bytes().await.ok().map(|b| b.to_vec())
@@ -2412,7 +2459,11 @@ async fn native_feed_supervisor(
             }
 
             while is_active_gen(&gen_arc, my_gen) {
-                match client.get(weather::rainviewer_maps_url()).send().await {
+                match client
+                    .get(weather::rainviewer_maps_url_with_relay(relay.as_deref()))
+                    .send()
+                    .await
+                {
                     Ok(r) if r.status().is_success() => {
                         if let Ok(body) = r.text().await {
                             if let Some((host, frames)) =
@@ -2460,10 +2511,18 @@ async fn native_feed_supervisor(
                                             let c = client.clone();
                                             let h = host.clone();
                                             let p = frame.path.clone();
+                                            let r_opt = relay.clone();
                                             futs.push(async move {
-                                                let bytes =
-                                                    fetch_tile_512_or_256(&c, &h, &p, 2, tx, ty)
-                                                        .await;
+                                                let bytes = fetch_tile_512_or_256(
+                                                    &c,
+                                                    &h,
+                                                    &p,
+                                                    2,
+                                                    tx,
+                                                    ty,
+                                                    r_opt.as_deref(),
+                                                )
+                                                .await;
                                                 (tx, ty, bytes)
                                             });
                                         }
@@ -2530,18 +2589,20 @@ async fn native_feed_supervisor(
             .clone()
             .or_else(|| std::env::var("OPENWEATHER_API_KEY").ok())
             .filter(|s| !s.trim().is_empty());
+        let relay = relay_url.clone();
         tokio::spawn(async move {
             while is_active_gen(&gen_arc, my_gen) {
-                // 11a. NASA GIBS IMERG_Precipitation_Rate_30min (Level 1: 3x2 = 6 tiles, 100% global oceans + land!)
+                // 11a. NASA GIBS IMERG_Precipitation_Rate_30min (Level 1: 3x2 = 6 tiles, NVMe-cached via relay!)
                 let mut imerg_futs = Vec::with_capacity(6);
                 for row in 0..2u32 {
                     for col in 0..3u32 {
                         let c = client.clone();
-                        let u = weather::gibs_2km_tile_url(
+                        let u = weather::gibs_2km_tile_url_with_relay(
                             "IMERG_Precipitation_Rate_30min",
                             1,
                             row,
                             col,
+                            relay.as_deref(),
                         );
                         imerg_futs.push(async move {
                             let b = match c
@@ -2658,7 +2719,13 @@ async fn native_feed_supervisor(
                     for &(layer, coords) in geo_layers {
                         let futs = coords.iter().map(|&(row, col)| {
                             let c = client.clone();
-                            let u = weather::gibs_2km_tile_url(layer, 1, row, col);
+                            let u = weather::gibs_2km_tile_url_with_relay(
+                                layer,
+                                1,
+                                row,
+                                col,
+                                relay.as_deref(),
+                            );
                             async move {
                                 let b = match c
                                     .get(&u)
@@ -4190,14 +4257,15 @@ pub fn request_aggregated_weather(
     // Capture nearby live ground-truth METAR station & NDBC ocean buoy already in memory (< ~120 km)
     let mut local_samples: Vec<weather::ProviderSample> = Vec::new();
     let mut buoy_marine: Option<weather::MarineWeatherSnapshot> = None;
-    let (my_pin_gen, om_in_cooldown) = {
+    let (my_pin_gen, om_in_cooldown, active_relay) = {
         let Ok(mut g) = state.lock() else { return };
         g.pinpoint_weather_gen = g.pinpoint_weather_gen.wrapping_add(1);
         let pgen = g.pinpoint_weather_gen;
+        let relay = g.active_relay_url.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        let in_cd = g
-            .open_meteo_cooldown_until
-            .is_some_and(|until| std::time::Instant::now() < until);
+        let in_cd = relay.is_none()
+            && g.open_meteo_cooldown_until
+                .is_some_and(|until| std::time::Instant::now() < until);
         #[cfg(target_arch = "wasm32")]
         let in_cd = false;
 
@@ -4295,13 +4363,14 @@ pub fn request_aggregated_weather(
                 });
             }
         }
-        (pgen, in_cd)
+        (pgen, in_cd, relay)
     };
 
     #[cfg(not(target_arch = "wasm32"))]
     {
         shared_bg_runtime().spawn(async move {
             let client = shared_http_client();
+            let r_opt = active_relay.as_deref();
 
             let mut samples = local_samples;
             let mut daily = Vec::new();
@@ -4313,7 +4382,7 @@ pub fn request_aggregated_weather(
                     None
                 } else {
                     client
-                        .get(weather::open_meteo_ensemble_url(lat_deg, lon_deg))
+                        .get(weather::open_meteo_ensemble_url_with_relay(lat_deg, lon_deg, r_opt))
                         .send()
                         .await
                         .ok()
@@ -4324,7 +4393,7 @@ pub fn request_aggregated_weather(
                     None
                 } else {
                     client
-                        .get(weather::open_meteo_aq_url(lat_deg, lon_deg))
+                        .get(weather::open_meteo_aq_url_with_relay(lat_deg, lon_deg, r_opt))
                         .send()
                         .await
                         .ok()
@@ -4335,13 +4404,15 @@ pub fn request_aggregated_weather(
                     None
                 } else {
                     client
-                        .get(weather::open_meteo_marine_url(lat_deg, lon_deg))
+                        .get(weather::open_meteo_marine_url_with_relay(lat_deg, lon_deg, r_opt))
                         .send()
                         .await
                         .ok()
                 }
             };
-            let met_fut = client.get(weather::met_norway_url(lat_deg, lon_deg)).send();
+            let met_fut = client
+                .get(weather::met_norway_url_with_relay(lat_deg, lon_deg, r_opt))
+                .send();
 
             let (om_r, aq_r, mar_r, met_r) = tokio::join!(om_fut, aq_fut, mar_fut, met_fut);
 
@@ -4402,7 +4473,11 @@ pub fn request_aggregated_weather(
 
                     // Regional Local Provider: Bright Sky (German Weather Service DWD) for Central Europe
                     if weather::in_central_europe(lat_deg, lon_deg) {
-                        if let Ok(r) = client.get(weather::brightsky_url(lat_deg, lon_deg)).send().await {
+                        if let Ok(r) = client
+                            .get(weather::brightsky_url_with_relay(lat_deg, lon_deg, r_opt))
+                            .send()
+                            .await
+                        {
                             if r.status().is_success() {
                                 if let Ok(body) = r.text().await {
                                     if let Some(s) = weather::parse_brightsky_dwd(&body) {
@@ -4433,24 +4508,34 @@ pub fn request_aggregated_weather(
     {
         let _ = (my_pin_gen, om_in_cooldown);
         wasm_bindgen_futures::spawn_local(async move {
+            let r_opt = active_relay.as_deref();
             let mut samples = local_samples;
             let mut daily = Vec::new();
             let mut aq = weather::AirQualitySnapshot::default();
             let marine = buoy_marine.unwrap_or_default();
 
-            if let Ok(body) = wasm_fetch_text(&weather::met_norway_url(lat_deg, lon_deg), &[]).await {
+            if let Ok(body) =
+                wasm_fetch_text(&weather::met_norway_url_with_relay(lat_deg, lon_deg, r_opt), &[])
+                    .await
+            {
                 if let Some(s) = weather::parse_met_norway(&body) {
                     samples.push(s);
                 }
             }
-            if let Ok(body) =
-                wasm_fetch_text(&weather::open_meteo_ensemble_url(lat_deg, lon_deg), &[]).await
+            if let Ok(body) = wasm_fetch_text(
+                &weather::open_meteo_ensemble_url_with_relay(lat_deg, lon_deg, r_opt),
+                &[],
+            )
+            .await
             {
                 let (s, d) = weather::parse_open_meteo_ensemble(&body);
                 samples.extend(s);
                 daily = d;
             }
-            if let Ok(body) = wasm_fetch_text(&weather::open_meteo_aq_url(lat_deg, lon_deg), &[]).await {
+            if let Ok(body) =
+                wasm_fetch_text(&weather::open_meteo_aq_url_with_relay(lat_deg, lon_deg, r_opt), &[])
+                    .await
+            {
                 aq = weather::parse_open_meteo_aq(&body);
             }
             let report = weather::aggregate_weather_samples(
@@ -4544,7 +4629,7 @@ pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, a
     let center_tx = (fx.floor() as u32).min(n - 1);
     let center_ty = (fy.floor() as u32).min(n - 1);
 
-    let (host, path, radar_time, prev_ver, key) = {
+    let (host, path, radar_time, prev_ver, key, active_relay) = {
         let Ok(mut g) = state.lock() else { return };
         let (path, rtime) = if let Some(frame) = g.active_radar_frame() {
             (frame.path.clone(), frame.time)
@@ -4567,8 +4652,9 @@ pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, a
             g.local_radar_key = Some(key);
             return;
         }
+        let relay = g.active_relay_url.clone();
         g.local_radar_key = Some(key);
-        (g.global_radar.host.clone(), path, rtime, g.local_radar.version, key)
+        (g.global_radar.host.clone(), path, rtime, g.local_radar.version, key, relay)
     };
 
     let tile_coords: Vec<(u32, u32)> = (-1i32..=1)
@@ -4583,156 +4669,140 @@ pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, a
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::Builder::new()
-            .name("terra-local-radar".into())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    if let Ok(mut g) = state.lock() {
-                        if g.local_radar_key == Some(key) {
-                            g.local_radar_key = None;
-                        }
-                    }
-                    return;
-                };
-                rt.block_on(async move {
-                    let Ok(client) = reqwest::Client::builder()
-                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
-                        .timeout(std::time::Duration::from_secs(9))
-                        .build()
-                    else {
-                        if let Ok(mut g) = state.lock() {
-                            if g.local_radar_key == Some(key) {
-                                g.local_radar_key = None;
-                            }
-                        }
-                        return;
-                    };
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            let mut final_patch: Option<LocalRadarPatch> = None;
 
-                    let mut final_patch: Option<LocalRadarPatch> = None;
-
-                    // 1. Primary: RainViewer 512px ground Doppler tiles (highest resolution where radar exists)
-                    if !host.is_empty() && !path.is_empty() {
-                        let futs = tile_coords.into_iter().map(|(tx, ty)| {
-                            let c = client.clone();
-                            let h = host.clone();
-                            let p = path.clone();
-                            async move {
-                                let url512 =
-                                    weather::rainviewer_tile_url_sized(&h, &p, 512, z, tx, ty);
-                                let mut bytes = match c.get(&url512).send().await {
-                                    Ok(r) if r.status().is_success() => {
-                                        r.bytes().await.ok().map(|b| b.to_vec())
-                                    }
-                                    _ => None,
-                                };
-                                if bytes.as_ref().is_none_or(|v| v.is_empty()) {
-                                    let url256 =
-                                        weather::rainviewer_tile_url_sized(&h, &p, 256, z, tx, ty);
-                                    bytes = match c.get(&url256).send().await {
-                                        Ok(r) if r.status().is_success() => {
-                                            r.bytes().await.ok().map(|b| b.to_vec())
-                                        }
-                                        _ => None,
-                                    };
-                                }
-                                (tx, ty, bytes)
+            // 1. Primary: RainViewer 512px ground Doppler tiles (NVMe-cached via relay when configured!)
+            if !host.is_empty() && !path.is_empty() {
+                let futs = tile_coords.into_iter().map(|(tx, ty)| {
+                    let h = host.clone();
+                    let p = path.clone();
+                    let r_opt = active_relay.clone();
+                    async move {
+                        let url512 = weather::rainviewer_tile_url_sized_with_relay(
+                            &h,
+                            &p,
+                            512,
+                            z,
+                            tx,
+                            ty,
+                            r_opt.as_deref(),
+                        );
+                        let mut bytes = match client.get(&url512).send().await {
+                            Ok(r) if r.status().is_success() => {
+                                r.bytes().await.ok().map(|b| b.to_vec())
                             }
-                        });
-                        let tiles: Vec<(u32, u32, Vec<u8>)> = futures_util::future::join_all(futs)
-                            .await
-                            .into_iter()
-                            .filter_map(|(tx, ty, b)| b.map(|v| (tx, ty, v)))
-                            .collect();
-                        if !tiles.is_empty() {
-                            let patch = weather::reproject_rainviewer_local(
+                            _ => None,
+                        };
+                        if bytes.as_ref().is_none_or(|v| v.is_empty()) {
+                            let url256 = weather::rainviewer_tile_url_sized_with_relay(
+                                &h,
+                                &p,
+                                256,
                                 z,
-                                center_tx,
-                                center_ty,
-                                &tiles,
-                                radar_time,
-                                prev_ver,
+                                tx,
+                                ty,
+                                r_opt.as_deref(),
                             );
-                            if patch.has_signal() {
-                                final_patch = Some(patch);
-                            }
+                            bytes = match client.get(&url256).send().await {
+                                Ok(r) if r.status().is_success() => {
+                                    r.bytes().await.ok().map(|b| b.to_vec())
+                                }
+                                _ => None,
+                            };
                         }
-                    }
-
-                    // 2. Global Fallback: If outside ground Doppler radar coverage (Africa, Russia, South America,
-                    //    Central Asia, oceans), fetch NASA GIBS IMERG z=3..4 zoom-in precipitation tiles!
-                    if final_patch.is_none() {
-                        let gibs_z: u32 = if alt_km < 900.0 { 4 } else { 3 };
-                        let deg_per_tile = 288.0_f64 / (1u32 << gibs_z) as f64;
-                        let max_cols = ((360.0 / deg_per_tile).ceil() as u32).max(1);
-                        let max_rows = ((180.0 / deg_per_tile).ceil() as u32).max(1);
-                        let c_col = (((lon_deg + 180.0) / deg_per_tile).floor().max(0.0) as u32)
-                            .min(max_cols - 1);
-                        let c_row = (((90.0 - lat_deg) / deg_per_tile).floor().max(0.0) as u32)
-                            .min(max_rows - 1);
-                        let r0 = c_row.saturating_sub(1);
-                        let r1 = (c_row + 1).min(max_rows - 1);
-                        let c0 = c_col.saturating_sub(1);
-                        let c1 = (c_col + 1).min(max_cols - 1);
-                        let mut gfuts = Vec::new();
-                        for r in r0..=r1 {
-                            for col in c0..=c1 {
-                                let cl = client.clone();
-                                let u = weather::gibs_2km_tile_url(
-                                    "IMERG_Precipitation_Rate_30min",
-                                    gibs_z,
-                                    r,
-                                    col,
-                                );
-                                gfuts.push(async move {
-                                    let b = match cl.get(&u).send().await {
-                                        Ok(resp) if resp.status().is_success() => {
-                                            resp.bytes().await.ok().map(|v| v.to_vec())
-                                        }
-                                        _ => None,
-                                    };
-                                    (r, col, b)
-                                });
-                            }
-                        }
-                        let gtiles: Vec<(u32, u32, Vec<u8>)> = futures_util::future::join_all(gfuts)
-                            .await
-                            .into_iter()
-                            .filter_map(|(r, c, b)| b.map(|v| (r, c, v)))
-                            .collect();
-                        if !gtiles.is_empty() {
-                            let gpatch = weather::reproject_gibs_imerg_local(
-                                gibs_z, c_row, c_col, &gtiles, prev_ver,
-                            );
-                            if gpatch.valid {
-                                final_patch = Some(gpatch);
-                            }
-                        }
-                    }
-
-                    if let Ok(mut g) = state.lock() {
-                        if let Some(patch) = final_patch {
-                            if g.radar_local_frames.len() >= 24 {
-                                g.radar_local_frames.clear();
-                            }
-                            g.radar_local_frames.insert(key, patch.clone());
-                            let cur_time = g
-                                .active_radar_frame()
-                                .map(|f| f.time)
-                                .unwrap_or(g.global_radar.radar_time);
-                            if cur_time == radar_time || !g.local_radar.valid || path.is_empty() {
-                                g.local_radar = patch;
-                            }
-                        } else if g.local_radar_key == Some(key) {
-                            // Un-poison key if both sources failed so retrying works cleanly later
-                            g.local_radar_key = None;
-                        }
+                        (tx, ty, bytes)
                     }
                 });
-            })
-            .ok();
+                let tiles: Vec<(u32, u32, Vec<u8>)> = futures_util::future::join_all(futs)
+                    .await
+                    .into_iter()
+                    .filter_map(|(tx, ty, b)| b.map(|v| (tx, ty, v)))
+                    .collect();
+                if !tiles.is_empty() {
+                    let patch = weather::reproject_rainviewer_local(
+                        z,
+                        center_tx,
+                        center_ty,
+                        &tiles,
+                        radar_time,
+                        prev_ver,
+                    );
+                    if patch.has_signal() {
+                        final_patch = Some(patch);
+                    }
+                }
+            }
+
+            // 2. Global Fallback: NASA GIBS IMERG z=3..4 zoom-in precipitation tiles (NVMe-cached via relay!)
+            if final_patch.is_none() {
+                let gibs_z: u32 = if alt_km < 900.0 { 4 } else { 3 };
+                let deg_per_tile = 288.0_f64 / (1u32 << gibs_z) as f64;
+                let max_cols = ((360.0 / deg_per_tile).ceil() as u32).max(1);
+                let max_rows = ((180.0 / deg_per_tile).ceil() as u32).max(1);
+                let c_col = (((lon_deg + 180.0) / deg_per_tile).floor().max(0.0) as u32)
+                    .min(max_cols - 1);
+                let c_row = (((90.0 - lat_deg) / deg_per_tile).floor().max(0.0) as u32)
+                    .min(max_rows - 1);
+                let r0 = c_row.saturating_sub(1);
+                let r1 = (c_row + 1).min(max_rows - 1);
+                let c0 = c_col.saturating_sub(1);
+                let c1 = (c_col + 1).min(max_cols - 1);
+                let mut gfuts = Vec::new();
+                for r in r0..=r1 {
+                    for col in c0..=c1 {
+                        let u = weather::gibs_2km_tile_url_with_relay(
+                            "IMERG_Precipitation_Rate_30min",
+                            gibs_z,
+                            r,
+                            col,
+                            active_relay.as_deref(),
+                        );
+                        gfuts.push(async move {
+                            let b = match client.get(&u).send().await {
+                                Ok(resp) if resp.status().is_success() => {
+                                    resp.bytes().await.ok().map(|v| v.to_vec())
+                                }
+                                _ => None,
+                            };
+                            (r, col, b)
+                        });
+                    }
+                }
+                let gtiles: Vec<(u32, u32, Vec<u8>)> = futures_util::future::join_all(gfuts)
+                    .await
+                    .into_iter()
+                    .filter_map(|(r, c, b)| b.map(|v| (r, c, v)))
+                    .collect();
+                if !gtiles.is_empty() {
+                    let gpatch = weather::reproject_gibs_imerg_local(
+                        gibs_z, c_row, c_col, &gtiles, prev_ver,
+                    );
+                    if gpatch.valid {
+                        final_patch = Some(gpatch);
+                    }
+                }
+            }
+
+            if let Ok(mut g) = state.lock() {
+                if let Some(patch) = final_patch {
+                    if g.radar_local_frames.len() >= 24 {
+                        g.radar_local_frames.clear();
+                    }
+                    g.radar_local_frames.insert(key, patch.clone());
+                    let cur_time = g
+                        .active_radar_frame()
+                        .map(|f| f.time)
+                        .unwrap_or(g.global_radar.radar_time);
+                    if cur_time == radar_time || !g.local_radar.valid || path.is_empty() {
+                        g.local_radar = patch;
+                    }
+                } else if g.local_radar_key == Some(key) {
+                    g.local_radar_key = None;
+                }
+            }
+        });
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -4741,12 +4811,27 @@ pub fn request_local_radar(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, a
             let mut tiles = Vec::with_capacity(9);
             if !host.is_empty() && !path.is_empty() {
                 for (tx, ty) in tile_coords {
-                    let url512 = weather::rainviewer_tile_url_sized(&host, &path, 512, z, tx, ty);
+                    let url512 = weather::rainviewer_tile_url_sized_with_relay(
+                        &host,
+                        &path,
+                        512,
+                        z,
+                        tx,
+                        ty,
+                        active_relay.as_deref(),
+                    );
                     let bytes = match wasm_fetch_bytes(&url512).await {
                         Ok(b) if !b.is_empty() => Ok(b),
                         _ => {
-                            let url256 =
-                                weather::rainviewer_tile_url_sized(&host, &path, 256, z, tx, ty);
+                            let url256 = weather::rainviewer_tile_url_sized_with_relay(
+                                &host,
+                                &path,
+                                256,
+                                z,
+                                tx,
+                                ty,
+                                active_relay.as_deref(),
+                            );
                             wasm_fetch_bytes(&url256).await
                         }
                     };
@@ -4909,11 +4994,21 @@ pub fn request_regional_weather(
             };
 
             let om_fut = async {
-                if !need_regional || _om_in_cooldown || visible_cities.is_empty() {
+                if !need_regional || (_om_in_cooldown && relay_url.is_none()) || visible_cities.is_empty() {
                     return (None, None, false, 300u64);
                 }
-                let wx_f = client.get(weather::open_meteo_batch_url(&visible_cities)).send();
-                let aq_f = client.get(weather::open_meteo_aq_batch_url(&visible_cities)).send();
+                let wx_f = client
+                    .get(weather::open_meteo_batch_url_with_relay(
+                        &visible_cities,
+                        relay_url.as_deref(),
+                    ))
+                    .send();
+                let aq_f = client
+                    .get(weather::open_meteo_aq_batch_url_with_relay(
+                        &visible_cities,
+                        relay_url.as_deref(),
+                    ))
+                    .send();
                 let (wx_r, aq_r) = tokio::join!(wx_f, aq_f);
                 match wx_r {
                     Ok(r) if r.status().is_success() => {
@@ -5065,11 +5160,13 @@ pub fn request_regional_wind(state: SharedTelemetry, lat_deg: f64, lon_deg: f64,
         (lat_deg * scale).round() as i32,
         (lon_deg * scale).round() as i32,
     );
-    {
+    let active_relay = {
         let Ok(mut g) = state.lock() else { return };
+        let relay = g.active_relay_url.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        if g.open_meteo_cooldown_until
-            .is_some_and(|until| std::time::Instant::now() < until)
+        if relay.is_none()
+            && g.open_meteo_cooldown_until
+                .is_some_and(|until| std::time::Instant::now() < until)
         {
             return;
         }
@@ -5077,73 +5174,55 @@ pub fn request_regional_wind(state: SharedTelemetry, lat_deg: f64, lon_deg: f64,
             return;
         }
         g.regional_wind_key = Some(key);
-    }
+        relay
+    };
 
     let (min_lat, max_lat, min_lon, max_lon, lats, lons) =
         weather::RegionalWindGrid::build_grid_coords(lat_deg, lon_deg, alt_km);
-    let url = weather::open_meteo_regional_wind_url(&lats, &lons);
+    let url = weather::open_meteo_regional_wind_url_with_relay(&lats, &lons, active_relay.as_deref());
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::Builder::new()
-            .name("terra-regional-wind".into())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(async move {
-                    let Ok(client) = reqwest::Client::builder()
-                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
-                        .timeout(std::time::Duration::from_secs(9))
-                        .gzip(true)
-                        .build()
-                    else {
-                        return;
-                    };
-                    let mut ok = false;
-                    match client.get(&url).send().await {
-                        Ok(r) if r.status().is_success() => {
-                            if let Ok(body) = r.text().await {
-                                if let Some(grid) = weather::parse_open_meteo_regional_wind(
-                                    &body, min_lat, max_lat, min_lon, max_lon,
-                                ) {
-                                    ok = true;
-                                    if let Ok(mut g) = state.lock() {
-                                        g.regional_wind = grid;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(r) if r.status().as_u16() == 429 => {
-                            let retry_secs = r
-                                .headers()
-                                .get("retry-after")
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .unwrap_or(300)
-                                .clamp(60, 1_800);
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            let mut ok = false;
+            match client.get(&url).send().await {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(body) = r.text().await {
+                        if let Some(grid) = weather::parse_open_meteo_regional_wind(
+                            &body, min_lat, max_lat, min_lon, max_lon,
+                        ) {
+                            ok = true;
                             if let Ok(mut g) = state.lock() {
-                                g.open_meteo_cooldown_until = Some(
-                                    std::time::Instant::now()
-                                        + std::time::Duration::from_secs(retry_secs),
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-                    if !ok {
-                        if let Ok(mut g) = state.lock() {
-                            if g.regional_wind_key == Some(key) {
-                                g.regional_wind_key = None;
+                                g.regional_wind = grid;
                             }
                         }
                     }
-                });
-            })
-            .ok();
+                }
+                Ok(r) if r.status().as_u16() == 429 => {
+                    let retry_secs = r
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(300)
+                        .clamp(60, 1_800);
+                    if let Ok(mut g) = state.lock() {
+                        g.open_meteo_cooldown_until = Some(
+                            std::time::Instant::now() + std::time::Duration::from_secs(retry_secs),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            if !ok {
+                if let Ok(mut g) = state.lock() {
+                    if g.regional_wind_key == Some(key) {
+                        g.regional_wind_key = None;
+                    }
+                }
+            }
+        });
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -5182,89 +5261,72 @@ pub fn request_bbox_metars(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, a
         (lon_deg * scale).round() as i32,
         tier,
     );
-    {
+    let active_relay = {
         let Ok(mut g) = state.lock() else { return };
         if g.metar_bbox_key == Some(key) {
             return;
         }
         g.metar_bbox_key = Some(key);
-    }
+        g.active_relay_url.clone()
+    };
 
     let half_lat = (alt_km / 240.0).clamp(1.6, 12.0);
     let cos_c = lat_deg.to_radians().cos().abs().max(0.25);
     let half_lon = ((half_lat * 1.45) / cos_c).clamp(2.0, 20.0);
-    let url = weather::avwx_metar_bbox_url(
+    let url = weather::avwx_metar_bbox_url_with_relay(
         lat_deg - half_lat,
         lon_deg - half_lon,
         lat_deg + half_lat,
         lon_deg + half_lon,
+        active_relay.as_deref(),
     );
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::Builder::new()
-            .name("terra-bbox-metar".into())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(async move {
-                    let Ok(client) = reqwest::Client::builder()
-                        .user_agent("TERRA-MCTL/0.2 (+https://github.com/DraxCodes/terra-mctl)")
-                        .timeout(std::time::Duration::from_secs(8))
-                        .gzip(true)
-                        .build()
-                    else {
-                        return;
-                    };
-                    let mut ok = false;
-                    if let Ok(resp) = client
-                        .get(&url)
-                        .header("Accept", "application/json")
-                        .send()
-                        .await
-                    {
-                        if resp.status().is_success() {
-                            if let Ok(body) = resp.text().await {
-                                let incoming = weather::parse_avwx_metars(&body);
-                                if !incoming.is_empty() {
-                                    ok = true;
-                                    if let Ok(mut g) = state.lock() {
-                                        let mut by_id: HashMap<String, WeatherStation> = g
-                                            .weather_stations
-                                            .drain(..)
-                                            .map(|s| (s.icao_id.clone(), s))
-                                            .collect();
-                                        for st in incoming {
-                                            by_id.insert(st.icao_id.clone(), st);
-                                        }
-                                        // Cap merged stations neatly to 650 so HUD & GPU stay crisp
-                                        let mut merged: Vec<WeatherStation> =
-                                            by_id.into_values().collect();
-                                        if merged.len() > 650 {
-                                            merged.sort_by(|a, b| b.obs_utc.cmp(&a.obs_utc));
-                                            merged.truncate(650);
-                                        }
-                                        g.weather_stations = merged;
-                                        g.weather_stations_meta.mark_live("AVWX-METAR+BBOX");
-                                    }
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            let mut ok = false;
+            if let Ok(resp) = client
+                .get(&url)
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.text().await {
+                        let incoming = weather::parse_avwx_metars(&body);
+                        if !incoming.is_empty() {
+                            ok = true;
+                            if let Ok(mut g) = state.lock() {
+                                let mut by_id: HashMap<String, WeatherStation> = g
+                                    .weather_stations
+                                    .drain(..)
+                                    .map(|s| (s.icao_id.clone(), s))
+                                    .collect();
+                                for st in incoming {
+                                    by_id.insert(st.icao_id.clone(), st);
                                 }
+                                let mut merged: Vec<WeatherStation> =
+                                    by_id.into_values().collect();
+                                if merged.len() > 650 {
+                                    merged.sort_by(|a, b| b.obs_utc.cmp(&a.obs_utc));
+                                    merged.truncate(650);
+                                }
+                                g.weather_stations = merged;
+                                g.weather_stations_meta.mark_live("AVWX-METAR+BBOX");
                             }
                         }
                     }
-                    if !ok {
-                        if let Ok(mut g) = state.lock() {
-                            if g.metar_bbox_key == Some(key) {
-                                g.metar_bbox_key = None;
-                            }
-                        }
+                }
+            }
+            if !ok {
+                if let Ok(mut g) = state.lock() {
+                    if g.metar_bbox_key == Some(key) {
+                        g.metar_bbox_key = None;
                     }
-                });
-            })
-            .ok();
+                }
+            }
+        });
     }
 
     #[cfg(target_arch = "wasm32")]

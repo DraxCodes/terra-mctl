@@ -160,6 +160,80 @@ struct GlobalSatellitesSnapshot {
     updated_unix: i64,
 }
 
+/// Compact wire format matching `terra_mctl::feeds::ships::RelayShipWire`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RelayShipWire {
+    m: u64,
+    #[serde(default)]
+    n: String,
+    #[serde(default)]
+    cs: String,
+    #[serde(default)]
+    imo: Option<u64>,
+    #[serde(default)]
+    d: String,
+    #[serde(default)]
+    st: u8,
+    #[serde(default)]
+    dr: Option<f32>,
+    #[serde(default)]
+    ln: Option<u16>,
+    #[serde(default)]
+    bm: Option<u16>,
+    la: f64,
+    lo: f64,
+    #[serde(default)]
+    sog: f64,
+    #[serde(default)]
+    cog: f64,
+    #[serde(default)]
+    nav: u8,
+    ts: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ShipMetaRecord {
+    name: String,
+    callsign: String,
+    imo: Option<u64>,
+    destination: String,
+    ship_type: u8,
+    draught_m: Option<f32>,
+    length_m: Option<u16>,
+    beam_m: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct RelayGlobalShipsResponse<'a> {
+    updated_unix: i64,
+    source: &'a str,
+    ships: Vec<&'a RelayShipWire>,
+}
+
+struct GlobalShipsState {
+    ships: HashMap<u64, RelayShipWire>,
+    meta: HashMap<u64, ShipMetaRecord>,
+    source: String,
+    json_bytes: Arc<Vec<u8>>,
+}
+
+struct GlobalWeatherSnapshot {
+    wx_bytes: Option<Arc<Vec<u8>>>,
+    aq_bytes: Option<Arc<Vec<u8>>>,
+    updated_unix: i64,
+}
+
+const OPENWATERS_CHOKEPOINTS: &[[f64; 4]] = &[
+    [48.5, -5.5, 52.5, 4.5],     // English Channel & Dover Strait
+    [35.2, -6.5, 37.0, 2.5],     // Strait of Gibraltar & Alboran
+    [0.5, 100.5, 5.5, 105.5],    // Singapore & Malacca Strait
+    [26.5, 31.5, 32.0, 35.5],    // Suez Canal & Northern Red Sea
+    [7.5, -81.5, 10.5, -78.5],   // Panama Canal Approaches
+    [37.0, -76.5, 41.5, -70.0],  // US East Coast (NYC / Delaware / Chesapeake)
+    [33.0, 134.5, 36.5, 141.0],  // Japan Pacific Corridor (Tokyo / Osaka Bay)
+    [39.5, 25.5, 42.5, 30.5],    // Bosporus, Dardanelles & Aegean
+];
+
 #[derive(Clone)]
 struct CacheEntry {
     body: Arc<Vec<u8>>,
@@ -782,6 +856,8 @@ struct AppState {
     disk_cache_bytes: Arc<std::sync::atomic::AtomicU64>,
     global_aircraft: Arc<RwLock<GlobalAircraftSnapshot>>,
     global_satellites: Arc<RwLock<GlobalSatellitesSnapshot>>,
+    global_ships: Arc<RwLock<GlobalShipsState>>,
+    global_weather: Arc<RwLock<GlobalWeatherSnapshot>>,
     lightning: Arc<Mutex<VecDeque<LightningStrike>>>,
 }
 
@@ -928,6 +1004,8 @@ async fn main() {
     let _ = fs::create_dir_all(&config.cache_dir);
     let _ = fs::create_dir_all(config.cache_dir.join("vcache"));
     let _ = fs::create_dir_all(config.cache_dir.join("vcache_ofm"));
+    let _ = fs::create_dir_all(config.cache_dir.join("radar"));
+    let _ = fs::create_dir_all(config.cache_dir.join("gibs"));
 
     let client = match reqwest::Client::builder()
         .user_agent("TERRA-MCTL-Relay/0.2 (+https://github.com/DraxCodes/terra-mctl)")
@@ -977,6 +1055,7 @@ async fn main() {
     });
 
     let init_routes = load_routes_disk_cache(&config.cache_dir);
+    let init_wx = load_disk_global_weather(&config.cache_dir);
     let lightning = Arc::new(Mutex::new(VecDeque::with_capacity(LIGHTNING_MAX_STRIKES)));
     let state = AppState {
         started_at: Instant::now(),
@@ -999,6 +1078,15 @@ async fn main() {
             updated_unix: 0,
         })),
         global_satellites: Arc::new(RwLock::new(init_sats)),
+        global_ships: Arc::new(RwLock::new(GlobalShipsState {
+            ships: HashMap::with_capacity(4_000),
+            meta: HashMap::with_capacity(4_000),
+            source: "BOOTING".to_string(),
+            json_bytes: Arc::new(
+                br#"{"updated_unix":0,"source":"BOOTING","ships":[]}"#.to_vec(),
+            ),
+        })),
+        global_weather: Arc::new(RwLock::new(init_wx)),
         lightning: Arc::clone(&lightning),
     };
 
@@ -1034,6 +1122,9 @@ async fn main() {
     tokio::spawn(run_pmtiles_hot_watcher(state.clone()));
     tokio::spawn(run_global_aircraft_collector(state.clone()));
     tokio::spawn(run_global_satellites_collector(state.clone()));
+    tokio::spawn(run_global_ships_digitraffic_collector(state.clone()));
+    tokio::spawn(run_global_ships_openwaters_collector(state.clone()));
+    tokio::spawn(run_global_weather_collector(state.clone()));
 
     println!("[terra-relay] Listening on http://{addr}");
     println!("[terra-relay] CORS enabled (*), gzip compression active, NVMe cache at {}", state.cache_dir.display());
@@ -1982,6 +2073,8 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
         let sat = state.global_satellites.read().await;
         let sat_count = sat.count;
         drop(sat);
+        let ships_count = state.global_ships.read().await.ships.len();
+        let global_weather_ready = state.global_weather.read().await.wx_bytes.is_some();
         let light_count = state.lightning.lock().map(|g| g.len()).unwrap_or(0);
         let cache_count = state.cache.read().await.len();
         let av_db = state.aviation_db.read().await.clone();
@@ -2004,7 +2097,9 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
             "routes_cached": routes_cached,
             "aircraft_count": air_count,
             "aircraft_source": air_src,
+            "ships_count": ships_count,
             "satellites_count": sat_count,
+            "global_weather_ready": global_weather_ready,
             "lightning_count": light_count,
             "cache_entries": cache_count,
             "disk_cache_mb": disk_cache_mb,
@@ -2051,6 +2146,89 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
     // Local OpenSky + tar1090-db + OurAirports + shared 12h flight-plan route enrichment (<1 ms!)
     if path == "/api/aircraft/enrich" {
         return handle_aircraft_enrich(&stream, &state, query, accept_gzip).await;
+    }
+
+    // Unified 24/7 Active Global AIS Ships Snapshot (instant RAM hit!)
+    if path == "/api/ships/global" {
+        let guard = state.global_ships.read().await;
+        let bytes = Arc::clone(&guard.json_bytes);
+        let src = guard.source.clone();
+        drop(guard);
+        return send_response(
+            &stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            Some("COLLECTOR"),
+            &[("X-Terra-Source", src.as_str())],
+            accept_gzip,
+            bytes.as_slice(),
+        )
+        .await;
+    }
+
+    // Active Global 24x12 Open-Meteo Weather & Air Quality Grid Snapshots (instant RAM/NVMe hit!)
+    if path == "/api/weather/global-wx" {
+        let opt = state.global_weather.read().await.wx_bytes.clone();
+        return match opt {
+            Some(bytes) => {
+                send_response(
+                    &stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    Some("COLLECTOR"),
+                    &[],
+                    accept_gzip,
+                    bytes.as_slice(),
+                )
+                .await
+            }
+            None => {
+                send_json_error(
+                    &stream,
+                    503,
+                    "Service Unavailable",
+                    "Global weather grid is warming up",
+                )
+                .await
+            }
+        };
+    }
+    if path == "/api/weather/global-aq" {
+        let opt = state.global_weather.read().await.aq_bytes.clone();
+        return match opt {
+            Some(bytes) => {
+                send_response(
+                    &stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    Some("COLLECTOR"),
+                    &[],
+                    accept_gzip,
+                    bytes.as_slice(),
+                )
+                .await
+            }
+            None => {
+                send_json_error(
+                    &stream,
+                    503,
+                    "Service Unavailable",
+                    "Global AQ grid is warming up",
+                )
+                .await
+            }
+        };
+    }
+
+    // NVMe-cached RainViewer Doppler Radar & NASA GIBS Satellite PNG tiles
+    if path == "/api/weather/rainviewer-tile" {
+        return handle_rainviewer_tile(&stream, &state, query).await;
+    }
+    if path == "/api/weather/gibs-tile" {
+        return handle_gibs_tile(&stream, &state, query).await;
     }
 
     // Unified Active Global SGP4 Satellite Catalog (instant RAM hit!)
@@ -2735,6 +2913,108 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
             extra_headers: vec![("Accept", "application/json")],
             persist_disk: true,
         }),
+        "/api/weather/metar-bbox" => {
+            let params = parse_query_params(query);
+            let min_lat: f64 = params.get("min_lat").and_then(|s| s.parse().ok()).ok_or_else(|| (400, "Bad Request", "Invalid min_lat".into()))?;
+            let min_lon: f64 = params.get("min_lon").and_then(|s| s.parse().ok()).ok_or_else(|| (400, "Bad Request", "Invalid min_lon".into()))?;
+            let max_lat: f64 = params.get("max_lat").and_then(|s| s.parse().ok()).ok_or_else(|| (400, "Bad Request", "Invalid max_lat".into()))?;
+            let max_lon: f64 = params.get("max_lon").and_then(|s| s.parse().ok()).ok_or_else(|| (400, "Bad Request", "Invalid max_lon".into()))?;
+            let q = |v: f64| v.round();
+            let (la0, lo0, la1, lo1) = (
+                q(min_lat).clamp(-85.0, 85.0),
+                q(min_lon).clamp(-180.0, 180.0),
+                q(max_lat).clamp(-85.0, 85.0),
+                q(max_lon).clamp(-180.0, 180.0),
+            );
+            Ok(UpstreamSpec {
+                cache_key: format!("weather:metar_bbox:{la0:.0}:{lo0:.0}:{la1:.0}:{lo1:.0}"),
+                url: format!("https://aviationweather.gov/api/data/metar?bbox={la0:.2},{lo0:.2},{la1:.2},{lo1:.2}&format=json"),
+                ttl: Duration::from_secs(300),
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: false,
+            })
+        }
+        "/api/weather/point" => {
+            let params = parse_query_params(query);
+            let kind = params.get("kind").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| "ensemble".to_string());
+            let lat: f64 = params.get("lat").and_then(|s| s.parse().ok()).ok_or_else(|| (400, "Bad Request", "Invalid lat".into()))?;
+            let lon: f64 = params.get("lon").and_then(|s| s.parse().ok()).ok_or_else(|| (400, "Bad Request", "Invalid lon".into()))?;
+            if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
+                return Err((400, "Bad Request", "Coordinates out of bounds".into()));
+            }
+            // Snap to 0.1° (~11 km) cells so zooming/panning/multiple devices share one cached entry!
+            let qlat = (lat * 10.0).round() * 0.1;
+            let qlon = (lon * 10.0).round() * 0.1;
+            let (url, ttl) = match kind.as_str() {
+                "ensemble" => (
+                    format!("https://api.open-meteo.com/v1/forecast?latitude={qlat:.2}&longitude={qlon:.2}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max&models=ecmwf_ifs025,gfs_seamless,icon_seamless&forecast_days=5&timezone=UTC"),
+                    Duration::from_secs(900),
+                ),
+                "aq" => (
+                    format!("https://air-quality-api.open-meteo.com/v1/air-quality?latitude={qlat:.2}&longitude={qlon:.2}&current=european_aqi,us_aqi,pm10,pm2_5,uv_index"),
+                    Duration::from_secs(900),
+                ),
+                "marine" => (
+                    format!("https://marine-api.open-meteo.com/v1/marine?latitude={qlat:.2}&longitude={qlon:.2}&current=wave_height,wave_period,sea_surface_temperature"),
+                    Duration::from_secs(1200),
+                ),
+                "metno" => (
+                    format!("https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={qlat:.2}&lon={qlon:.2}"),
+                    Duration::from_secs(900),
+                ),
+                "brightsky" => (
+                    format!("https://api.brightsky.dev/current_weather?lat={qlat:.2}&lon={qlon:.2}"),
+                    Duration::from_secs(900),
+                ),
+                _ => return Err((400, "Bad Request", "Unknown weather point kind".into())),
+            };
+            Ok(UpstreamSpec {
+                cache_key: format!("weather:pt:{kind}:{qlat:.1}:{qlon:.1}"),
+                url,
+                ttl,
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: true,
+            })
+        }
+        "/api/weather/batch" => {
+            let params = parse_query_params(query);
+            let kind = params.get("kind").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_else(|| "wx".to_string());
+            let lats = params.get("lats").map(|s| s.trim()).unwrap_or("");
+            let lons = params.get("lons").map(|s| s.trim()).unwrap_or("");
+            let valid_coords = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= 2048
+                    && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b','))
+            };
+            if !valid_coords(lats) || !valid_coords(lons) {
+                return Err((400, "Bad Request", "Invalid lats/lons batch parameters".into()));
+            }
+            let url = match kind.as_str() {
+                "wx" => format!("https://api.open-meteo.com/v1/forecast?latitude={lats}&longitude={lons}&current=temperature_2m,cloud_cover,precipitation,wind_speed_10m,wind_direction_10m,visibility,relative_humidity_2m&wind_speed_unit=ms&forecast_days=1"),
+                "aq" => format!("https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lats}&longitude={lons}&current=us_aqi&forecast_days=1"),
+                "wind" => format!("https://api.open-meteo.com/v1/forecast?latitude={lats}&longitude={lons}&current=wind_speed_10m,wind_direction_10m&wind_speed_unit=ms&forecast_days=1"),
+                _ => return Err((400, "Bad Request", "Invalid batch kind (wx|aq|wind)".into())),
+            };
+            let h = simple_fnv1a64(format!("{kind}:{lats}:{lons}").as_bytes());
+            Ok(UpstreamSpec {
+                cache_key: format!("weather:batch:{kind}:{h:016x}"),
+                url,
+                ttl: Duration::from_secs(900),
+                content_type: "application/json; charset=utf-8",
+                extra_headers: vec![("Accept", "application/json")],
+                persist_disk: false,
+            })
+        }
+        "/api/weather/rainviewer-manifest" => Ok(UpstreamSpec {
+            cache_key: "weather:rainviewer_manifest".into(),
+            url: "https://api.rainviewer.com/public/weather-maps.json".into(),
+            ttl: Duration::from_secs(300),
+            content_type: "application/json; charset=utf-8",
+            extra_headers: vec![("Accept", "application/json")],
+            persist_disk: true,
+        }),
         "/api/events/gdacs" => Ok(UpstreamSpec {
             cache_key: "events:gdacs".into(),
             url: "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?alertlevel=Green;Orange;Red&eventlist=TC;FL;VO;WF;DR".into(),
@@ -3139,6 +3419,532 @@ async fn handle_aircraft_enrich(
     .await
 }
 
+fn simple_fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+// ============================================================================
+// Phase 2: 24/7 Global Ships AIS Collector, Global Open-Meteo Collector & Radar/GIBS Cache
+// ============================================================================
+
+fn rebuild_ships_snapshot(guard: &mut GlobalShipsState) {
+    let now_unix = Utc::now().timestamp();
+    let cutoff = now_unix - 25 * 60;
+    guard.ships.retain(|_, s| s.ts >= cutoff);
+    let list: Vec<&RelayShipWire> = guard.ships.values().collect();
+    let resp = RelayGlobalShipsResponse {
+        updated_unix: now_unix,
+        source: &guard.source,
+        ships: list,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&resp) {
+        guard.json_bytes = Arc::new(bytes);
+    }
+}
+
+fn apply_ship_meta(ship: &mut RelayShipWire, meta: &ShipMetaRecord) {
+    if !meta.name.is_empty() {
+        ship.n = meta.name.clone();
+    }
+    if !meta.callsign.is_empty() {
+        ship.cs = meta.callsign.clone();
+    }
+    if meta.imo.is_some() {
+        ship.imo = meta.imo;
+    }
+    if !meta.destination.is_empty() {
+        ship.d = meta.destination.clone();
+    }
+    if meta.ship_type > 0 {
+        ship.st = meta.ship_type;
+    }
+    if meta.draught_m.is_some() {
+        ship.dr = meta.draught_m;
+    }
+    if meta.length_m.is_some() {
+        ship.ln = meta.length_m;
+    }
+    if meta.beam_m.is_some() {
+        ship.bm = meta.beam_m;
+    }
+}
+
+async fn run_global_ships_digitraffic_collector(state: AppState) {
+    let mut cycle = 0u64;
+    loop {
+        if cycle % 15 == 0 {
+            if let Ok(resp) = state
+                .client
+                .get("https://meri.digitraffic.fi/api/ais/v1/vessels")
+                .header("Digitraffic-User", "TERRA-MCTL-Relay/0.2")
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.text().await {
+                        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&body) {
+                            let mut guard = state.global_ships.write().await;
+                            for v in arr {
+                                let Some(mmsi) = v.get("mmsi").and_then(|x| x.as_u64()) else { continue };
+                                let rec = ShipMetaRecord {
+                                    name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
+                                    callsign: v.get("callSign").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
+                                    imo: v.get("imo").and_then(|x| x.as_u64()).filter(|&i| i > 0),
+                                    destination: v.get("destination").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
+                                    ship_type: v.get("shipType").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+                                    draught_m: v.get("draught").and_then(|x| x.as_f64()).filter(|&d| d > 0.0).map(|d| (d * 0.1) as f32),
+                                    length_m: match (
+                                        v.get("referencePointA").and_then(|x| x.as_u64()),
+                                        v.get("referencePointB").and_then(|x| x.as_u64()),
+                                    ) {
+                                        (Some(a), Some(b)) if a + b > 0 => Some((a + b).min(600) as u16),
+                                        _ => None,
+                                    },
+                                    beam_m: match (
+                                        v.get("referencePointC").and_then(|x| x.as_u64()),
+                                        v.get("referencePointD").and_then(|x| x.as_u64()),
+                                    ) {
+                                        (Some(c), Some(d)) if c + d > 0 => Some((c + d).min(120) as u16),
+                                        _ => None,
+                                    },
+                                };
+                                if let Some(sh) = guard.ships.get_mut(&mmsi) {
+                                    apply_ship_meta(sh, &rec);
+                                }
+                                guard.meta.insert(mmsi, rec);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(resp) = state
+            .client
+            .get("https://meri.digitraffic.fi/api/ais/v1/locations")
+            .header("Digitraffic-User", "TERRA-MCTL-Relay/0.2")
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    if let Ok(root) = serde_json::from_str::<Value>(&body) {
+                        if let Some(feats) = root.get("features").and_then(|v| v.as_array()) {
+                            let now_unix = Utc::now().timestamp();
+                            let mut guard = state.global_ships.write().await;
+                            for f in feats.iter().take(2_500) {
+                                let Some(mmsi) = f.get("mmsi").and_then(|v| v.as_u64()) else { continue };
+                                let Some(coords) = f.get("geometry").and_then(|g| g.get("coordinates")).and_then(|c| c.as_array()) else { continue };
+                                if coords.len() < 2 { continue; }
+                                let (Some(lon), Some(lat)) = (coords[0].as_f64(), coords[1].as_f64()) else { continue };
+                                if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 { continue; }
+                                let props = f.get("properties");
+                                let mut ship = RelayShipWire {
+                                    m: mmsi,
+                                    n: String::new(),
+                                    cs: String::new(),
+                                    imo: None,
+                                    d: String::new(),
+                                    st: 0,
+                                    dr: None,
+                                    ln: None,
+                                    bm: None,
+                                    la: lat,
+                                    lo: lon,
+                                    sog: props.and_then(|p| p.get("sog")).and_then(|v| v.as_f64()).unwrap_or(0.0),
+                                    cog: props.and_then(|p| p.get("cog")).and_then(|v| v.as_f64()).unwrap_or(0.0),
+                                    nav: props.and_then(|p| p.get("navStat")).and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+                                    ts: now_unix,
+                                };
+                                if let Some(meta) = guard.meta.get(&mmsi).cloned() {
+                                    apply_ship_meta(&mut ship, &meta);
+                                }
+                                guard.ships.insert(mmsi, ship);
+                            }
+                            if !guard.source.contains("DIGITRAFFIC") {
+                                if guard.source == "BOOTING" {
+                                    guard.source = "DIGITRAFFIC".to_string();
+                                } else {
+                                    guard.source.push_str("+DIGITRAFFIC");
+                                }
+                            }
+                            rebuild_ships_snapshot(&mut guard);
+                        }
+                    }
+                }
+            }
+        }
+        cycle = cycle.wrapping_add(1);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+fn parse_openwaters_wire(json: &str, now_unix: i64) -> Option<RelayShipWire> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    if !root.get("type").and_then(|v| v.as_str()).is_some_and(|t| t.eq_ignore_ascii_case("event")) {
+        return None;
+    }
+    let obj = root.get("data").or_else(|| root.get("payload")).unwrap_or(&root);
+    let mmsi = obj
+        .get("mmsi")
+        .or_else(|| root.get("mmsi"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))?;
+    if mmsi == 0 {
+        return None;
+    }
+    let lat = obj.get("lat").or_else(|| root.get("lat")).and_then(|v| v.as_f64())?;
+    let lon = obj.get("lon").or_else(|| root.get("lon")).and_then(|v| v.as_f64())?;
+    if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 {
+        return None;
+    }
+    Some(RelayShipWire {
+        m: mmsi,
+        n: obj.get("name").or_else(|| obj.get("vesselName")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        cs: obj.get("callsign").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        imo: obj.get("imo").and_then(|v| v.as_u64()).filter(|&i| i > 0),
+        d: obj.get("destination").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        st: obj.get("shipType").or_else(|| obj.get("type")).and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+        dr: None,
+        ln: None,
+        bm: None,
+        la: lat,
+        lo: lon,
+        sog: obj.get("sog").or_else(|| obj.get("speed")).and_then(|v| v.as_f64()).unwrap_or(0.0),
+        cog: obj.get("cog").or_else(|| obj.get("course")).or_else(|| obj.get("heading")).and_then(|v| v.as_f64()).unwrap_or(0.0),
+        nav: obj.get("navStatus").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+        ts: now_unix,
+    })
+}
+
+async fn run_global_ships_openwaters_collector(state: AppState) {
+    let ow_key = std::env::var("OPENWATERS_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let ws_url = match ow_key {
+        Some(ref k) => format!("wss://ais.openwaters.io/v1/stream?token={k}"),
+        None => "wss://ais.openwaters.io/v1/stream".to_string(),
+    };
+    let mut backoff = 5u64;
+    let mut cp_idx = 0usize;
+
+    loop {
+        if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&ws_url).await {
+            let make_sub = |idx: usize| -> String {
+                let bbox = if ow_key.is_some() {
+                    [[-65.0_f64, -180.0_f64, 75.0_f64, 180.0_f64]]
+                } else {
+                    [OPENWATERS_CHOKEPOINTS[idx % OPENWATERS_CHOKEPOINTS.len()]]
+                };
+                serde_json::json!({"type": "subscribe", "bbox": bbox}).to_string()
+            };
+            if ws.send(Message::Text(make_sub(cp_idx).into())).await.is_ok() {
+                println!("[terra-relay] Connected to Open Waters AIS stream");
+                backoff = 5;
+                let mut last_rotate = Instant::now();
+                let mut last_flush = Instant::now();
+                let mut dirty = false;
+
+                loop {
+                    if ow_key.is_none() && last_rotate.elapsed() >= Duration::from_secs(45) {
+                        cp_idx = cp_idx.wrapping_add(1);
+                        if ws.send(Message::Text(make_sub(cp_idx).into())).await.is_err() {
+                            break;
+                        }
+                        last_rotate = Instant::now();
+                    }
+                    if dirty && last_flush.elapsed() >= Duration::from_secs(10) {
+                        let mut guard = state.global_ships.write().await;
+                        rebuild_ships_snapshot(&mut guard);
+                        dirty = false;
+                        last_flush = Instant::now();
+                    }
+                    match tokio::time::timeout(Duration::from_secs(12), ws.next()).await {
+                        Ok(Some(Ok(msg))) => {
+                            let txt = match msg {
+                                Message::Text(t) => Some(t.to_string()),
+                                Message::Binary(b) => String::from_utf8(b.to_vec()).ok(),
+                                Message::Ping(p) => {
+                                    let _ = ws.send(Message::Pong(p)).await;
+                                    None
+                                }
+                                Message::Close(_) => break,
+                                _ => None,
+                            };
+                            if let Some(s) = txt {
+                                if let Some(mut ship) = parse_openwaters_wire(&s, Utc::now().timestamp()) {
+                                    let mut guard = state.global_ships.write().await;
+                                    if let Some(meta) = guard.meta.get(&ship.m).cloned() {
+                                        apply_ship_meta(&mut ship, &meta);
+                                    } else if let Some(prev) = guard.ships.get(&ship.m) {
+                                        if ship.n.is_empty() { ship.n = prev.n.clone(); }
+                                        if ship.st == 0 { ship.st = prev.st; }
+                                        if ship.d.is_empty() { ship.d = prev.d.clone(); }
+                                    }
+                                    if guard.ships.len() < 15_000 || guard.ships.contains_key(&ship.m) {
+                                        guard.ships.insert(ship.m, ship);
+                                        if !guard.source.contains("OPENWATERS") {
+                                            if guard.source == "BOOTING" {
+                                                guard.source = "OPENWATERS".to_string();
+                                            } else {
+                                                guard.source.push_str("+OPENWATERS");
+                                            }
+                                        }
+                                        dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Some(Err(_))) | Ok(None) => break,
+                        Err(_) => continue,
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        backoff = (backoff * 2).min(60);
+    }
+}
+
+fn build_global_weather_urls() -> (String, String) {
+    let mut lats = Vec::with_capacity(288);
+    let mut lons = Vec::with_capacity(288);
+    for iy in 0..12 {
+        let lat = -82.5 + (iy as f64) * 15.0;
+        for ix in 0..24 {
+            let lon = -172.5 + (ix as f64) * 15.0;
+            lats.push(format!("{lat:.1}"));
+            lons.push(format!("{lon:.1}"));
+        }
+    }
+    let lat_q = lats.join(",");
+    let lon_q = lons.join(",");
+    let wx = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat_q}&longitude={lon_q}&current=temperature_2m,cloud_cover,cloud_cover_low,cloud_cover_high,precipitation,wind_speed_10m,wind_direction_10m,visibility,relative_humidity_2m&wind_speed_unit=ms&forecast_days=1"
+    );
+    let aq = format!(
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat_q}&longitude={lon_q}&current=us_aqi&forecast_days=1"
+    );
+    (wx, aq)
+}
+
+fn load_disk_global_weather(cache_dir: &Path) -> GlobalWeatherSnapshot {
+    let wx = fs::read(cache_dir.join("open_meteo_global_wx.json"))
+        .ok()
+        .filter(|b| b.len() > 200)
+        .map(Arc::new);
+    let aq = fs::read(cache_dir.join("open_meteo_global_aq.json"))
+        .ok()
+        .filter(|b| b.len() > 200)
+        .map(Arc::new);
+    GlobalWeatherSnapshot {
+        wx_bytes: wx,
+        aq_bytes: aq,
+        updated_unix: 0,
+    }
+}
+
+async fn run_global_weather_collector(state: AppState) {
+    let (wx_url, aq_url) = build_global_weather_urls();
+    loop {
+        let mut sleep_secs = 1800u64; // 30-min polite refresh
+        let wx_res = state
+            .client
+            .get(&wx_url)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await;
+        let mut got_wx = false;
+        match wx_res {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(bytes) = resp.bytes().await {
+                    if bytes.len() > 500 {
+                        let raw = bytes.to_vec();
+                        let _ = fs::write(state.cache_dir.join("open_meteo_global_wx.json"), &raw);
+                        let mut g = state.global_weather.write().await;
+                        g.wx_bytes = Some(Arc::new(raw));
+                        g.updated_unix = Utc::now().timestamp();
+                        got_wx = true;
+                        println!("[terra-relay] Updated global 24x12 Open-Meteo weather grid");
+                    }
+                }
+            }
+            Ok(resp) if resp.status().as_u16() == 429 => {
+                sleep_secs = 600;
+                eprintln!("[terra-relay] Open-Meteo global grid 429; backing off 10m");
+            }
+            _ => {
+                sleep_secs = 300;
+            }
+        }
+
+        if got_wx {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if let Ok(resp) = state
+                .client
+                .get(&aq_url)
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if bytes.len() > 500 {
+                            let raw = bytes.to_vec();
+                            let _ = fs::write(state.cache_dir.join("open_meteo_global_aq.json"), &raw);
+                            let mut g = state.global_weather.write().await;
+                            g.aq_bytes = Some(Arc::new(raw));
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+    }
+}
+
+async fn handle_rainviewer_tile(
+    stream: &TcpStream,
+    state: &AppState,
+    query: &str,
+) -> Result<(), String> {
+    let params = parse_query_params(query);
+    let path = params.get("path").map(|s| s.trim()).unwrap_or("");
+    let size: u32 = params.get("size").and_then(|s| s.parse().ok()).unwrap_or(512);
+    let z: u32 = params.get("z").and_then(|s| s.parse().ok()).unwrap_or(2);
+    let x: u32 = params.get("x").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let y: u32 = params.get("y").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let valid_path = path.starts_with("/v2/")
+        && path.len() <= 96
+        && !path.contains("..")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'));
+    if !valid_path || !matches!(size, 256 | 512) || z > 10 {
+        return send_json_error(stream, 400, "Bad Request", "Invalid RainViewer tile params").await;
+    }
+
+    let hash = simple_fnv1a64(format!("{path}:{size}:{z}:{x}:{y}").as_bytes());
+    let disk_file = state.cache_dir.join("radar").join(format!("rv_{hash:016x}.png"));
+    if let Ok(meta) = fs::metadata(&disk_file) {
+        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(900)) {
+            if let Ok(bytes) = fs::read(&disk_file) {
+                return send_response(
+                    stream,
+                    200,
+                    "OK",
+                    "image/png",
+                    Some("HIT-DISK"),
+                    &[("Cache-Control", "public, max-age=600")],
+                    false,
+                    &bytes,
+                )
+                .await;
+            }
+        }
+    }
+
+    let url = format!("https://tilecache.rainviewer.com{path}/{size}/{z}/{x}/{y}/2/1_1.png");
+    match state.client.get(&url).timeout(Duration::from_secs(8)).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => {
+                let raw = bytes.to_vec();
+                let _ = fs::write(&disk_file, &raw);
+                send_response(
+                    stream,
+                    200,
+                    "OK",
+                    "image/png",
+                    Some("MISS-CACHED"),
+                    &[("Cache-Control", "public, max-age=600")],
+                    false,
+                    &raw,
+                )
+                .await
+            }
+            Err(e) => send_json_error(stream, 502, "Bad Gateway", &format!("RV read err: {e}")).await,
+        },
+        Ok(resp) => send_json_error(stream, resp.status().as_u16(), "Upstream Error", "RainViewer tile unavailable").await,
+        Err(e) => send_json_error(stream, 502, "Bad Gateway", &format!("RV err: {e}")).await,
+    }
+}
+
+async fn handle_gibs_tile(
+    stream: &TcpStream,
+    state: &AppState,
+    query: &str,
+) -> Result<(), String> {
+    let params = parse_query_params(query);
+    let layer = params.get("layer").map(|s| s.trim()).unwrap_or("");
+    let z: u32 = params.get("z").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let row: u32 = params.get("row").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let col: u32 = params.get("col").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let valid_layer = !layer.is_empty()
+        && layer.len() <= 96
+        && layer
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if !valid_layer || z > 6 || row > 64 || col > 128 {
+        return send_json_error(stream, 400, "Bad Request", "Invalid GIBS tile params").await;
+    }
+
+    let disk_file = state
+        .cache_dir
+        .join("gibs")
+        .join(format!("gibs_{layer}_{z}_{row}_{col}.png"));
+    if let Ok(meta) = fs::metadata(&disk_file) {
+        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(2700)) {
+            if let Ok(bytes) = fs::read(&disk_file) {
+                return send_response(
+                    stream,
+                    200,
+                    "OK",
+                    "image/png",
+                    Some("HIT-DISK"),
+                    &[("Cache-Control", "public, max-age=1800")],
+                    false,
+                    &bytes,
+                )
+                .await;
+            }
+        }
+    }
+
+    let url = format!(
+        "https://gibs.earthdata.nasa.gov/wmts/epsg4326/best/{layer}/default/default/2km/{z}/{row}/{col}.png"
+    );
+    match state.client.get(&url).timeout(Duration::from_secs(10)).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => {
+                let raw = bytes.to_vec();
+                let _ = fs::write(&disk_file, &raw);
+                send_response(
+                    stream,
+                    200,
+                    "OK",
+                    "image/png",
+                    Some("MISS-CACHED"),
+                    &[("Cache-Control", "public, max-age=1800")],
+                    false,
+                    &raw,
+                )
+                .await
+            }
+            Err(e) => send_json_error(stream, 502, "Bad Gateway", &format!("GIBS read err: {e}")).await,
+        },
+        Ok(resp) => send_json_error(stream, resp.status().as_u16(), "Upstream Error", "GIBS tile unavailable").await,
+        Err(e) => send_json_error(stream, 502, "Bad Gateway", &format!("GIBS err: {e}")).await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3214,5 +4020,24 @@ mod tests {
         assert_eq!(ryr.registration, "EI-HMZ");
         assert_eq!(ryr.icao_type, "B38M");
         assert_eq!(ryr.owner_operator, "Ryanair");
+    }
+
+    #[test]
+    fn phase2_ships_and_weather_snapping_routes_work() {
+        let msg = r#"{"type":"event","data":{"mmsi":235001234,"lat":51.1,"lon":1.4,"sog":14.2,"cog":45.0,"name":"CHANNEL RUNNER","shipType":70}}"#;
+        let sh = parse_openwaters_wire(msg, 1_760_000_000).expect("openwaters ship");
+        assert_eq!(sh.m, 235001234);
+        assert_eq!(sh.n, "CHANNEL RUNNER");
+        assert_eq!(sh.st, 70);
+
+        let spec1 = resolve_upstream("/api/weather/point", "kind=ensemble&lat=53.3537&lon=-2.2750").unwrap();
+        let spec2 = resolve_upstream("/api/weather/point", "kind=ensemble&lat=53.3811&lon=-2.2901").unwrap();
+        // Both points snap to the same 0.1° cell (53.4, -2.3) -> 100% shared cache hit!
+        assert_eq!(spec1.cache_key, spec2.cache_key);
+
+        let (wx_u, aq_u) = build_global_weather_urls();
+        assert!(wx_u.contains("-82.5"));
+        assert!(wx_u.contains("82.5"));
+        assert!(aq_u.contains("us_aqi"));
     }
 }
