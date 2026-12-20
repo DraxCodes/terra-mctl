@@ -50,6 +50,7 @@ pub struct HudAction {
     pub fetch_news_detail: Option<String>,
     pub set_camera_view: Option<CameraViewMode>,
     pub set_chase_angle: Option<ChaseCameraAngle>,
+    pub nadir_fetch: Option<crate::nadir_view::NadirFetchRequest>,
 }
 
 #[derive(Clone, Copy)]
@@ -626,7 +627,7 @@ pub fn draw_hud(
     if telemetry.selected.is_some() && !in_flight_view && !health_open {
         draw_right_target_inspector(
             ctx,
-            config.theme,
+            config,
             camera,
             telemetry,
             geo,
@@ -3056,7 +3057,7 @@ fn draw_compact_slider(
 #[allow(clippy::too_many_arguments)]
 fn draw_right_target_inspector(
     ctx: &Context,
-    theme: StyleTheme,
+    config: &mut AppConfig,
     camera: &PlanetCamera,
     telemetry: &mut TelemetryState,
     geo: &GeoDataset,
@@ -3065,6 +3066,7 @@ fn draw_right_target_inspector(
     hud_h: f32,
     action: &mut HudAction,
 ) {
+    let theme = config.theme;
     let Some(sel) = telemetry.selected.clone() else {
         return;
     };
@@ -3137,18 +3139,83 @@ fn draw_right_target_inspector(
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0_f32;
-                        // Interactive real-world 3D CAD Wireframe Viewport (omitted for News so editorial leads)
-                        if let Some(ref model) = wf_model {
-                            crate::wireframe::draw_wireframe_viewport(
-                                ui,
-                                &format!("insp_{sel:?}"),
-                                model,
-                                pal,
-                                theme,
-                                telemetry.elapsed_sec,
-                                Vec2::new(324.0_f32, 218.0_f32),
-                                false,
-                            );
+                        let has_wf = wf_model.is_some();
+                        let nadir_target = crate::nadir_view::resolve_nadir_target(&sel, telemetry, geo, now);
+                        let effective_mode = if !has_wf {
+                            crate::config::InspectorViewportMode::ViewBelow
+                        } else if nadir_target.is_none() {
+                            crate::config::InspectorViewportMode::Model3D
+                        } else {
+                            config.inspector_view_mode
+                        };
+
+                        // 1) Interactive real-world 3D CAD Wireframe Viewport (preserved in Both & Model3D modes!)
+                        if matches!(
+                            effective_mode,
+                            crate::config::InspectorViewportMode::Both
+                                | crate::config::InspectorViewportMode::Model3D
+                        ) {
+                            if let Some(ref model) = wf_model {
+                                let wf_h = if effective_mode == crate::config::InspectorViewportMode::Both {
+                                    174.0_f32
+                                } else {
+                                    218.0_f32
+                                };
+                                crate::wireframe::draw_wireframe_viewport(
+                                    ui,
+                                    &format!("insp_{sel:?}"),
+                                    model,
+                                    pal,
+                                    theme,
+                                    telemetry.elapsed_sec,
+                                    Vec2::new(324.0_f32, wf_h),
+                                    false,
+                                );
+                            }
+                            if effective_mode == crate::config::InspectorViewportMode::Model3D
+                                && nadir_target.is_some()
+                            {
+                                if crate::nadir_view::draw_viewport_mode_strip(
+                                    ui,
+                                    &mut config.inspector_view_mode,
+                                    has_wf,
+                                    pal,
+                                ) {
+                                    config.save_persisted();
+                                }
+                            }
+                        }
+
+                        // 2) Live Nadir "VIEW BELOW" Optical Sensor Viewport (in addition to 3D Wireframe!)
+                        if matches!(
+                            effective_mode,
+                            crate::config::InspectorViewportMode::Both
+                                | crate::config::InspectorViewportMode::ViewBelow
+                        ) {
+                            if let Some(nt) = nadir_target {
+                                let nv_h = if effective_mode == crate::config::InspectorViewportMode::Both {
+                                    172.0_f32
+                                } else {
+                                    226.0_f32
+                                };
+                                let mut mode_changed = false;
+                                let req = crate::nadir_view::draw_nadir_viewport(
+                                    ui,
+                                    &format!("insp_nadir_{sel:?}"),
+                                    nt,
+                                    telemetry,
+                                    pal,
+                                    now,
+                                    Vec2::new(324.0_f32, nv_h),
+                                    Some(&mut config.inspector_view_mode),
+                                    has_wf,
+                                    Some(&mut mode_changed),
+                                );
+                                if mode_changed {
+                                    config.save_persisted();
+                                }
+                                action.nadir_fetch = Some(req);
+                            }
                         }
                         draw_target_details(ui, &sel, camera, telemetry, geo, pal, now, action);
                     });

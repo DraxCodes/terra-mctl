@@ -1030,6 +1030,7 @@ fn draw_flightaware_card(
 enum DossierTab {
     Overview,
     Blueprint3D,
+    ViewBelow,
     SystemsSchematic,
     LiveAndNews,
 }
@@ -1039,6 +1040,7 @@ impl DossierTab {
         match self {
             Self::Overview => "OVERVIEW",
             Self::Blueprint3D => "3D BLUEPRINT",
+            Self::ViewBelow => "VIEW BELOW",
             Self::SystemsSchematic => "SYSTEMS & SCHEMATIC",
             Self::LiveAndNews => "LIVE & NEWS",
         }
@@ -1334,7 +1336,7 @@ fn target_coords(sel: &SelectedTarget, telemetry: &TelemetryState, now: DateTime
 fn draw_engineering_dossier_body(
     ui: &mut Ui,
     sel: &SelectedTarget,
-    telemetry: &TelemetryState,
+    telemetry: &mut TelemetryState,
     geo: &GeoDataset,
     pal: &HudPalette,
     theme: StyleTheme,
@@ -1412,6 +1414,7 @@ fn draw_engineering_dossier_body(
         for t in [
             DossierTab::Overview,
             DossierTab::Blueprint3D,
+            DossierTab::ViewBelow,
             DossierTab::SystemsSchematic,
             DossierTab::LiveAndNews,
         ] {
@@ -1510,6 +1513,27 @@ fn draw_engineering_dossier_body(
                             });
                     } else {
                         ui.label(RichText::new("No 3D blueprint available for this target class.").font(FontId::monospace(10.0)).color(pal.text_dim));
+                    }
+                }
+                DossierTab::ViewBelow => {
+                    if let Some(nt) = crate::nadir_view::resolve_nadir_target(sel, telemetry, geo, now) {
+                        let vp_w = (modal_w - 24.0).max(320.0);
+                        let vp_h = (scroll_h - 46.0).clamp(280.0, 520.0);
+                        let req = crate::nadir_view::draw_nadir_viewport(
+                            ui,
+                            &format!("modal_nadir_{sel:?}"),
+                            nt,
+                            telemetry,
+                            pal,
+                            now,
+                            Vec2::new(vp_w, vp_h),
+                            None,
+                            false,
+                            None,
+                        );
+                        action.nadir_fetch = Some(req);
+                    } else {
+                        ui.label(RichText::new("Nadir optical view unavailable for this target.").font(FontId::monospace(10.0)).color(pal.text_dim));
                     }
                 }
                 DossierTab::SystemsSchematic => {

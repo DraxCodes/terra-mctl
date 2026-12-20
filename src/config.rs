@@ -647,6 +647,16 @@ impl LayerConfig {
     }
 }
 
+/// Right Target Inspector preview layout mode: show both 3D Wireframe + Live Nadir "VIEW BELOW",
+/// "VIEW BELOW" only, or 3D Wireframe only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum InspectorViewportMode {
+    #[default]
+    Both,
+    ViewBelow,
+    Model3D,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub theme: StyleTheme,
@@ -680,6 +690,9 @@ pub struct AppConfig {
     /// Whether the left layer browser is collapsed to the slim 44 pt vertical icon rail
     #[serde(default)]
     pub left_browser_collapsed: bool,
+    /// Right inspector viewport mode: Both (3D Wireframe + View Below), ViewBelow only, or Model3D only
+    #[serde(default)]
+    pub inspector_view_mode: InspectorViewportMode,
     /// Optional free OpenWeatherMap API key for global multi-zoom cloud/precip/wind/temp tiles
     #[serde(default)]
     pub openweather_api_key: Option<String>,
@@ -775,6 +788,7 @@ impl Default for AppConfig {
             quality_preset: QualityPreset::Auto,
             quality_overrides: QualityOverrides::default(),
             left_browser_collapsed: false,
+            inspector_view_mode: InspectorViewportMode::Both,
             openweather_api_key: None,
             openwaters_api_key: None,
             aisstream_api_key: None,
@@ -988,6 +1002,8 @@ struct PersistedConfig {
     quality_overrides: Option<QualityOverrides>,
     #[serde(default)]
     left_browser_collapsed: Option<bool>,
+    #[serde(default)]
+    inspector_view_mode: Option<InspectorViewportMode>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1113,6 +1129,9 @@ impl AppConfig {
         if let Some(lbc) = saved.left_browser_collapsed {
             self.left_browser_collapsed = lbc;
         }
+        if let Some(ivm) = saved.inspector_view_mode {
+            self.inspector_view_mode = ivm;
+        }
         log::info!("Loaded persisted TERRA-MCTL config from {}", path.display());
     }
 
@@ -1155,6 +1174,7 @@ impl AppConfig {
             quality_preset: Some(self.quality_preset),
             quality_overrides: Some(self.quality_overrides.clone()),
             left_browser_collapsed: Some(self.left_browser_collapsed),
+            inspector_view_mode: Some(self.inspector_view_mode),
         };
         let Ok(json) = serde_json::to_string_pretty(&payload) else {
             return;

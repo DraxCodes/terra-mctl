@@ -9,6 +9,7 @@ pub mod feeds;
 pub mod geo_data;
 pub mod geodesy;
 pub mod hud;
+pub mod nadir_view;
 pub mod quality;
 pub mod renderer;
 pub mod wallpaper;
@@ -1481,6 +1482,18 @@ impl TerraApp {
         if let Some(angle) = hud_action.set_chase_angle {
             self.camera.chase_angle = angle;
         }
+        if let Some(nreq) = hud_action.nadir_fetch {
+            feeds::satellite_tiles::request_nadir_tiles(
+                self.telemetry.clone(),
+                nreq.lat_deg,
+                nreq.lon_deg,
+                nreq.heading_deg,
+                nreq.z,
+                nreq.mode,
+                nreq.is_night_orbital,
+                self.config.relay_url.clone(),
+            );
+        }
         if let Some(proj) = hud_action.projection_changed {
             if proj == ProjectionMode::FlatMctl {
                 self.camera.exit_flight_view();
@@ -2165,6 +2178,39 @@ pub fn render_headless_screenshot(
         if let Some(nid) = headless_news_fetch {
             request_news_article_body(telemetry.clone(), nid);
             std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    }
+
+    // Pre-fetch Live Nadir "VIEW BELOW" tiles for the selected target in headless screenshots
+    if config.render_hud_in_screenshot && !config.screenshot_open_dossier && !config.screenshot_open_health {
+        let maybe_nreq = telemetry.lock().ok().and_then(|tele| {
+            let sel = tele.selected.as_ref()?;
+            let nt = nadir_view::resolve_nadir_target(sel, &tele, &geo, utc_now)?;
+            let (_, _, sun_dir) = geodesy::subsolar_point(utc_now);
+            let sub_u = geodesy::geodetic_to_world_dvec3(nt.lat_deg, nt.lon_deg, 0.0).normalize();
+            let is_night = nt.is_orbital && sub_u.dot(sun_dir) < -0.05;
+            let z = feeds::satellite_tiles::select_nadir_zoom(
+                nt.lat_deg,
+                nt.base_swath_km,
+                324.0,
+                19,
+            );
+            Some((nt, z, is_night))
+        });
+        if let Some((nt, z, is_night)) = maybe_nreq {
+            for _ in 0..8 {
+                feeds::satellite_tiles::request_nadir_tiles(
+                    telemetry.clone(),
+                    nt.lat_deg,
+                    nt.lon_deg,
+                    nt.heading_deg,
+                    z,
+                    feeds::satellite_tiles::NadirImageryMode::Auto,
+                    is_night,
+                    config.relay_url.clone(),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(240));
+            }
         }
     }
     if let Ok(tele) = telemetry.lock() {
