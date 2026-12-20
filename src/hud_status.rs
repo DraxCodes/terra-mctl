@@ -844,7 +844,7 @@ impl HealthViewData {
                 bs.cache.entries, bs.cache.stale_served
             );
             let db_str = if bs.db_status == "not_wired" || bs.db_status.is_empty() {
-                "Not connected to relay".to_string()
+                "Optional · RAM + NVMe cache active".to_string()
             } else {
                 bs.db_status.clone()
             };
@@ -881,7 +881,7 @@ impl HealthViewData {
                 hydrated_feeds >= total_feeds && total_feeds > 0,
                 "Awaiting /api/system/status".to_string(),
                 None,
-                "Not connected to relay".to_string(),
+                "Awaiting relay connection".to_string(),
             )
         };
 
