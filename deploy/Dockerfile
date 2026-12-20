@@ -1,5 +1,5 @@
 # Multi-stage build for terra-relay (TERRA-MCTL active telemetry collector & PMTiles v3 server)
-FROM rust:1.86-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 WORKDIR /build
 

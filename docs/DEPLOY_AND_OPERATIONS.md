@@ -14,7 +14,7 @@
 | **Stack Directory** | `/home/drax/terra-mctl` |
 | **Planet Vector Map** | `/home/drax/terra-mctl/tiles/planet.pmtiles` (~130.8 GiB Protomaps v4 worldwide MVT archive) |
 | **Persistent Relay Cache** | `/home/drax/terra-mctl/cache` (NVMe-backed feed + OpenFreeMap fallback tile cache) |
-| **Active Endpoint (Tailscale)** | `http://100.68.122.81:8787` (bound on Tailscale `100.68.122.81` + `127.0.0.1` only; NOT exposed publicly) |
+| **Active Endpoint (Tailscale)** | `http://100.68.122.81:8787` (bound on Tailscale `100.68.122.81` only; leaves `127.0.0.1:8787` free for other host services & NOT exposed publicly) |
 | **WireGuard IP (for `trilux`)** | `10.0.1.2` (ready for future Nginx Proxy Manager migration on `trilux`) |
 
 ### Running Containers on `antax`
@@ -56,11 +56,14 @@ Remove-Item Env:TERRA_TILE_SOURCE
 Run from `C:\Users\joelp\code\terra-mctl` in PowerShell:
 
 ```powershell
-# 1. Sync source & deploy files to antax (excludes target/, previews/, .git/)
-tar -cf - Cargo.toml Cargo.lock src deploy | ssh antax "mkdir -p ~/terra-mctl && tar -xf - -C ~/terra-mctl"
+# 1. Create a binary-safe source tarball and upload via scp (PowerShell 5.1 pipes corrupt binary streams!)
+$pkg = "$env:TEMP\terra-relay-src.tar.gz"
+tar -czf $pkg Cargo.toml Cargo.lock src deploy
+scp $pkg antax:~/terra-relay-src.tar.gz
+Remove-Item $pkg -ErrorAction SilentlyContinue
 
-# 2. Rebuild and restart terra-relay (zero-touch on tiles/cache/DB volumes)
-ssh antax "cd ~/terra-mctl/deploy && docker compose up -d --build terra-relay"
+# 2. Extract, rebuild, and restart terra-relay (zero-touch on tiles/cache/DB volumes)
+ssh antax "mkdir -p ~/terra-mctl && tar -xzf ~/terra-relay-src.tar.gz -C ~/terra-mctl && rm -f ~/terra-relay-src.tar.gz && cd ~/terra-mctl/deploy && docker compose up -d --build terra-relay"
 
 # 3. Verify health over Tailscale
 curl.exe -fsS http://100.68.122.81:8787/health
@@ -70,7 +73,7 @@ curl.exe -fsS http://100.68.122.81:8787/health
 ```powershell
 ssh antax "cd ~/terra-mctl/deploy && docker compose ps"
 ssh antax "docker logs --tail 60 terra-relay"
-ssh antax "curl -fsS http://127.0.0.1:8787/health"
+ssh antax "docker exec terra-relay curl -fsS http://127.0.0.1:8787/health"
 ```
 
 ### First-Time `.env` Provisioning on `antax`

@@ -1,0 +1,10 @@
+.git
+target
+previews
+tiles
+cache
+deploy/.env
+*.pmtiles
+*.part
+*.png
+*.jpg

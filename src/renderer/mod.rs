@@ -88,8 +88,8 @@ struct VectorMapUniforms {
     outline_col: [f32; 4],
 }
 
-const MAX_VEC_POLY_VERTS: usize = 240_000;
-const MAX_VEC_SEG_INSTS: usize = 160_000;
+const MAX_VEC_POLY_VERTS: usize = 380_000;
+const MAX_VEC_SEG_INSTS: usize = 260_000;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -161,6 +161,7 @@ pub struct PlanetRenderer {
     uploaded_weather_grid_version: u64,
     uploaded_global_radar_version: u64,
     uploaded_local_radar_version: u64,
+    draw_weather_shell: bool,
     uploaded_global_sat_version: u64,
 
     // Native GPU Vector Map (MVT / PMTiles) polygon + screen-space AA road/runway ribbon resources
@@ -1138,6 +1139,7 @@ impl PlanetRenderer {
             uploaded_weather_grid_version: 0,
             uploaded_global_radar_version: 0,
             uploaded_local_radar_version: 0,
+            draw_weather_shell: true,
             uploaded_global_sat_version: 0,
             vec_uniform_buf,
             vec_bind_group,
@@ -1496,13 +1498,19 @@ impl PlanetRenderer {
         };
         let zoom_wx = ((15_000.0_f32 / (alt_km_wx.max(200.0) as f32)).ln() / 75.0_f32.ln())
             .clamp(0.0, 1.0);
+        self.draw_weather_shell = alt_km_wx >= 9.0;
         let street_cloud_fade = ((alt_km_wx - 12.0) / 35.0).clamp(0.0, 1.0) as f32;
+        let street_radar_fade = ((alt_km_wx - 9.0) / 16.0).clamp(0.0, 1.0) as f32;
         let wx_uniforms = WeatherUniforms {
             flags: [
-                if config.layers.weather_radar { 1.0 } else { 0.0 },
+                if config.layers.weather_radar { street_radar_fade } else { 0.0 },
                 if config.layers.weather_clouds { street_cloud_fade } else { 0.0 },
                 if config.layers.weather_fog { street_cloud_fade } else { 0.0 },
-                (config.weather_heatmap as u32) as f32,
+                if alt_km_wx > 9.0 {
+                    (config.weather_heatmap as u32) as f32
+                } else {
+                    0.0
+                },
             ],
             local_bounds: telemetry.local_radar.bounds,
             meta: [
@@ -2843,10 +2851,12 @@ impl PlanetRenderer {
             }
 
             // 2b. Live Global-to-Local Atmospheric & Doppler Radar Overlay (Clouds, Fog, Radar, Heatmaps)
-            if config.layers.weather_radar
-                || config.layers.weather_clouds
-                || config.layers.weather_fog
-                || config.weather_heatmap != crate::config::WeatherHeatmapMode::Off
+            // Skip below 9.0 km altitude where the camera sits underneath the 6.7 km spherical weather shell
+            if self.draw_weather_shell
+                && (config.layers.weather_radar
+                    || config.layers.weather_clouds
+                    || config.layers.weather_fog
+                    || config.weather_heatmap != crate::config::WeatherHeatmapMode::Off)
             {
                 rpass.set_pipeline(&self.weather_pipeline);
                 rpass.set_bind_group(1, &self.weather_bind_group, &[]);

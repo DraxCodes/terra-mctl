@@ -19,8 +19,7 @@ services:
       NASA_API_KEY: "${NASA_API_KEY:-DEMO_KEY}"
       TZ: "UTC"
     ports:
-      - "127.0.0.1:8787:8787"
-      - "${TERRA_RELAY_BIND_IP:-100.68.122.81}:8787:8787"
+      - "${TERRA_RELAY_BIND_IP:-100.68.122.81}:${TERRA_RELAY_HOST_PORT:-8787}:8787"
     volumes:
       - "${TERRA_TILES_DIR:-/home/drax/terra-mctl/tiles}:/data/tiles:ro"
       - "${TERRA_CACHE_HOST_DIR:-/home/drax/terra-mctl/cache}:/data/cache"

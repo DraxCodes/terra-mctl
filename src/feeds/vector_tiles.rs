@@ -93,13 +93,14 @@ pub fn visible_vector_tiles(
             out.push((z, tx as u32, ty as u32));
         }
     }
-    // Sort center-outward so focal streets/runways appear first!
+    // Sort center-outward using aspect-normalized distance so 16:9 widescreen fills edge-to-edge!
+    let asp = aspect.clamp(0.75, 2.5);
     out.sort_by(|a, b| {
-        let da = (a.1 as f64 + 0.5 - cx).powi(2) + (a.2 as f64 + 0.5 - cy).powi(2);
-        let db = (b.1 as f64 + 0.5 - cx).powi(2) + (b.2 as f64 + 0.5 - cy).powi(2);
+        let da = ((a.1 as f64 + 0.5 - cx) / asp).powi(2) + (a.2 as f64 + 0.5 - cy).powi(2);
+        let db = ((b.1 as f64 + 0.5 - cx) / asp).powi(2) + (b.2 as f64 + 0.5 - cy).powi(2);
         da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
     });
-    out.truncate(25);
+    out.truncate(35);
     out
 }
 
@@ -197,10 +198,10 @@ pub fn compose_vector_scene(
         if let Some(tile) = cache.get(key) {
             tile_count += 1;
             zoom = tile.z;
-            if poly_verts.len() + tile.poly_verts.len() <= 240_000 {
+            if poly_verts.len() + tile.poly_verts.len() <= 380_000 {
                 poly_verts.extend_from_slice(&tile.poly_verts);
             }
-            if road_segs.len() + tile.road_segs.len() <= 160_000 {
+            if road_segs.len() + tile.road_segs.len() <= 260_000 {
                 road_segs.extend_from_slice(&tile.road_segs);
             }
             if labels.len() < 420 {
@@ -444,6 +445,70 @@ fn signed_area(ring: &[(f64, f64)]) -> f64 {
     a * 0.5
 }
 
+/// Sutherland-Hodgman clip of a polygon ring to the exact tile bounds `[0, extent] x [0, extent]`.
+/// Eliminates double-blended buffer overlap seams between adjacent MVT tiles!
+fn clip_ring_to_tile(ring: &[(f64, f64)], extent: f64) -> Vec<(f64, f64)> {
+    fn clip_edge(
+        pts: &[(f64, f64)],
+        inside: impl Fn((f64, f64)) -> bool,
+        intersect: impl Fn((f64, f64), (f64, f64)) -> (f64, f64),
+    ) -> Vec<(f64, f64)> {
+        if pts.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(pts.len() + 4);
+        let mut s = *pts.last().unwrap();
+        let mut s_in = inside(s);
+        for &e in pts {
+            let e_in = inside(e);
+            if e_in {
+                if !s_in {
+                    out.push(intersect(s, e));
+                }
+                out.push(e);
+            } else if s_in {
+                out.push(intersect(s, e));
+            }
+            s = e;
+            s_in = e_in;
+        }
+        out
+    }
+
+    let p = clip_edge(
+        ring,
+        |q| q.0 >= 0.0,
+        |a, b| {
+            let t = ((0.0 - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+            (0.0, a.1 + t * (b.1 - a.1))
+        },
+    );
+    let p = clip_edge(
+        &p,
+        |q| q.0 <= extent,
+        |a, b| {
+            let t = ((extent - a.0) / (b.0 - a.0)).clamp(0.0, 1.0);
+            (extent, a.1 + t * (b.1 - a.1))
+        },
+    );
+    let p = clip_edge(
+        &p,
+        |q| q.1 >= 0.0,
+        |a, b| {
+            let t = ((0.0 - a.1) / (b.1 - a.1)).clamp(0.0, 1.0);
+            (a.0 + t * (b.0 - a.0), 0.0)
+        },
+    );
+    clip_edge(
+        &p,
+        |q| q.1 <= extent,
+        |a, b| {
+            let t = ((extent - a.1) / (b.1 - a.1)).clamp(0.0, 1.0);
+            (a.0 + t * (b.0 - a.0), extent)
+        },
+    )
+}
+
 /// Decodes a raw or gzip-compressed Mapbox Vector Tile (`.pbf`) into GPU-ready triangles, lines & labels!
 pub fn decode_mvt_tile(z: u32, tx: u32, ty: u32, raw_bytes: &[u8]) -> Option<DecodedVectorTile> {
     let owned_uncompressed: Vec<u8>;
@@ -678,16 +743,21 @@ fn decode_mvt_layer(
                         if outer.len() < 3 {
                             return;
                         }
-                        let mut flat_xy: Vec<f64> = Vec::with_capacity(outer.len() * 2);
+                        let clipped_outer = clip_ring_to_tile(outer, extent);
+                        if clipped_outer.len() < 3 {
+                            return;
+                        }
+                        let mut flat_xy: Vec<f64> = Vec::with_capacity(clipped_outer.len() * 2);
                         let mut hole_indices: Vec<usize> = Vec::new();
-                        for &(gx, gy) in outer {
+                        for &(gx, gy) in &clipped_outer {
                             flat_xy.push(gx);
                             flat_xy.push(gy);
                         }
                         for h in holes {
-                            if h.len() >= 3 {
+                            let ch = clip_ring_to_tile(h, extent);
+                            if ch.len() >= 3 {
                                 hole_indices.push(flat_xy.len() / 2);
-                                for &(gx, gy) in h {
+                                for &(gx, gy) in &ch {
                                     flat_xy.push(gx);
                                     flat_xy.push(gy);
                                 }

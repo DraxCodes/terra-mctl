@@ -86,5 +86,5 @@ jobs:
             docker compose pull terra-relay
             docker compose up -d --no-build
             sleep 3
-            curl -fsS http://127.0.0.1:8787/health
+            docker exec terra-relay curl -fsS http://127.0.0.1:8787/health
           EOF

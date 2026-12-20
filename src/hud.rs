@@ -866,7 +866,36 @@ fn draw_screen_callouts(
                         painter.galley(rect.min + pad, gal, pal.accent_bright);
                     }
                     VectorLabelKind::Aerodrome => {
-                        draw_map_label(g, f, &lbl.text.to_ascii_uppercase(), 9.2_f32, pal.info, true);
+                        let txt = format!("✈ {}", lbl.text.to_ascii_uppercase());
+                        let gal = painter.layout_no_wrap(
+                            txt,
+                            FontId::monospace(9.0_f32),
+                            pal.info,
+                        );
+                        let pad = Vec2::new(5.5_f32, 2.0_f32);
+                        let rect = Rect::from_center_size(center, gal.size() + pad * 2.0_f32);
+                        if bounds.contains_rect(rect)
+                            && !placed_labels.iter().any(|r| r.expand(5.0_f32).intersects(rect))
+                        {
+                            placed_labels.push(rect);
+                            painter.rect_filled(
+                                rect,
+                                CornerRadius::same(2),
+                                Color32::from_rgba_unmultiplied(
+                                    pal.bg_deep.r(),
+                                    pal.bg_deep.g(),
+                                    pal.bg_deep.b(),
+                                    218,
+                                ),
+                            );
+                            painter.rect_stroke(
+                                rect,
+                                CornerRadius::same(2),
+                                Stroke::new(1.0_f32, pal.info),
+                                StrokeKind::Outside,
+                            );
+                            painter.galley(rect.min + pad, gal, pal.info);
+                        }
                     }
                     VectorLabelKind::Place => {
                         let sz = if lbl.priority <= 2 { 10.0_f32 } else { 8.8_f32 };
