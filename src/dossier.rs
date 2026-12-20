@@ -1,108 +1,170 @@
-//! Native Styled Technical Dossier & Full-Article Reader Modals + Expanded Inspector Helpers.
-//! Follows Astra 6.3's progressive disclosure design:
-//! - Inspector answers what/where/status immediately with 3D wireframe + 3-metric strip + fixed CTA.
-//! - Dossier Modal (1060x780) & Article Reader Modal (880x760) allow deep investigation without
-//!   leaving TERRA-MCTL or embedding raw 3rd-party webpages, harmonized cleanly to active `HudPalette`.
+//! Native Styled Tabbed Technical Dossier & Full-Article Reader Modals + Expanded Inspector Helpers.
+//! Features:
+//! - Tabbed Engineering Dossier (`Overview` | `3D Blueprint` | `Systems & Schematic` | `Live & News`)
+//! - Sticky header with `[FLY TO SITE]`, `[CLOSE]`, copyable coordinates & responsive single-column < 760 pt
+//! - Event-driven cache for corroborating news matching (zero per-frame keyword allocations)
+//! - Rich per-family engineering vector schematics (PWR coastal vs tower, EPR, UK AGR, BWR, CANDU, VVER,
+//!   Fast Breeder, Floating KLT-40S, Hydro, Offshore Wind HVDC, Solar PV/CSP, Datacenter, Subsea CLS)
+//! - FlightAware-style live Aviation Card with route progress bar, ETA UTC, Flight Phase badge,
+//!   altitude sparkline from `ac.trail`, full ADS-B telemetry grid & origin/destination METAR lookup!
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use egui::{
     Align, Align2, Area, Button, Color32, Context, CornerRadius, FontId, Frame, Grid, Id, Key,
     Layout, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::config::StyleTheme;
-use crate::feeds::aircraft::lookup_aircraft_spec;
+use crate::feeds::aircraft::{lookup_aircraft_spec, Aircraft};
 use crate::feeds::events::{LocationPrecision, NewsItem};
-use crate::feeds::global_intel::{PowerPlant, PowerPlantKind, RadiationSensor};
+use crate::feeds::global_intel::{
+    CoolingSystem, PowerPlant, PowerPlantKind, RadiationSensor, ReactorFamily,
+};
+use crate::feeds::weather::WeatherStation;
 use crate::feeds::{SelectedTarget, TelemetryState};
 use crate::geo_data::GeoDataset;
 use crate::hud::{HudAction, HudPalette};
 use crate::wireframe::{
-    classify_aircraft_wireframe, classify_financial_hub_wireframe, classify_power_plant_wireframe,
-    classify_satellite_wireframe, classify_ship_wireframe_detailed, draw_wireframe_viewport,
-    get_wireframe, WireframeKind, WireframeModel,
+    classify_aircraft_wireframe, classify_datacenter_wireframe, classify_financial_hub_wireframe,
+    classify_satellite_wireframe, draw_wireframe_viewport, get_power_plant_wireframe,
+    get_ship_wireframe_for_vessel, get_wireframe, WireframeKind, WireframeModel,
 };
 
-/// Real-world nuclear architecture metadata used for both the expanded inspector and the Technical Dossier.
+/// Real-world nuclear architecture metadata synced directly with `PowerPlant` IAEA PRIS fields.
 #[derive(Debug, Clone)]
 pub struct ReactorTechProfile {
     pub family: &'static str,
-    pub design_label: &'static str,
+    pub design_label: String,
     pub coolant: &'static str,
     pub moderator: &'static str,
     pub containment: &'static str,
-    pub cooling_system: &'static str,
+    pub cooling_system: String,
+    pub operator: String,
+    pub cooling_body: String,
+    pub thermal_mwt: u32,
+    pub commissioned_year: u16,
     pub thermal_efficiency: f32,
     pub schematic_kind: ReactorSchematicKind,
+    pub cooling_enum: CoolingSystem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReactorSchematicKind {
     Pwr,
+    Epr,
+    Agr,
     Bwr,
     Candu,
     Vver,
+    FastBreeder,
     FloatingBarge,
 }
 
 pub fn nuclear_reactor_tech_profile(plant: &PowerPlant) -> ReactorTechProfile {
-    match classify_power_plant_wireframe(plant) {
-        WireframeKind::NuclearBwr => ReactorTechProfile {
-            family: "BWR (Boiling Water Reactor)",
-            design_label: "Direct-Cycle Mark I/II / ABWR",
-            coolant: "Light Water (H2O, Direct Steam)",
-            moderator: "Light Water (H2O)",
-            containment: "Reinforced Concrete Box + Drywell/Wetwell Torus",
-            cooling_system: "Seawater / Once-Through Condenser + 120m Stack",
-            thermal_efficiency: 0.33,
-            schematic_kind: ReactorSchematicKind::Bwr,
+    let cooling_system = plant.cooling_system.label();
+    let (family, coolant, moderator, containment, eff, schematic_kind) =
+        match plant.reactor_family {
+            ReactorFamily::Agr => (
+                "UK AGR (Advanced Gas-Cooled)",
+                "Pressurized CO₂ Gas (4.2 MPa / 650°C)",
+                "Graphite Core Blocks",
+                "Prestressed Concrete Pressure Vessel (PCPV)",
+                0.40,
+                ReactorSchematicKind::Agr,
+            ),
+            ReactorFamily::Epr => (
+                "EPR (European Pressurized Reactor)",
+                "Pressurized Light Water (15.5 MPa / 328°C)",
+                "Light Water (H₂O)",
+                "Double-Wall Concrete + Core Catcher",
+                0.36,
+                ReactorSchematicKind::Epr,
+            ),
+            ReactorFamily::Bwr => (
+                "BWR / ABWR (Boiling Water Reactor)",
+                "Direct-Cycle Light Water (7.1 MPa / 285°C)",
+                "Light Water (H₂O)",
+                "Reinforced Concrete Monolith + Wetwell Torus",
+                0.33,
+                ReactorSchematicKind::Bwr,
+            ),
+            ReactorFamily::Candu => (
+                "CANDU (PHWR)",
+                "Pressurized Heavy Water (D₂O)",
+                "Heavy Water (D₂O) Calandria",
+                "Multi-Unit Vaults + Negative-Pressure Vacuum Bldg",
+                0.31,
+                ReactorSchematicKind::Candu,
+            ),
+            ReactorFamily::Vver => (
+                "VVER (Pressurized Water Reactor)",
+                "Pressurized Light Water (16.2 MPa / 322°C)",
+                "Light Water (H₂O)",
+                "Double-Wall Prestressed Concrete + Core Catcher",
+                0.35,
+                ReactorSchematicKind::Vver,
+            ),
+            ReactorFamily::FastBreeder => (
+                "BN Sodium-Cooled Fast Breeder",
+                "Liquid Metallic Sodium (Na, 550°C)",
+                "None (Fast Neutron Spectrum)",
+                "Stainless Vessel + Intermediate Na-Na HX",
+                0.42,
+                ReactorSchematicKind::FastBreeder,
+            ),
+            ReactorFamily::FloatingKlt40s => (
+                "KLT-40S Marine PWR",
+                "Pressurized Light Water (12.7 MPa)",
+                "Light Water (H₂O)",
+                "Steel Marine Compartment (144m Barge)",
+                0.24,
+                ReactorSchematicKind::FloatingBarge,
+            ),
+            ReactorFamily::Pwr | ReactorFamily::NonNuclear => (
+                "PWR (Pressurized Water Reactor)",
+                "Pressurized Light Water (15.5 MPa / 325°C)",
+                "Light Water (H₂O)",
+                "Prestressed Concrete Drum + Hemispherical Dome",
+                0.35,
+                ReactorSchematicKind::Pwr,
+            ),
+        };
+
+    let thermal_mwt = if plant.thermal_mwt > 0 {
+        plant.thermal_mwt
+    } else {
+        (plant.capacity_mw as f32 / eff).round() as u32
+    };
+
+    ReactorTechProfile {
+        family,
+        design_label: if plant.reactor_model.is_empty() {
+            family.to_string()
+        } else {
+            plant.reactor_model.clone()
         },
-        WireframeKind::NuclearCandu => ReactorTechProfile {
-            family: "CANDU (PHWR)",
-            design_label: "Pressurized Heavy-Water Calandria",
-            coolant: "Pressurized Heavy Water (D2O)",
-            moderator: "Heavy Water (D2O)",
-            containment: "Multi-Unit Vaults + Negative-Pressure Vacuum Building",
-            cooling_system: "Lake / Once-Through Condenser + Relief Duct",
-            thermal_efficiency: 0.31,
-            schematic_kind: ReactorSchematicKind::Candu,
+        coolant,
+        moderator,
+        containment,
+        cooling_system,
+        operator: if plant.operator.is_empty() {
+            "National Operator".to_string()
+        } else {
+            plant.operator.clone()
         },
-        WireframeKind::NuclearVver => ReactorTechProfile {
-            family: "VVER-1000 / VVER-1200 (PWR)",
-            design_label: "Horizontal Steam-Generator Double-Wall PWR",
-            coolant: "Pressurized Light Water (16.2 MPa)",
-            moderator: "Light Water (H2O)",
-            containment: "Double-Wall Prestressed Concrete + Core Catcher",
-            cooling_system: "Natural-Draft Hyperboloid Cooling Towers / Reservoir",
-            thermal_efficiency: 0.35,
-            schematic_kind: ReactorSchematicKind::Vver,
-        },
-        WireframeKind::NuclearFloatingBarge => ReactorTechProfile {
-            family: "KLT-40S Marine PWR",
-            design_label: "Twin Naval-Derived Icebreaker Reactors",
-            coolant: "Pressurized Light Water (12.7 MPa)",
-            moderator: "Light Water (H2O)",
-            containment: "Steel Marine Reactor Compartment (144m Barge)",
-            cooling_system: "Arctic Seawater Heat Exchanger + District Heat",
-            thermal_efficiency: 0.24,
-            schematic_kind: ReactorSchematicKind::FloatingBarge,
-        },
-        _ => ReactorTechProfile {
-            family: "PWR / EPR (Pressurized Water Reactor)",
-            design_label: "3/4-Loop Pressurized Primary + Steam Generators",
-            coolant: "Pressurized Light Water (15.5 MPa)",
-            moderator: "Light Water (H2O)",
-            containment: "Prestressed Concrete Cylinder + Hemispherical Dome",
-            cooling_system: "Hyperboloid Natural-Draft Towers / Coastal Seawater",
-            thermal_efficiency: 0.34,
-            schematic_kind: ReactorSchematicKind::Pwr,
-        },
+        cooling_body: plant.cooling_body.clone(),
+        thermal_mwt,
+        commissioned_year: plant.commissioned_year,
+        thermal_efficiency: eff,
+        schematic_kind,
+        cooling_enum: plant.cooling_system,
     }
 }
 
-/// Resolves the best cached high-fidelity 3D CAD wireframe for any selected target (News returns None so editorial leads).
+/// Resolves the best cached high-fidelity 3D CAD wireframe for any selected target.
 pub fn resolve_target_wireframe(
     sel: &SelectedTarget,
     telemetry: &TelemetryState,
@@ -124,28 +186,23 @@ pub fn resolve_target_wireframe(
         }
         SelectedTarget::PowerPlant(id) => {
             let p = telemetry.power_plants.iter().find(|p| &p.id == id)?;
-            Some(get_wireframe(classify_power_plant_wireframe(p)))
+            Some(get_power_plant_wireframe(p))
         }
         SelectedTarget::Ship(mmsi) => {
             let s = telemetry.ships.get(mmsi)?;
-            let type_hint = match s.ship_type {
-                80..=89 => "tanker",
-                70..=79 => "cargo container",
-                60..=69 => "passenger cruise",
-                52 | 31 | 32 => "tug",
-                36 | 37 => "yacht",
-                30 => "fishing trawler",
-                35 => "navy military",
-                _ => "vessel",
-            };
-            Some(get_wireframe(classify_ship_wireframe_detailed(
-                s.category,
-                s.ship_type,
-                type_hint,
-                &s.name,
-            )))
+            Some(get_ship_wireframe_for_vessel(s))
         }
-        SelectedTarget::Datacenter(_) => Some(get_wireframe(WireframeKind::DatacenterCampus)),
+        SelectedTarget::Datacenter(id) => {
+            if let Some(d) = telemetry.datacenters.iter().find(|d| &d.id == id) {
+                Some(get_wireframe(classify_datacenter_wireframe(
+                    &d.name,
+                    &d.operator,
+                    &d.city,
+                )))
+            } else {
+                Some(get_wireframe(WireframeKind::DatacenterCampus))
+            }
+        }
         SelectedTarget::Station(_) => Some(get_wireframe(WireframeKind::CableLandingStation)),
         SelectedTarget::WeatherStation(_) | SelectedTarget::WeatherPoint => {
             Some(get_wireframe(WireframeKind::WeatherStationAwos))
@@ -164,9 +221,8 @@ pub fn resolve_target_wireframe(
         SelectedTarget::OrbitalLaunch(_) => Some(get_wireframe(WireframeKind::SpaceLaunchRocket)),
         SelectedTarget::DsnDish(_) => Some(get_wireframe(WireframeKind::DsnRadioDish)),
         SelectedTarget::Buoy(_) => Some(get_wireframe(WireframeKind::OceanWeatherBuoy)),
-        SelectedTarget::ArgoFloat(_) | SelectedTarget::Glider(_) => {
-            Some(get_wireframe(WireframeKind::OceanArgoFloat))
-        }
+        SelectedTarget::ArgoFloat(_) => Some(get_wireframe(WireframeKind::OceanArgoFloat)),
+        SelectedTarget::Glider(_) => Some(get_wireframe(WireframeKind::OceanGlider)),
         SelectedTarget::NearEarthObject(id) => {
             let hash: u8 = id.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
             Some(get_wireframe(WireframeKind::AsteroidNeo(hash % 3)))
@@ -179,7 +235,6 @@ pub fn resolve_target_wireframe(
                 Some(get_wireframe(WireframeKind::FinancialHub))
             }
         }
-        // Editorial news leads with full headline + summary instead of a generic wireframe
         SelectedTarget::NewsItem(_) => None,
         _ => None,
     }
@@ -207,8 +262,50 @@ pub fn nearest_safecast_sensor<'a>(
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
 }
 
-/// Finds corroborating news stories across all live RSS feeds sharing >= 2 significant keywords or same city/region.
+/// Finds nearest METAR weather station by exact ICAO code first, else nearest within `max_km`.
+fn find_airport_metar<'a>(
+    icao: &str,
+    lat_lon: Option<(f64, f64)>,
+    stations: &'a [WeatherStation],
+    max_km: f64,
+) -> Option<&'a WeatherStation> {
+    if !icao.is_empty() {
+        if let Some(s) = stations.iter().find(|s| s.icao_id.eq_ignore_ascii_case(icao)) {
+            return Some(s);
+        }
+    }
+    let (lat, lon) = lat_lon?;
+    stations
+        .iter()
+        .map(|s| (s, haversine_km(lat, lon, s.lat_deg, s.lon_deg)))
+        .filter(|(_, d)| *d <= max_km)
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(s, _)| s)
+}
+
+/// Event-driven cached corroborating news finder (avoids recomputing/allocating keyword vectors every frame).
 pub fn find_corroborating_news<'a>(item: &NewsItem, all: &'a [NewsItem]) -> Vec<&'a NewsItem> {
+    struct NewsCorrobCache {
+        key: (String, usize, String),
+        ids: Vec<String>,
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, NewsCorrobCache>>> = OnceLock::new();
+    let newest_id = all.first().map(|n| n.id.as_str()).unwrap_or("");
+    let cache_key = (item.id.clone(), all.len(), newest_id.to_string());
+
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(32)));
+    if let Ok(g) = map.lock() {
+        if let Some(hit) = g.get(&item.id) {
+            if hit.key == cache_key {
+                return hit
+                    .ids
+                    .iter()
+                    .filter_map(|id| all.iter().find(|n| &n.id == id))
+                    .collect();
+            }
+        }
+    }
+
     const STOP: &[&str] = &[
         "about", "after", "against", "among", "before", "being", "between", "could", "during",
         "first", "found", "from", "have", "into", "more", "most", "over", "said", "says",
@@ -239,7 +336,33 @@ pub fn find_corroborating_news<'a>(item: &NewsItem, all: &'a [NewsItem]) -> Vec<
         })
         .collect();
     matches.sort_by(|a, b| b.0.cmp(&a.0));
-    matches.into_iter().take(5).map(|(_, n)| n).collect()
+    let out: Vec<&'a NewsItem> = matches.into_iter().take(5).map(|(_, n)| n).collect();
+
+    if let Ok(mut g) = map.lock() {
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert(
+            item.id.clone(),
+            NewsCorrobCache {
+                key: cache_key,
+                ids: out.iter().map(|n| n.id.clone()).collect(),
+            },
+        );
+    }
+    out
+}
+
+/// Finds nearby news items within `radius_km` of a site/target coordinate (for the `Live & News` tab).
+fn find_nearby_news<'a>(lat: f64, lon: f64, all: &'a [NewsItem], radius_km: f64) -> Vec<(&'a NewsItem, f64)> {
+    let mut out: Vec<(&'a NewsItem, f64)> = all
+        .iter()
+        .map(|n| (n, haversine_km(lat, lon, n.lat_deg, n.lon_deg)))
+        .filter(|(_, d)| *d <= radius_km)
+        .collect();
+    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(6);
+    out
 }
 
 /// Crisp 3-column big primary metric strip for the expanded 344 pt right-hand inspector.
@@ -275,112 +398,600 @@ pub fn draw_primary_metric_strip(
         });
 }
 
-/// Draws the vector Primary & Cooling Loop Engineering Schematic for Nuclear Reactors in the Dossier modal.
-fn draw_nuclear_schematic(ui: &mut Ui, profile: &ReactorTechProfile, pal: &HudPalette) {
-    let size = Vec2::new(ui.available_width().max(240.0), 124.0_f32);
+// ============================================================================
+// RICH VECTOR ENGINEERING SCHEMATICS (PER REACTOR FAMILY & INFRASTRUCTURE)
+// ============================================================================
+
+/// Helper: draws a clean engineering schematic block with title, spec line, and optional subline.
+fn draw_schem_box(
+    p: &egui::Painter,
+    rect: Rect,
+    title: &str,
+    sub: &str,
+    border: Color32,
+    pal: &HudPalette,
+) {
+    p.rect_filled(rect, CornerRadius::same(2), pal.bg);
+    p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.2_f32, border), StrokeKind::Inside);
+    p.text(
+        Pos2::new(rect.center().x, rect.center().y - 8.0),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::monospace(8.3_f32),
+        border,
+    );
+    p.text(
+        Pos2::new(rect.center().x, rect.center().y + 7.5),
+        Align2::CENTER_CENTER,
+        sub,
+        FontId::monospace(7.0_f32),
+        pal.text_dim,
+    );
+}
+
+/// Helper: draws a directed piping segment with an arrowhead pointing toward `b`.
+fn draw_pipe_arrow(p: &egui::Painter, a: Pos2, b: Pos2, col: Color32, width: f32) {
+    p.line_segment([a, b], Stroke::new(width, col));
+    let dir = (b - a).normalized();
+    let perp = Vec2::new(-dir.y, dir.x);
+    let mid = a + (b - a) * 0.56;
+    let tip = mid + dir * 4.5;
+    let l = mid - dir * 2.5 + perp * 3.0;
+    let r = mid - dir * 2.5 - perp * 3.0;
+    p.add(egui::Shape::convex_polygon(vec![tip, l, r], col, Stroke::NONE));
+}
+
+/// Draws a hyperboloid cooling tower mini-icon inside the schematic box.
+fn draw_mini_tower(p: &egui::Painter, r: Rect, col: Color32) {
+    let cx = r.center().x;
+    let top_y = r.top() + 8.0;
+    let bot_y = r.bottom() - 8.0;
+    let pts = [
+        Pos2::new(cx - 10.0, top_y),
+        Pos2::new(cx + 10.0, top_y),
+        Pos2::new(cx + 7.5, r.center().y - 2.0),
+        Pos2::new(cx + 15.0, bot_y),
+        Pos2::new(cx - 15.0, bot_y),
+        Pos2::new(cx - 7.5, r.center().y - 2.0),
+    ];
+    for i in 0..pts.len() {
+        p.line_segment([pts[i], pts[(i + 1) % pts.len()]], Stroke::new(1.0_f32, col));
+    }
+}
+
+/// Draws a rich, legible per-family vector engineering schematic for nuclear reactors & mega infrastructure.
+fn draw_detailed_system_schematic(
+    ui: &mut Ui,
+    sel: &SelectedTarget,
+    telemetry: &TelemetryState,
+    pal: &HudPalette,
+) {
+    let (title, footer, nodes, cooling_icon) = match sel {
+        SelectedTarget::PowerPlant(id) => {
+            let Some(plant) = telemetry.power_plants.iter().find(|p| &p.id == id) else {
+                return;
+            };
+            match plant.kind {
+                PowerPlantKind::Nuclear => {
+                    let prof = nuclear_reactor_tech_profile(plant);
+                    let sink_box = match prof.cooling_enum {
+                        CoolingSystem::OnceThroughCoastal => (
+                            "SEA CONDENSER",
+                            format!("{} · NO TOWERS", plant.cooling_body.to_ascii_uppercase()),
+                            false,
+                        ),
+                        CoolingSystem::OnceThroughRiver => (
+                            "RIVER CONDENSER",
+                            plant.cooling_body.to_ascii_uppercase(),
+                            false,
+                        ),
+                        CoolingSystem::NaturalDraftTowers(n) => (
+                            "COOLING TOWERS",
+                            format!("{n}× HYPERBOLOID"),
+                            true,
+                        ),
+                        CoolingSystem::MechanicalDraft(n) => (
+                            "FAN BANKS",
+                            format!("{n}× MECH-DRAFT"),
+                            false,
+                        ),
+                        CoolingSystem::CoolingPond => (
+                            "COOLING POND",
+                            plant.cooling_body.to_ascii_uppercase(),
+                            false,
+                        ),
+                        CoolingSystem::Unknown => ("CONDENSER", "HEAT SINK".to_string(), false),
+                    };
+                    let hdr = format!(
+                        "ENGINEERING PROCESS SCHEMATIC // {} · {}",
+                        prof.family,
+                        prof.design_label.to_ascii_uppercase()
+                    );
+                    let nodes: [(&str, String, Color32); 4] = match prof.schematic_kind {
+                        ReactorSchematicKind::Agr => [
+                            ("GRAPHITE CORE", "CO₂ · 4.2 MPa / 650°C".into(), pal.warn),
+                            ("PCPV BOILERS", "INTEGRATED HX".into(), pal.accent_bright),
+                            ("HP/LP TURBINE", "GRID GENERATOR".into(), pal.ok),
+                            (sink_box.0, sink_box.1, pal.info),
+                        ],
+                        ReactorSchematicKind::Epr => [
+                            ("EPR CORE", "DOUBLE WALL + CATCHER".into(), pal.warn),
+                            ("4× STEAM GEN", "15.5 → 7.8 MPa".into(), pal.accent_bright),
+                            ("ARABELLE TURB", "1,650 MWe CLASS".into(), pal.ok),
+                            (sink_box.0, sink_box.1, pal.info),
+                        ],
+                        ReactorSchematicKind::Bwr => [
+                            ("BWR CORE", "BOILING · 7.1 MPa / 285°C".into(), pal.warn),
+                            ("STEAM DRYER", "WETWELL TORUS".into(), pal.accent_bright),
+                            ("DIRECT TURBINE", "SINGLE LOOP".into(), pal.ok),
+                            (sink_box.0, sink_box.1, pal.info),
+                        ],
+                        ReactorSchematicKind::Candu => [
+                            ("CALANDRIA", "D₂O PRESS. TUBES".into(), pal.warn),
+                            ("STEAM GEN", "ON-POWER FUEL".into(), pal.accent_bright),
+                            ("TURBO-GEN", "VACUUM BLDG LINK".into(), pal.ok),
+                            (sink_box.0, sink_box.1, pal.info),
+                        ],
+                        ReactorSchematicKind::Vver => [
+                            ("VVER CORE", "CORE CATCHER · 16.2 MPa".into(), pal.warn),
+                            ("HORIZ SG ×4", "DOUBLE CONTAINMENT".into(), pal.accent_bright),
+                            ("TURBO-GEN", "MSR + LP STAGE".into(), pal.ok),
+                            (sink_box.0, sink_box.1, pal.info),
+                        ],
+                        ReactorSchematicKind::FastBreeder => [
+                            ("FAST CORE", "LIQUID Na · 550°C".into(), pal.warn),
+                            ("INTERM. Na HX", "ISOLATION LOOP".into(), pal.accent_bright),
+                            ("STEAM TURBINE", "SUPERHEATED H₂O".into(), pal.ok),
+                            (sink_box.0, sink_box.1, pal.info),
+                        ],
+                        ReactorSchematicKind::FloatingBarge => [
+                            ("KLT-40S ×2", "12.7 MPa MARINE PWR".into(), pal.warn),
+                            ("COMPACT SG", "STEAM SEPARATOR".into(), pal.accent_bright),
+                            ("TURBO-GEN", "70 MWe + HEAT".into(), pal.ok),
+                            (sink_box.0, sink_box.1, pal.info),
+                        ],
+                        ReactorSchematicKind::Pwr => [
+                            ("PWR CORE", "15.5 MPa / 325°C · RCP".into(), pal.warn),
+                            ("STEAM GEN", "6.9 MPa SECONDARY".into(), pal.accent_bright),
+                            ("HP/LP TURBINE", "MSR + GENERATOR".into(), pal.ok),
+                            (sink_box.0, sink_box.1, pal.info),
+                        ],
+                    };
+                    (
+                        hdr,
+                        format!(
+                            "HOT LEG / LIVE STEAM →   |   ← FEEDWATER / RETURN   |   THERMAL: ~{} MWt",
+                            prof.thermal_mwt
+                        ),
+                        nodes,
+                        sink_box.2,
+                    )
+                }
+                PowerPlantKind::Hydro => (
+                    format!("HYDROELECTRIC FLOW SCHEMATIC // {}", plant.name.to_ascii_uppercase()),
+                    format!("HEADPOND → PENSTOCK → TURBINE → TAILRACE   |   {}", plant.cooling_body),
+                    [
+                        ("RESERVOIR", "HEADPOND ELEV.".into(), pal.info),
+                        ("PENSTOCK", "INTAKE GATE".into(), pal.accent_bright),
+                        ("FRANCIS TURB", format!("{} UNITS", plant.reactors_or_units), pal.ok),
+                        ("SWITCHYARD", format!("{} MW HV", plant.capacity_mw), pal.warn),
+                    ],
+                    false,
+                ),
+                PowerPlantKind::Wind => (
+                    format!("WIND & HVDC EXPORT SCHEMATIC // {}", plant.name.to_ascii_uppercase()),
+                    format!("ARRAY AC → CONVERTER PLATFORM → SUBSEA DC   |   {}", plant.cooling_body),
+                    [
+                        ("WTG ARRAY", "11-15 MW TURBINES".into(), pal.ok),
+                        ("66kV COLLECTOR", "ARRAY CABLES".into(), pal.accent_bright),
+                        ("HVDC PLATFORM", "±320/525 kV DC".into(), pal.warn),
+                        ("ONSHORE GRID", format!("{} MW CAP", plant.capacity_mw), pal.info),
+                    ],
+                    false,
+                ),
+                PowerPlantKind::Solar => {
+                    let is_csp = plant.site_slug == "pwr_ma_noor_ouarzazate";
+                    if is_csp {
+                        (
+                            "CONCENTRATED SOLAR MOLTEN-SALT SCHEMATIC // NOOR CSP".to_string(),
+                            "HELIOSTAT FIELD → RECEIVER TOWER → 565°C SALT STORAGE → STEAM TURBINE".to_string(),
+                            [
+                                ("HELIOSTATS", "MIRROR RINGS".into(), pal.warn),
+                                ("TOWER RCVR", "MOLTEN SALT".into(), pal.err),
+                                ("SALT TANKS", "THERMAL STORE".into(), pal.accent_bright),
+                                ("STEAM GEN", format!("{} MW GRID", plant.capacity_mw), pal.ok),
+                            ],
+                            false,
+                        )
+                    } else {
+                        (
+                            format!("SOLAR PV ARCHITECTURE // {}", plant.name.to_ascii_uppercase()),
+                            "SINGLE-AXIS TRACKERS → STRING INVERTERS → HV STEP-UP TRANSFORMER".to_string(),
+                            [
+                                ("PV TRACKERS", "BIFACIAL DC".into(), pal.warn),
+                                ("INVERTERS", "DC → AC SKID".into(), pal.accent_bright),
+                                ("STEP-UP TX", "33kV → 400kV".into(), pal.info),
+                                ("GRID EXPORT", format!("{} MW PEAK", plant.capacity_mw), pal.ok),
+                            ],
+                            false,
+                        )
+                    }
+                }
+                PowerPlantKind::LngOilGas => (
+                    format!("LNG / THERMAL PROCESS SCHEMATIC // {}", plant.name.to_ascii_uppercase()),
+                    format!("FEED GAS → CRYOGENIC TRAINS → STORAGE → JETTY / CCGT   |   {}", plant.cooling_body),
+                    [
+                        ("FEED PIPELINE", "GAS TREATMENT".into(), pal.warn),
+                        ("LIQUEFACTION", "−162°C TRAINS".into(), pal.info),
+                        ("CRYO TANKS", "MEMBRANE / FULL".into(), pal.accent_bright),
+                        ("EXPORT / GRID", format!("{} MW EQ", plant.capacity_mw), pal.ok),
+                    ],
+                    false,
+                ),
+            }
+        }
+        SelectedTarget::Datacenter(_) => (
+            "DATACENTER POWER & INTERCONNECT SCHEMATIC // TIER-1".to_string(),
+            "DUAL HV UTILITY → UPS / GENSET N+1 → HALL FABRIC → HEAT REJECTION".to_string(),
+            [
+                ("HV UTILITY", "DUAL FEED + GEN".into(), pal.warn),
+                ("UPS / PDU", "N+1 REDUNDANCY".into(), pal.accent_bright),
+                ("IXP / HALL", "SPINE-LEAF FIBER".into(), pal.ok),
+                ("COOLING", "CRAH / CHILLERS".into(), pal.info),
+            ],
+            false,
+        ),
+        SelectedTarget::Station(_) => (
+            "SUBSEA FIBER CABLE LANDING SCHEMATIC // CLS".to_string(),
+            "OCEAN WET-PLANT → BEACH MANHOLE → PFE HIGH-VOLTAGE → SLTE → TERRESTRIAL IXP".to_string(),
+            [
+                ("SUBSEA CABLE", "REPEATED DWDM".into(), pal.info),
+                ("BEACH VAULT", "ARMOR TERMINATION".into(), pal.accent_bright),
+                ("PFE FEED", "HV DC REPEATER".into(), pal.warn),
+                ("SLTE / IXP", "TERRESTRIAL RING".into(), pal.ok),
+            ],
+            false,
+        ),
+        _ => return,
+    };
+
+    let size = Vec2::new(ui.available_width().max(260.0), 148.0_f32);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::same(2), pal.bg_deep);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(2),
-        Stroke::new(1.0_f32, pal.border_dim),
-        StrokeKind::Inside,
-    );
+    p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, pal.border_dim), StrokeKind::Inside);
+
+    // Subtle engineering drafting grid lines
+    let grid_col = Color32::from_rgba_unmultiplied(pal.border_dim.r(), pal.border_dim.g(), pal.border_dim.b(), 18);
+    let mut gx = rect.left() + 24.0;
+    while gx < rect.right() {
+        p.line_segment([Pos2::new(gx, rect.top() + 22.0), Pos2::new(gx, rect.bottom() - 20.0)], Stroke::new(0.5, grid_col));
+        gx += 24.0;
+    }
 
     p.text(
-        Pos2::new(rect.left() + 8.0, rect.top() + 6.0),
+        Pos2::new(rect.left() + 10.0, rect.top() + 7.0),
         Align2::LEFT_TOP,
-        format!("THERMAL CIRCUIT SCHEMATIC // {}", profile.family),
-        FontId::monospace(8.5_f32),
+        title,
+        FontId::monospace(8.4_f32),
         pal.accent_bright,
     );
 
-    let y_mid = rect.center().y + 6.0;
+    let y_mid = rect.center().y + 2.0;
     let w = rect.width();
-    let x0 = rect.left() + w * 0.14;
-    let x1 = rect.left() + w * 0.40;
-    let x2 = rect.left() + w * 0.66;
-    let x3 = rect.left() + w * 0.88;
+    let box_w = (w * 0.20).clamp(72.0, 148.0);
+    let box_h = 58.0_f32;
+    let xs = [
+        rect.left() + w * 0.135,
+        rect.left() + w * 0.378,
+        rect.left() + w * 0.622,
+        rect.left() + w * 0.865,
+    ];
 
-    let box_sz = Vec2::new((w * 0.19).clamp(62.0, 96.0), 48.0);
-    let labels = match profile.schematic_kind {
-        ReactorSchematicKind::Bwr => [
-            ("BWR CORE", "DIRECT STEAM"),
-            ("DRYWELL", "STEAM LINE"),
-            ("TURBINE", "GENERATOR"),
-            ("CONDENSER", "SEAWATER"),
-        ],
-        ReactorSchematicKind::Candu => [
-            ("CALANDRIA", "D2O CORE"),
-            ("STEAM GEN", "D2O -> H2O"),
-            ("TURBINE", "GENERATOR"),
-            ("VACUUM BLDG", "LAKE SINK"),
-        ],
-        ReactorSchematicKind::Vver => [
-            ("VVER CORE", "16.2 MPa"),
-            ("HORIZ SG", "4× LOOPS"),
-            ("TURBINE", "GENERATOR"),
-            ("TWIN TOWERS", "HYPERBOLOID"),
-        ],
-        ReactorSchematicKind::FloatingBarge => [
-            ("KLT-40S ×2", "MARINE PWR"),
-            ("STEAM GEN", "COMPACT"),
-            ("TURBO-GEN", "70 MWe"),
-            ("ARCTIC SEA", "HEAT EXCH"),
-        ],
-        ReactorSchematicKind::Pwr => [
-            ("PWR CORE", "15.5 MPa"),
-            ("STEAM GEN", "PRI -> SEC"),
-            ("TURBINE", "GENERATOR"),
-            ("COOL TOWER", "CONDENSER"),
-        ],
-    };
+    // Primary containment boundary bracket for nuclear plants
+    if matches!(sel, SelectedTarget::PowerPlant(id) if telemetry.power_plants.iter().any(|pl| &pl.id == id && pl.kind == PowerPlantKind::Nuclear)) {
+        let cont_rect = Rect::from_min_max(
+            Pos2::new(xs[0] - box_w * 0.56, y_mid - box_h * 0.68),
+            Pos2::new(xs[1] + box_w * 0.56, y_mid + box_h * 0.68),
+        );
+        p.rect_stroke(
+            cont_rect,
+            CornerRadius::same(3),
+            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(pal.warn.r(), pal.warn.g(), pal.warn.b(), 120)),
+            StrokeKind::Inside,
+        );
+        p.text(
+            Pos2::new(cont_rect.left() + 4.0, cont_rect.top() - 9.0),
+            Align2::LEFT_TOP,
+            "PRIMARY CONTAINMENT BOUNDARY",
+            FontId::monospace(6.8_f32),
+            pal.warn,
+        );
+    }
 
-    let xs = [x0, x1, x2, x3];
-    let cols = [pal.warn, pal.accent_bright, pal.ok, pal.info];
     for i in 0..4 {
-        let r = Rect::from_center_size(Pos2::new(xs[i], y_mid), box_sz);
-        p.rect_filled(r, CornerRadius::same(2), pal.bg);
-        p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.1_f32, cols[i]), StrokeKind::Inside);
-        p.text(
-            Pos2::new(r.center().x, r.center().y - 7.0),
-            Align2::CENTER_CENTER,
-            labels[i].0,
-            FontId::monospace(8.2_f32),
-            cols[i],
-        );
-        p.text(
-            Pos2::new(r.center().x, r.center().y + 8.0),
-            Align2::CENTER_CENTER,
-            labels[i].1,
-            FontId::monospace(7.2_f32),
-            pal.text_dim,
-        );
+        let br = Rect::from_center_size(Pos2::new(xs[i], y_mid), Vec2::new(box_w, box_h));
+        if i == 3 && cooling_icon {
+            p.rect_filled(br, CornerRadius::same(2), pal.bg);
+            p.rect_stroke(br, CornerRadius::same(2), Stroke::new(1.2_f32, nodes[i].2), StrokeKind::Inside);
+            draw_mini_tower(&p, br, Color32::from_rgba_unmultiplied(nodes[i].2.r(), nodes[i].2.g(), nodes[i].2.b(), 90));
+            p.text(Pos2::new(br.center().x, br.center().y - 8.0), Align2::CENTER_CENTER, nodes[i].0, FontId::monospace(8.2_f32), nodes[i].2);
+            p.text(Pos2::new(br.center().x, br.center().y + 8.0), Align2::CENTER_CENTER, &nodes[i].1, FontId::monospace(7.0_f32), pal.text_dim);
+        } else {
+            draw_schem_box(&p, br, nodes[i].0, &nodes[i].1, nodes[i].2, pal);
+        }
         if i < 3 {
-            let a = Pos2::new(xs[i] + box_sz.x * 0.5, y_mid - 6.0);
-            let b = Pos2::new(xs[i + 1] - box_sz.x * 0.5, y_mid - 6.0);
-            p.line_segment([a, b], Stroke::new(1.4_f32, pal.warn));
-            let c = Pos2::new(xs[i + 1] - box_sz.x * 0.5, y_mid + 8.0);
-            let d = Pos2::new(xs[i] + box_sz.x * 0.5, y_mid + 8.0);
-            p.line_segment([c, d], Stroke::new(1.1_f32, pal.info));
+            let a_hot = Pos2::new(xs[i] + box_w * 0.5, y_mid - 10.0);
+            let b_hot = Pos2::new(xs[i + 1] - box_w * 0.5, y_mid - 10.0);
+            draw_pipe_arrow(&p, a_hot, b_hot, pal.warn, 1.5_f32);
+            let a_ret = Pos2::new(xs[i + 1] - box_w * 0.5, y_mid + 12.0);
+            let b_ret = Pos2::new(xs[i] + box_w * 0.5, y_mid + 12.0);
+            draw_pipe_arrow(&p, a_ret, b_ret, pal.info, 1.2_f32);
         }
     }
+
     p.text(
-        Pos2::new(rect.left() + 8.0, rect.bottom() - 6.0),
+        Pos2::new(rect.left() + 10.0, rect.bottom() - 6.0),
         Align2::LEFT_BOTTOM,
-        "HOT LEG / STEAM ->   |   <- RETURN CONDENSATE / FEEDWATER",
+        footer,
         FontId::monospace(7.4_f32),
         pal.text_dim,
     );
 }
 
 // ============================================================================
-// NATIVE STYLED POP-UP MODAL (FULL ARTICLE READER & ENGINEERING DOSSIER)
+// FLIGHTAWARE-STYLE LIVE AVIATION CARD
 // ============================================================================
 
+fn compute_flight_phase(ac: &Aircraft) -> (&'static str, &'static str) {
+    if ac.on_ground {
+        ("ON GROUND", "TAXI / GATE")
+    } else if ac.alt_m < 1100.0 && ac.vertical_rate_mps < -1.2 {
+        ("APPROACH", "FINAL / LANDING")
+    } else if ac.vertical_rate_mps > 1.8 {
+        ("CLIMB", "ASCENDING")
+    } else if ac.vertical_rate_mps < -1.8 {
+        ("DESCENT", "DESCENDING")
+    } else {
+        ("CRUISE", "EN ROUTE")
+    }
+}
+
+fn draw_flightaware_card(
+    ui: &mut Ui,
+    ac: &Aircraft,
+    telemetry: &TelemetryState,
+    pal: &HudPalette,
+    now: DateTime<Utc>,
+) {
+    let enrich = telemetry.aircraft_enrichment.get(&ac.icao24);
+    let (lat, lon, alt_m) = ac.current_position(now);
+    let (phase_lbl, _phase_sub) = compute_flight_phase(ac);
+    let phase_col = match phase_lbl {
+        "ON GROUND" => pal.text_dim,
+        "APPROACH" => pal.warn,
+        "CLIMB" => pal.info,
+        "DESCENT" => pal.accent_bright,
+        _ => pal.ok,
+    };
+
+    Frame::new()
+        .fill(pal.bg_deep)
+        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 7.0_f32;
+
+            // Header + Flight Phase badge
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("FLIGHT TRACKER // LIVE PROGRESS")
+                        .font(FontId::monospace(9.8_f32))
+                        .color(pal.accent_bright)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(phase_col.r(), phase_col.g(), phase_col.b(), 32))
+                        .stroke(Stroke::new(1.0_f32, phase_col))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(phase_lbl)
+                                    .font(FontId::monospace(8.5_f32))
+                                    .color(phase_col)
+                                    .strong(),
+                            );
+                        });
+                });
+            });
+
+            // Visual ORIGIN [ICAO] ━━━━✈━━━━━━ DEST [ICAO] progress bar
+            let orig_icao = enrich.map(|e| e.origin_icao.as_str()).filter(|s| !s.is_empty()).unwrap_or("ORIG");
+            let dest_icao = enrich.map(|e| e.dest_icao.as_str()).filter(|s| !s.is_empty()).unwrap_or("DEST");
+            let orig_ll = enrich.and_then(|e| e.origin_lat_lon);
+            let dest_ll = enrich.and_then(|e| e.dest_lat_lon);
+
+            let (frac, elapsed_km, rem_km, eta_str) = match (orig_ll, dest_ll) {
+                (Some((olat, olon)), Some((dlat, dlon))) => {
+                    let total = haversine_km(olat, olon, dlat, dlon).max(1.0);
+                    let elapsed = haversine_km(olat, olon, lat, lon);
+                    let rem = haversine_km(lat, lon, dlat, dlon);
+                    let f = (elapsed / total).clamp(0.0, 1.0);
+                    let eta = if ac.velocity_mps > 30.0 && !ac.on_ground {
+                        let secs = (rem * 1000.0 / ac.velocity_mps).clamp(0.0, 86400.0) as i64;
+                        (now + Duration::seconds(secs)).format("%H:%M UTC").to_string()
+                    } else {
+                        "--:-- UTC".to_string()
+                    };
+                    (f, Some(elapsed), Some(rem), eta)
+                }
+                _ => (0.5, None, None, "--:-- UTC".to_string()),
+            };
+
+            let bar_sz = Vec2::new(ui.available_width().max(240.0), 34.0);
+            let (brect, _) = ui.allocate_exact_size(bar_sz, Sense::hover());
+            let bp = ui.painter_at(brect);
+            bp.text(Pos2::new(brect.left(), brect.center().y - 6.0), Align2::LEFT_CENTER, orig_icao, FontId::monospace(12.0_f32), pal.text);
+            bp.text(Pos2::new(brect.right(), brect.center().y - 6.0), Align2::RIGHT_CENTER, dest_icao, FontId::monospace(12.0_f32), pal.accent_bright);
+            let lx0 = brect.left() + 56.0;
+            let lx1 = brect.right() - 56.0;
+            let ly = brect.center().y - 6.0;
+            bp.line_segment([Pos2::new(lx0, ly), Pos2::new(lx1, ly)], Stroke::new(2.0, pal.border_dim));
+            let px = lx0 + (lx1 - lx0) * frac as f32;
+            bp.line_segment([Pos2::new(lx0, ly), Pos2::new(px, ly)], Stroke::new(2.4, pal.ok));
+            bp.text(Pos2::new(px, ly - 1.0), Align2::CENTER_CENTER, "✈", FontId::proportional(13.0_f32), pal.accent_bright);
+
+            let sub_line = match (elapsed_km, rem_km) {
+                (Some(ek), Some(rk)) => format!(
+                    "{:.0}% COMPLETE  ·  {:.0} NM ({:.0} km) FLOWN  ·  {:.0} NM ({:.0} km) REM  ·  ETA {}",
+                    frac * 100.0,
+                    ek * 0.539_957,
+                    ek,
+                    rk * 0.539_957,
+                    rk,
+                    eta_str
+                ),
+                _ => "ROUTE TELEMETRY PENDING — DISPLAYING LIVE ADS-B KINEMATICS".to_string(),
+            };
+            bp.text(Pos2::new(brect.center().x, brect.bottom() - 4.0), Align2::CENTER_BOTTOM, sub_line, FontId::monospace(8.0_f32), pal.text_dim);
+
+            // Live Altitude Sparkline from `ac.trail`
+            if ac.trail.len() >= 2 {
+                let sp_sz = Vec2::new(ui.available_width().max(240.0), 54.0);
+                let (srect, _) = ui.allocate_exact_size(sp_sz, Sense::hover());
+                let sp = ui.painter_at(srect);
+                sp.rect_filled(srect, CornerRadius::same(2), pal.bg);
+                sp.rect_stroke(srect, CornerRadius::same(2), Stroke::new(0.8, pal.border_dim), StrokeKind::Inside);
+
+                let mut mn_ft = f32::INFINITY;
+                let mut mx_ft = f32::NEG_INFINITY;
+                for &(_, _, a_m) in &ac.trail {
+                    let ft = (a_m * 3.280_84) as f32;
+                    mn_ft = mn_ft.min(ft);
+                    mx_ft = mx_ft.max(ft);
+                }
+                let span = (mx_ft - mn_ft).max(400.0);
+                let pad_x = 8.0_f32;
+                let pad_y = 11.0_f32;
+                let inner_w = (srect.width() - pad_x * 2.0).max(10.0);
+                let inner_h = (srect.height() - pad_y * 2.0).max(10.0);
+                let n = ac.trail.len();
+                let pts: Vec<Pos2> = ac
+                    .trail
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(_, _, a_m))| {
+                        let ft = (a_m * 3.280_84) as f32;
+                        let tx = i as f32 / (n - 1) as f32;
+                        let ty = ((ft - mn_ft) / span).clamp(0.0, 1.0);
+                        Pos2::new(
+                            srect.left() + pad_x + tx * inner_w,
+                            srect.bottom() - pad_y - ty * inner_h,
+                        )
+                    })
+                    .collect();
+                for w in pts.windows(2) {
+                    sp.line_segment([w[0], w[1]], Stroke::new(1.5, pal.info));
+                }
+                sp.text(
+                    Pos2::new(srect.left() + 6.0, srect.top() + 3.0),
+                    Align2::LEFT_TOP,
+                    format!("ALTITUDE PROFILE ({} PTS)  MAX {:.0} ft", n, mx_ft),
+                    FontId::monospace(7.2_f32),
+                    pal.info,
+                );
+                sp.text(
+                    Pos2::new(srect.right() - 6.0, srect.bottom() - 3.0),
+                    Align2::RIGHT_BOTTOM,
+                    format!("MIN {:.0} ft  ·  NOW {:.0} ft", mn_ft, alt_m * 3.280_84),
+                    FontId::monospace(7.2_f32),
+                    pal.text_dim,
+                );
+            }
+
+            // Full ADS-B Telemetry Grid
+            Grid::new("flightaware_adsb_grid")
+                .num_columns(4)
+                .spacing(Vec2::new(14.0, 4.0))
+                .striped(true)
+                .show(ui, |ui| {
+                    let hdg_txt = ac.true_heading_deg.map(|h| format!("{h:03.0}°")).unwrap_or_else(|| "--".into());
+                    let mcp_alt = ac.nav_altitude_m.map(|m| format!("{:.0} ft", m * 3.280_84)).unwrap_or_else(|| "--".into());
+                    let mcp_hdg = ac.nav_heading_deg.map(|h| format!("{h:03.0}°")).unwrap_or_else(|| "--".into());
+                    let tier_lbl = match ac.source_tier {
+                        4 => "T4 ADS-B",
+                        3 => "T3 ADS-R",
+                        2 => "T2 MLAT",
+                        _ => "T1 OTHER",
+                    };
+                    let cells = [
+                        ("ALT", if ac.on_ground { "GND".into() } else { format!("{:.0} ft", alt_m * 3.280_84) }),
+                        ("GS", format!("{:.0} kt", ac.velocity_mps / 0.514_444)),
+                        ("VR", format!("{:+.0} fpm", ac.vertical_rate_mps * 196.85)),
+                        ("TRACK", format!("{:03.0}°", ac.heading_deg)),
+                        ("HDG TRUE", hdg_txt),
+                        ("ROLL", format!("{:+.1}°", ac.roll_deg)),
+                        ("TURN RATE", format!("{:+.2}°/s", ac.track_rate_dps)),
+                        ("MCP ALT", mcp_alt),
+                        ("MCP HDG", mcp_hdg),
+                        ("NACp", format!("{}", ac.nac_p)),
+                        ("SOURCE", format!("{} ({})", tier_lbl, ac.source)),
+                        ("SQUAWK", if ac.squawk.is_empty() { "----".into() } else { ac.squawk.clone() }),
+                    ];
+                    for chunk in cells.chunks(4) {
+                        for (k, v) in chunk {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(*k).font(FontId::monospace(7.2_f32)).color(pal.text_dim));
+                                ui.label(RichText::new(v).font(FontId::monospace(9.4_f32)).color(pal.text).strong());
+                            });
+                        }
+                        ui.end_row();
+                    }
+                });
+
+            // Origin & Destination METAR lookup
+            let orig_wx = find_airport_metar(orig_icao, orig_ll, &telemetry.weather_stations, 120.0);
+            let dest_wx = find_airport_metar(dest_icao, dest_ll, &telemetry.weather_stations, 120.0);
+            if orig_wx.is_some() || dest_wx.is_some() {
+                ui.separator();
+                if let Some(m) = orig_wx {
+                    dossier_kv(ui, &format!("ORIG METAR ({})", m.icao_id), &m.raw_metar, pal.ok, pal);
+                }
+                if let Some(m) = dest_wx {
+                    dossier_kv(ui, &format!("DEST METAR ({})", m.icao_id), &m.raw_metar, pal.info, pal);
+                }
+            }
+        });
+}
+
+// ============================================================================
+// NATIVE STYLED POP-UP MODAL (FULL ARTICLE READER & TABBED ENGINEERING DOSSIER)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DossierTab {
+    Overview,
+    Blueprint3D,
+    SystemsSchematic,
+    LiveAndNews,
+}
+
+impl DossierTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "OVERVIEW",
+            Self::Blueprint3D => "3D BLUEPRINT",
+            Self::SystemsSchematic => "SYSTEMS & SCHEMATIC",
+            Self::LiveAndNews => "LIVE & NEWS",
+        }
+    }
+}
+
 /// Renders the full native themed Dossier or Article Reader modal when `telemetry.dossier_open` is true.
-/// Returns `true` if the modal is open (so caller can suppress background globe pan/zoom).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_dossier_modal(
     ctx: &Context,
@@ -406,7 +1017,6 @@ pub fn draw_dossier_modal(
         return false;
     }
 
-    // Full-screen translucent tactical backdrop that intercepts clicks outside the modal
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(hud_w, hud_h));
     Area::new(Id::new("terra_dossier_backdrop"))
         .fixed_pos(Pos2::ZERO)
@@ -428,12 +1038,12 @@ pub fn draw_dossier_modal(
     let modal_w = if is_article {
         (hud_w * 0.88).clamp(480.0, 880.0)
     } else {
-        (hud_w * 0.90).clamp(540.0, 1060.0)
+        (hud_w * 0.90).clamp(500.0, 1080.0)
     };
     let modal_h = if is_article {
         (hud_h * 0.88).clamp(420.0, 760.0)
     } else {
-        (hud_h * 0.88).clamp(440.0, 780.0)
+        (hud_h * 0.88).clamp(440.0, 790.0)
     };
 
     let mut close_now = false;
@@ -510,7 +1120,6 @@ fn draw_article_reader_body(
         return;
     };
 
-    // Modal header bar
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("INTELLIGENCE // FULL ARTICLE READER")
@@ -540,7 +1149,6 @@ fn draw_article_reader_body(
         .id_salt("terra_article_reader_scroll")
         .max_height(scroll_h)
         .show(ui, |ui| {
-            // Centered 640pt readable editorial column (per Astra 6.3 spec)
             let avail_w = ui.available_width();
             let col_w = avail_w.min(680.0_f32);
             let side_pad = ((avail_w - col_w) * 0.5).max(4.0);
@@ -550,73 +1158,36 @@ fn draw_article_reader_body(
                     ui.set_width(col_w);
                     ui.spacing_mut().item_spacing.y = 8.0_f32;
 
-                    // Category · Source · UTC Timestamp · Location Precision strip
                     ui.horizontal_wrapped(|ui| {
-                        let cat_txt = if item.is_military_related {
-                            "MILITARY & DEFENSE"
-                        } else {
-                            "WORLD INTELLIGENCE"
-                        };
+                        let cat_txt = if item.is_military_related { "MILITARY & DEFENSE" } else { "WORLD INTELLIGENCE" };
                         let cat_col = if item.is_military_related { pal.err } else { pal.warn };
-                        ui.label(
-                            RichText::new(cat_txt)
-                                .font(FontId::monospace(9.5_f32))
-                                .color(cat_col)
-                                .strong(),
-                        );
+                        ui.label(RichText::new(cat_txt).font(FontId::monospace(9.5_f32)).color(cat_col).strong());
                         ui.label(RichText::new("·").color(pal.text_dim));
-                        ui.label(
-                            RichText::new(&item.source)
-                                .font(FontId::monospace(10.0_f32))
-                                .color(pal.info)
-                                .strong(),
-                        );
+                        ui.label(RichText::new(&item.source).font(FontId::monospace(10.0_f32)).color(pal.info).strong());
                         ui.label(RichText::new("·").color(pal.text_dim));
-                        ui.label(
-                            RichText::new(item.time_utc.format("%Y-%m-%d %H:%M UTC").to_string())
-                                .font(FontId::monospace(9.5_f32))
-                                .color(pal.text_dim),
-                        );
+                        ui.label(RichText::new(item.time_utc.format("%Y-%m-%d %H:%M UTC").to_string()).font(FontId::monospace(9.5_f32)).color(pal.text_dim));
                         ui.label(RichText::new("·").color(pal.text_dim));
                         let prec_col = match item.location_precision {
                             LocationPrecision::Street | LocationPrecision::Landmark => pal.ok,
                             LocationPrecision::City => pal.info,
                             _ => pal.text_dim,
                         };
-                        ui.label(
-                            RichText::new(item.location_precision.label())
-                                .font(FontId::monospace(9.0_f32))
-                                .color(prec_col)
-                                .strong(),
-                        );
+                        ui.label(RichText::new(item.location_precision.label()).font(FontId::monospace(9.0_f32)).color(prec_col).strong());
                     });
 
-                    // Full unwrapped 22pt proportional headline
-                    ui.label(
-                        RichText::new(&item.title)
-                            .font(FontId::proportional(22.0_f32))
-                            .color(pal.accent_bright)
-                            .strong(),
-                    );
+                    ui.label(RichText::new(&item.title).font(FontId::proportional(22.0_f32)).color(pal.accent_bright).strong());
 
-                    // Resolved location / exact street address bar
                     let loc_line = match &item.street_address {
-                        Some(addr) => format!(
-                            "PINNED LOCATION: {}  ({:.5}°, {:.5}°)",
-                            addr, item.lat_deg, item.lon_deg
-                        ),
-                        None => format!(
-                            "REGION: {}  ({:.4}°, {:.4}°)",
-                            item.region_label, item.lat_deg, item.lon_deg
-                        ),
+                        Some(addr) => format!("PINNED LOCATION: {}  ({:.5}°, {:.5}°)", addr, item.lat_deg, item.lon_deg),
+                        None => format!("REGION: {}  ({:.4}°, {:.4}°)", item.region_label, item.lat_deg, item.lon_deg),
                     };
-                    ui.label(
-                        RichText::new(loc_line)
-                            .font(FontId::monospace(9.5_f32))
-                            .color(pal.text),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&loc_line).font(FontId::monospace(9.5_f32)).color(pal.text));
+                        if ui.small_button("COPY").on_hover_text("Copy coordinates").clicked() {
+                            ui.ctx().copy_text(format!("{:.5}, {:.5}", item.lat_deg, item.lon_deg));
+                        }
+                    });
 
-                    // Multi-source corroboration bar (switch between sources natively inside modal!)
                     if !corroborating.is_empty() {
                         Frame::new()
                             .fill(pal.bg_deep)
@@ -626,32 +1197,12 @@ fn draw_article_reader_body(
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "CORROBORATING COVERAGE ({} SOURCES):",
-                                            corroborating.len() + 1
-                                        ))
-                                        .font(FontId::monospace(8.8_f32))
-                                        .color(pal.accent_bright)
-                                        .strong(),
-                                    );
+                                    ui.label(RichText::new(format!("CORROBORATING COVERAGE ({} SOURCES):", corroborating.len() + 1)).font(FontId::monospace(8.8_f32)).color(pal.accent_bright).strong());
                                     for other in &corroborating {
-                                        let chip = Button::new(
-                                            RichText::new(format!(
-                                                "{} · {}",
-                                                other.source,
-                                                other.time_utc.format("%H:%M")
-                                            ))
-                                            .font(FontId::monospace(8.5_f32))
-                                            .color(pal.info),
-                                        )
-                                        .fill(pal.bg)
-                                        .stroke(Stroke::new(1.0_f32, pal.border_dim));
-                                        if ui
-                                            .add(chip)
-                                            .on_hover_text(&other.title)
-                                            .clicked()
-                                        {
+                                        let chip = Button::new(RichText::new(format!("{} · {}", other.source, other.time_utc.format("%H:%M"))).font(FontId::monospace(8.5_f32)).color(pal.info))
+                                            .fill(pal.bg)
+                                            .stroke(Stroke::new(1.0_f32, pal.border_dim));
+                                        if ui.add(chip).on_hover_text(&other.title).clicked() {
                                             *switch_news_id = Some(other.id.clone());
                                         }
                                     }
@@ -661,20 +1212,10 @@ fn draw_article_reader_body(
 
                     ui.separator();
 
-                    // Native formatted article content (Full Parsed Article vs labeled Source Summary)
                     if let Some(body) = &item.article_body {
-                        ui.label(
-                            RichText::new("FULL PARSED EDITORIAL TEXT (NATIVE READER)")
-                                .font(FontId::monospace(8.5_f32))
-                                .color(pal.ok)
-                                .strong(),
-                        );
+                        ui.label(RichText::new("FULL PARSED EDITORIAL TEXT (NATIVE READER)").font(FontId::monospace(8.5_f32)).color(pal.ok).strong());
                         for para in body.split("\n\n") {
-                            ui.label(
-                                RichText::new(para)
-                                    .font(FontId::proportional(15.5_f32))
-                                    .color(pal.text),
-                            );
+                            ui.label(RichText::new(para).font(FontId::proportional(15.5_f32)).color(pal.text));
                             ui.add_space(4.0_f32);
                         }
                     } else {
@@ -683,18 +1224,9 @@ fn draw_article_reader_body(
                         } else {
                             "WIRE DISPATCH SUMMARY (FULL EDITORIAL TEXT NOT EMBEDDED)"
                         };
-                        ui.label(
-                            RichText::new(status_hdr)
-                                .font(FontId::monospace(8.8_f32))
-                                .color(pal.info)
-                                .strong(),
-                        );
+                        ui.label(RichText::new(status_hdr).font(FontId::monospace(8.8_f32)).color(pal.info).strong());
                         if !item.summary.is_empty() {
-                            ui.label(
-                                RichText::new(&item.summary)
-                                    .font(FontId::proportional(16.0_f32))
-                                    .color(pal.text),
-                            );
+                            ui.label(RichText::new(&item.summary).font(FontId::proportional(16.0_f32)).color(pal.text));
                         }
                     }
                 });
@@ -702,26 +1234,18 @@ fn draw_article_reader_body(
         });
 
     ui.separator();
-    // Footer actions: PIN EXACT STREET + OPEN ORIGINAL
     ui.horizontal(|ui| {
         let pin_lbl = match item.location_precision {
-            LocationPrecision::Street | LocationPrecision::Landmark => {
-                "FLY TO EVENT LOCATION (1.8 km)"
-            }
+            LocationPrecision::Street | LocationPrecision::Landmark => "FLY TO EVENT LOCATION (1.8 km)",
             LocationPrecision::City => "FLY TO CITY & LOAD STREET MAP",
             _ => "FLY TO EVENT REGION",
         };
         if ui
             .add(
-                Button::new(
-                    RichText::new(pin_lbl)
-                        .font(FontId::monospace(9.5_f32))
-                        .color(pal.accent_bright)
-                        .strong(),
-                )
-                .fill(pal.bg_active)
-                .stroke(Stroke::new(1.0_f32, pal.accent))
-                .min_size(Vec2::new(0.0, 26.0)),
+                Button::new(RichText::new(pin_lbl).font(FontId::monospace(9.5_f32)).color(pal.accent_bright).strong())
+                    .fill(pal.bg_active)
+                    .stroke(Stroke::new(1.0_f32, pal.accent))
+                    .min_size(Vec2::new(0.0, 26.0)),
             )
             .clicked()
         {
@@ -731,15 +1255,25 @@ fn draw_article_reader_body(
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !item.url.is_empty() && (item.url.starts_with("https://") || item.url.starts_with("http://")) {
-                ui.hyperlink_to(
-                    RichText::new("OPEN ORIGINAL SOURCE ↗")
-                        .font(FontId::monospace(9.5_f32))
-                        .color(pal.info),
-                    &item.url,
-                );
+                ui.hyperlink_to(RichText::new("OPEN ORIGINAL SOURCE ↗").font(FontId::monospace(9.5_f32)).color(pal.info), &item.url);
             }
         });
     });
+}
+
+fn target_coords(sel: &SelectedTarget, telemetry: &TelemetryState, now: DateTime<Utc>) -> Option<(f64, f64)> {
+    match sel {
+        SelectedTarget::PowerPlant(id) => telemetry.power_plants.iter().find(|p| &p.id == id).map(|p| (p.lat_deg, p.lon_deg)),
+        SelectedTarget::Aircraft(icao) => telemetry.aircraft.iter().find(|a| &a.icao24 == icao).map(|a| {
+            let (lat, lon, _) = a.current_position(now);
+            (lat, lon)
+        }),
+        SelectedTarget::Ship(mmsi) => telemetry.ships.get(mmsi).map(|s| (s.lat_deg, s.lon_deg)),
+        SelectedTarget::Datacenter(id) => telemetry.datacenters.iter().find(|d| &d.id == id).map(|d| (d.lat_deg, d.lon_deg)),
+        SelectedTarget::WeatherStation(id) => telemetry.weather_stations.iter().find(|s| &s.icao_id == id).map(|s| (s.lat_deg, s.lon_deg)),
+        SelectedTarget::FinancialHub(id) => telemetry.financial_hubs.iter().find(|h| &h.id == id).map(|h| (h.lat_deg, h.lon_deg)),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -757,8 +1291,9 @@ fn draw_engineering_dossier_body(
     action: &mut HudAction,
 ) {
     let (category, title, status_txt, status_col) = dossier_header_info(sel, telemetry, now, pal);
+    let coords = target_coords(sel, telemetry, now);
 
-    // Header
+    // Sticky Header
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!("ENGINEERING DOSSIER // {category}"))
@@ -786,33 +1321,67 @@ fn draw_engineering_dossier_body(
             }
             if ui
                 .add(
-                    Button::new(
-                        RichText::new("[FLY TO SITE]")
-                            .font(FontId::monospace(9.5_f32))
-                            .color(pal.accent_bright)
-                            .strong(),
-                    )
-                    .fill(pal.bg_active)
-                    .stroke(Stroke::new(1.0_f32, pal.accent)),
+                    Button::new(RichText::new("[FLY TO SITE]").font(FontId::monospace(9.5_f32)).color(pal.accent_bright).strong())
+                        .fill(pal.bg_active)
+                        .stroke(Stroke::new(1.0_f32, pal.accent)),
                 )
                 .clicked()
             {
                 action.fly_to = Some(sel.clone());
                 *close_now = true;
             }
+            if let Some((lat, lon)) = coords {
+                let coord_txt = format!("{lat:.4}, {lon:.4}");
+                if ui
+                    .add(
+                        Button::new(RichText::new("COPY COORDS").font(FontId::monospace(8.5_f32)).color(pal.info))
+                            .fill(pal.bg_deep)
+                            .stroke(Stroke::new(1.0_f32, pal.border_dim)),
+                    )
+                    .on_hover_text(format!("Copy {coord_txt}"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(coord_txt);
+                }
+            }
         });
     });
 
-    ui.label(
-        RichText::new(title)
-            .font(FontId::proportional(19.0_f32))
-            .color(pal.text)
-            .strong(),
-    );
+    ui.label(RichText::new(title).font(FontId::proportional(19.0_f32)).color(pal.text).strong());
+
+    // Tab Selector Bar
+    let tab_id = Id::new("terra_dossier_active_tab");
+    let mut tab = ui.ctx().data_mut(|d| d.get_temp::<DossierTab>(tab_id).unwrap_or(DossierTab::Overview));
+    ui.add_space(4.0_f32);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0_f32;
+        for t in [
+            DossierTab::Overview,
+            DossierTab::Blueprint3D,
+            DossierTab::SystemsSchematic,
+            DossierTab::LiveAndNews,
+        ] {
+            let active = tab == t;
+            let btn = Button::new(
+                RichText::new(t.label())
+                    .font(FontId::monospace(9.0_f32))
+                    .color(if active { pal.accent_bright } else { pal.text_dim })
+                    .strong(),
+            )
+            .fill(if active { pal.bg_active } else { pal.bg_deep })
+            .stroke(Stroke::new(if active { 1.3 } else { 0.8 }, if active { pal.accent } else { pal.border_dim }))
+            .corner_radius(CornerRadius::same(2));
+            if ui.add(btn).clicked() {
+                tab = t;
+            }
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(tab_id, tab));
     ui.separator();
 
-    let scroll_h = (modal_h - 95.0_f32).max(220.0_f32);
+    let scroll_h = (modal_h - 134.0_f32).max(200.0_f32);
     let wf_model = resolve_target_wireframe(sel, telemetry);
+    let single_col = modal_w < 760.0;
 
     ScrollArea::vertical()
         .id_salt("terra_eng_dossier_scroll")
@@ -820,35 +1389,131 @@ fn draw_engineering_dossier_body(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0_f32;
 
-            // Upper 56/44 Two-Column Technical Split: Large Interactive 3D CAD Wireframe + Key Specifications
-            let left_w = (modal_w * 0.56).clamp(340.0, 610.0);
-            let right_w = (modal_w - left_w - 22.0).max(220.0);
-            ui.horizontal_top(|ui| {
-                if let Some(model) = &wf_model {
-                    ui.vertical(|ui| {
-                        ui.set_width(left_w);
-                        draw_wireframe_viewport(
-                            ui,
-                            &format!("modal_{sel:?}"),
-                            model,
-                            pal,
-                            theme,
-                            telemetry.elapsed_sec,
-                            Vec2::new(left_w, 365.0_f32),
-                            true,
-                        );
-                    });
-                    ui.add_space(10.0_f32);
+            match tab {
+                DossierTab::Overview => {
+                    if single_col {
+                        if let Some(model) = &wf_model {
+                            draw_wireframe_viewport(
+                                ui, &format!("modal_{sel:?}"), model, pal, theme,
+                                telemetry.elapsed_sec, Vec2::new(modal_w - 28.0, 290.0), true,
+                            );
+                        }
+                        draw_dossier_specs_column(ui, sel, telemetry, geo, pal, now);
+                    } else {
+                        let left_w = (modal_w * 0.56).clamp(340.0, 620.0);
+                        let right_w = (modal_w - left_w - 28.0).max(220.0);
+                        ui.horizontal_top(|ui| {
+                            if let Some(model) = &wf_model {
+                                ui.vertical(|ui| {
+                                    ui.set_width(left_w);
+                                    draw_wireframe_viewport(
+                                        ui, &format!("modal_{sel:?}"), model, pal, theme,
+                                        telemetry.elapsed_sec, Vec2::new(left_w, 350.0), true,
+                                    );
+                                });
+                                ui.add_space(10.0_f32);
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_width(if wf_model.is_some() { right_w } else { modal_w - 16.0 });
+                                draw_dossier_specs_column(ui, sel, telemetry, geo, pal, now);
+                            });
+                        });
+                    }
+                    if let SelectedTarget::Aircraft(icao) = sel {
+                        if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == icao) {
+                            draw_flightaware_card(ui, ac, telemetry, pal, now);
+                        }
+                    } else {
+                        draw_dossier_lower_panels(ui, sel, telemetry, geo, pal, now);
+                    }
                 }
-
-                ui.vertical(|ui| {
-                    ui.set_width(if wf_model.is_some() { right_w } else { modal_w - 8.0 });
-                    draw_dossier_specs_column(ui, sel, telemetry, geo, pal, now);
-                });
-            });
-
-            // Lower target-specific deep engineering breakdown (Nuclear Units + Schematic + Radiation, etc.)
-            draw_dossier_lower_panels(ui, sel, telemetry, geo, pal, now);
+                DossierTab::Blueprint3D => {
+                    if let Some(model) = &wf_model {
+                        let vp_w = (modal_w - 24.0).max(320.0);
+                        let vp_h = (scroll_h - 86.0).clamp(260.0, 520.0);
+                        draw_wireframe_viewport(
+                            ui, &format!("modal_full_{sel:?}"), model, pal, theme,
+                            telemetry.elapsed_sec, Vec2::new(vp_w, vp_h), true,
+                        );
+                        Frame::new()
+                            .fill(pal.bg_deep)
+                            .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("PROVENANCE: {}", model.provenance_label)).font(FontId::monospace(9.0_f32)).color(pal.accent_bright).strong());
+                                    ui.label(RichText::new("·").color(pal.text_dim));
+                                    ui.label(RichText::new(&model.subtitle).font(FontId::monospace(9.0_f32)).color(pal.text));
+                                    if let Some(geo_m) = &model.surface_geo {
+                                        ui.label(RichText::new("·").color(pal.text_dim));
+                                        ui.label(RichText::new(format!("{} TRIS · {} EDGES · {:.0}m SPAN", geo_m.triangles.len(), geo_m.edges.len(), geo_m.scale_meters)).font(FontId::monospace(8.8_f32)).color(pal.info));
+                                        ui.label(RichText::new("·").color(pal.text_dim));
+                                        ui.label(RichText::new(geo_m.provenance.reference_note()).font(FontId::monospace(8.4_f32)).color(pal.text_dim));
+                                    }
+                                });
+                            });
+                    } else {
+                        ui.label(RichText::new("No 3D blueprint available for this target class.").font(FontId::monospace(10.0)).color(pal.text_dim));
+                    }
+                }
+                DossierTab::SystemsSchematic => {
+                    draw_detailed_system_schematic(ui, sel, telemetry, pal);
+                    draw_dossier_lower_panels(ui, sel, telemetry, geo, pal, now);
+                    if let SelectedTarget::Aircraft(icao) = sel {
+                        if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == icao) {
+                            draw_flightaware_card(ui, ac, telemetry, pal, now);
+                        }
+                    }
+                }
+                DossierTab::LiveAndNews => {
+                    if let SelectedTarget::Aircraft(icao) = sel {
+                        if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == icao) {
+                            draw_flightaware_card(ui, ac, telemetry, pal, now);
+                        }
+                    }
+                    if let Some((lat, lon)) = coords {
+                        Frame::new()
+                            .fill(pal.bg_deep)
+                            .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new("NEARBY LIVE INTELLIGENCE & NEWS (< 800 km)").font(FontId::monospace(9.6_f32)).color(pal.accent_bright).strong());
+                                let nearby = find_nearby_news(lat, lon, &telemetry.news_items, 800.0);
+                                if nearby.is_empty() {
+                                    ui.label(RichText::new("No live wire dispatches within 800 km of this site.").font(FontId::monospace(9.2_f32)).color(pal.text_dim));
+                                } else {
+                                    for (item, dist) in nearby {
+                                        ui.separator();
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(format!("{:.0} km · {}", dist, item.source)).font(FontId::monospace(8.5_f32)).color(pal.info).strong());
+                                            ui.label(RichText::new(item.time_utc.format("%Y-%m-%d %H:%M UTC").to_string()).font(FontId::monospace(8.2_f32)).color(pal.text_dim));
+                                        });
+                                        ui.label(RichText::new(&item.title).font(FontId::proportional(13.0_f32)).color(pal.text));
+                                    }
+                                }
+                            });
+                    }
+                    if let SelectedTarget::PowerPlant(id) = sel {
+                        if let Some(p) = telemetry.power_plants.iter().find(|p| &p.id == id) {
+                            if let Some((sen, dist_km)) = nearest_safecast_sensor(p.lat_deg, p.lon_deg, &telemetry.radiation_sensors) {
+                                Frame::new()
+                                    .fill(pal.bg_deep)
+                                    .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                                    .corner_radius(CornerRadius::same(2))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        dossier_kv(ui, "NEAREST SAFECAST MONITOR", &format!("{:.3} µSv/h ({:.0} km · {})", sen.usv_h, dist_km, sen.location_name), if sen.usv_h >= 0.35 { pal.warn } else { pal.ok }, pal);
+                                    });
+                            }
+                        }
+                    }
+                }
+            }
         });
 }
 
@@ -934,18 +1599,12 @@ fn dossier_header_info(
 
 fn dossier_kv(ui: &mut Ui, k: &str, v: &str, col: Color32, pal: &HudPalette) {
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(k)
-                .font(FontId::monospace(9.8_f32))
-                .color(pal.text_dim),
-        );
+        ui.label(RichText::new(k).font(FontId::monospace(9.4_f32)).color(pal.text_dim));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(v)
-                    .font(FontId::monospace(10.2_f32))
-                    .color(col)
-                    .strong(),
-            );
+            let resp = ui.label(RichText::new(v).font(FontId::monospace(9.8_f32)).color(col).strong());
+            if resp.on_hover_text("Click to copy value").interact(Sense::click()).clicked() {
+                ui.ctx().copy_text(v.to_string());
+            }
         });
     });
 }
@@ -966,27 +1625,29 @@ fn draw_dossier_specs_column(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 5.0_f32;
-            ui.label(
-                RichText::new("TECHNICAL SPECIFICATIONS")
-                    .font(FontId::monospace(10.0_f32))
-                    .color(pal.accent_bright)
-                    .strong(),
-            );
+            ui.label(RichText::new("TECHNICAL SPECIFICATIONS").font(FontId::monospace(10.0_f32)).color(pal.accent_bright).strong());
             ui.separator();
             match sel {
                 SelectedTarget::PowerPlant(id) => {
                     if let Some(p) = telemetry.power_plants.iter().find(|p| &p.id == id) {
                         dossier_kv(ui, "NAMEPLATE CAPACITY", &format!("{} MWe ({:.2} GW)", p.capacity_mw, p.capacity_mw as f32 / 1000.0), pal.ok, pal);
+                        dossier_kv(ui, "SITE SLUG / ID", p.site_slug, pal.text_dim, pal);
                         dossier_kv(ui, "REACTORS / UNITS", &format!("{}", p.reactors_or_units), pal.accent_bright, pal);
-                        dossier_kv(ui, "COUNTRY", &p.country, pal.text, pal);
-                        dossier_kv(ui, "STATUS", &p.status, pal.warn, pal);
+                        dossier_kv(ui, "OPERATOR", if p.operator.is_empty() { "--" } else { &p.operator }, pal.info, pal);
+                        if p.commissioned_year > 0 {
+                            dossier_kv(ui, "COMMISSIONED", &format!("{}", p.commissioned_year), pal.text, pal);
+                        }
                         if p.kind == PowerPlantKind::Nuclear {
                             let prof = nuclear_reactor_tech_profile(p);
-                            let thermal_mw = (p.capacity_mw as f32 / prof.thermal_efficiency).round() as u32;
-                            dossier_kv(ui, "TECHNOLOGY", prof.family, pal.info, pal);
-                            dossier_kv(ui, "EST. THERMAL OUTPUT", &format!("~{} MWt", thermal_mw), pal.warn, pal);
+                            dossier_kv(ui, "REACTOR MODEL", &prof.design_label, pal.accent_bright, pal);
+                            dossier_kv(ui, "THERMAL OUTPUT", &format!("{} MWt", prof.thermal_mwt), pal.warn, pal);
+                            dossier_kv(ui, "COOLING SYSTEM", &prof.cooling_system, pal.info, pal);
+                            dossier_kv(ui, "COOLING WATER BODY", &prof.cooling_body, pal.text, pal);
                             dossier_kv(ui, "PRIMARY COOLANT", prof.coolant, pal.text, pal);
                             dossier_kv(ui, "CONTAINMENT", prof.containment, pal.text_dim, pal);
+                        } else {
+                            dossier_kv(ui, "TECHNOLOGY", &p.reactor_model, pal.info, pal);
+                            dossier_kv(ui, "WATER / SITE CONTEXT", &p.cooling_body, pal.text, pal);
                         }
                         if let Some(ren) = p.live_renewable_pct {
                             dossier_kv(ui, "REGIONAL GRID RENEW %", &format!("{ren:.1}% (Energy-Charts)"), pal.ok, pal);
@@ -1002,21 +1663,16 @@ fn draw_dossier_specs_column(
                         dossier_kv(ui, "AIRFRAME", spec.map(|s| s.model).or_else(|| enrich.map(|e| e.model.as_str()).filter(|s| !s.is_empty())).unwrap_or(&ac.aircraft_type), pal.accent_bright, pal);
                         dossier_kv(ui, "OPERATOR", enrich.map(|e| e.owner_operator.as_str()).filter(|s| !s.is_empty()).unwrap_or(&ac.origin_country), pal.info, pal);
                         dossier_kv(ui, "REGISTRATION", if !ac.registration.is_empty() { &ac.registration } else { enrich.map(|e| e.registration.as_str()).unwrap_or("--") }, pal.text, pal);
-                        let alt_label = if ac.on_ground {
-                            "ON GROUND".to_string()
-                        } else {
-                            format!("{:.0} ft ({:.0} m)", alt_m * 3.280_84, alt_m)
-                        };
+                        dossier_kv(ui, "ICAO TYPE", &ac.aircraft_type, pal.text, pal);
+                        let alt_label = if ac.on_ground { "ON GROUND".to_string() } else { format!("{:.0} ft ({:.0} m)", alt_m * 3.280_84, alt_m) };
                         dossier_kv(ui, "ALTITUDE", &alt_label, pal.ok, pal);
                         dossier_kv(ui, "GROUND SPEED", &format!("{:.0} kt ({:.0} km/h)", ac.velocity_mps / 0.514_444, ac.velocity_mps * 3.6), pal.text, pal);
-                        dossier_kv(ui, "TRACK / V-RATE", &format!("{:03.0}°  |  {:+.0} fpm", ac.heading_deg, ac.vertical_rate_mps * 196.85), pal.text, pal);
                         if let Some(s) = spec {
                             dossier_kv(ui, "CLASS / CAPACITY", &format!("{} · {}", s.role, s.pax_estimate), pal.text_dim, pal);
                         }
                         if let Some(e) = enrich.filter(|e| !e.route_str.is_empty()) {
                             dossier_kv(ui, "ROUTE", &e.route_str, pal.warn, pal);
                         }
-                        dossier_kv(ui, "SQUAWK / SOURCE", &format!("{} · {}", if ac.squawk.is_empty() { "----" } else { &ac.squawk }, ac.source), pal.text_dim, pal);
                         dossier_kv(ui, "POSITION", &format!("{:.4}°, {:.4}°", lat, lon), pal.text_dim, pal);
                     }
                 }
@@ -1028,7 +1684,6 @@ fn draw_dossier_specs_column(
                         dossier_kv(ui, "INTERNET EXCHANGES", &format!("{}", d.ix_count), pal.info, pal);
                         dossier_kv(ui, "CARRIERS", &format!("{}", d.carrier_count), pal.warn, pal);
                         dossier_kv(ui, "COORDINATES", &format!("{:.4}°, {:.4}°", d.lat_deg, d.lon_deg), pal.text_dim, pal);
-                        dossier_kv(ui, "PROVENANCE", "PeeringDB Open API v2", pal.text_dim, pal);
                     }
                 }
                 SelectedTarget::WeatherStation(id) => {
@@ -1040,7 +1695,6 @@ fn draw_dossier_specs_column(
                         dossier_kv(ui, "WIND", &format!("{}° @ {} kt", s.wind_dir_deg.map(|d| format!("{d:03.0}")).unwrap_or_else(|| "VRB".into()), s.wind_speed_kt.map(|w| format!("{w:.0}")).unwrap_or_else(|| "--".into())), pal.text, pal);
                         dossier_kv(ui, "PRESSURE (QNH)", &s.pressure_hpa.map(|p| format!("{p:.1} hPa")).unwrap_or_else(|| "--".into()), pal.text, pal);
                         dossier_kv(ui, "VISIBILITY", &s.visibility_km.map(|v| format!("{v:.1} km")).unwrap_or_else(|| "--".into()), pal.text, pal);
-                        dossier_kv(ui, "OBSERVED", &s.obs_utc.format("%Y-%m-%d %H:%M UTC").to_string(), pal.text_dim, pal);
                     }
                 }
                 SelectedTarget::Ship(mmsi) => {
@@ -1048,6 +1702,9 @@ fn draw_dossier_specs_column(
                         dossier_kv(ui, "VESSEL NAME", &s.name, pal.accent_bright, pal);
                         dossier_kv(ui, "MMSI / CALLSIGN", &format!("{} / {}", s.mmsi, s.callsign), pal.text, pal);
                         dossier_kv(ui, "TYPE / CLASS", &format!("AIS Code {} ({:?})", s.ship_type, s.category), pal.info, pal);
+                        if let (Some(l), Some(b)) = (s.length_m, s.beam_m) {
+                            dossier_kv(ui, "DIMENSIONS (AIS)", &format!("{}m × {}m", l, b), pal.ok, pal);
+                        }
                         dossier_kv(ui, "SOG / COG", &format!("{:.1} kt  |  {:03.0}°", s.sog_knots, s.cog_deg), pal.ok, pal);
                         if !s.destination.is_empty() {
                             dossier_kv(ui, "DESTINATION", &s.destination, pal.warn, pal);
@@ -1089,9 +1746,8 @@ fn draw_dossier_lower_panels(
                 let prof = nuclear_reactor_tech_profile(p);
                 let units = p.reactors_or_units.max(1);
                 let per_unit_mwe = p.capacity_mw / units as u32;
-                let per_unit_mwt = (per_unit_mwe as f32 / prof.thermal_efficiency).round() as u32;
+                let per_unit_mwt = prof.thermal_mwt / units as u32;
 
-                // Unit-by-unit reactor breakdown table
                 Frame::new()
                     .fill(pal.bg_deep)
                     .stroke(Stroke::new(1.0_f32, pal.border_dim))
@@ -1111,13 +1767,13 @@ fn draw_dossier_lower_panels(
                             .spacing(Vec2::new(18.0, 4.0))
                             .striped(true)
                             .show(ui, |ui| {
-                                for h in ["UNIT", "REACTOR DESIGN", "NET MWe", "EST. MWt", "STATUS"] {
+                                for h in ["UNIT", "REACTOR MODEL", "NET MWe", "THERMAL MWt", "STATUS"] {
                                     ui.label(RichText::new(h).font(FontId::monospace(8.8_f32)).color(pal.text_dim).strong());
                                 }
                                 ui.end_row();
                                 for u in 1..=units.min(8) {
                                     ui.label(RichText::new(format!("{} #{}", p.name.split_whitespace().next().unwrap_or("UNIT"), u)).font(FontId::monospace(9.5_f32)).color(pal.text));
-                                    ui.label(RichText::new(prof.family).font(FontId::monospace(9.2_f32)).color(pal.info));
+                                    ui.label(RichText::new(&prof.design_label).font(FontId::monospace(9.0_f32)).color(pal.info));
                                     ui.label(RichText::new(format!("~{} MWe", per_unit_mwe)).font(FontId::monospace(9.5_f32)).color(pal.ok));
                                     ui.label(RichText::new(format!("~{} MWt", per_unit_mwt)).font(FontId::monospace(9.5_f32)).color(pal.warn));
                                     ui.label(RichText::new(&p.status).font(FontId::monospace(9.2_f32)).color(pal.accent_bright));
@@ -1126,39 +1782,9 @@ fn draw_dossier_lower_panels(
                             });
                     });
 
-                // Thermal circuit vector schematic + Independent Regional Safecast Radiation Context
-                draw_nuclear_schematic(ui, &prof, pal);
-
-                Frame::new()
-                    .fill(pal.bg_deep)
-                    .stroke(Stroke::new(1.0_f32, pal.border_dim))
-                    .corner_radius(CornerRadius::same(2))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("INDEPENDENT ENVIRONMENTAL & REGIONAL GRID TELEMETRY")
-                                .font(FontId::monospace(9.8_f32))
-                                .color(pal.accent_bright)
-                                .strong(),
-                        );
-                        if let Some((sen, dist_km)) = nearest_safecast_sensor(p.lat_deg, p.lon_deg, &telemetry.radiation_sensors) {
-                            let dose_col = if sen.usv_h >= 0.35 { pal.warn } else { pal.ok };
-                            dossier_kv(
-                                ui,
-                                "NEAREST SAFECAST MONITOR (INDEPENDENT)",
-                                &format!("{:.3} µSv/h ({:.0} km away · {})", sen.usv_h, dist_km, sen.location_name),
-                                dose_col,
-                                pal,
-                            );
-                        } else {
-                            dossier_kv(ui, "SAFECAST REGIONAL RADIATION", "No live sensor in current window", pal.text_dim, pal);
-                        }
-                        if let Some(ren) = p.live_renewable_pct {
-                            dossier_kv(ui, "NATIONAL GRID RENEWABLE SHARE", &format!("{ren:.1}% (Energy-Charts Live — regional grid mix, not site output)"), pal.ok, pal);
-                        }
-                        dossier_kv(ui, "COOLING ARCHITECTURE", prof.cooling_system, pal.text, pal);
-                    });
+                draw_detailed_system_schematic(ui, sel, telemetry, pal);
+            } else {
+                draw_detailed_system_schematic(ui, sel, telemetry, pal);
             }
         }
         SelectedTarget::WeatherStation(id) => {
@@ -1170,23 +1796,14 @@ fn draw_dossier_lower_panels(
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("RAW AVIATION METAR DISPATCH")
-                                .font(FontId::monospace(9.5_f32))
-                                .color(pal.accent_bright)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(&s.raw_metar)
-                                .font(FontId::monospace(10.5_f32))
-                                .color(pal.ok),
-                        );
+                        ui.label(RichText::new("RAW AVIATION METAR DISPATCH").font(FontId::monospace(9.5_f32)).color(pal.accent_bright).strong());
+                        ui.label(RichText::new(&s.raw_metar).font(FontId::monospace(10.5_f32)).color(pal.ok));
                     });
             }
         }
         SelectedTarget::Datacenter(id) => {
+            draw_detailed_system_schematic(ui, sel, telemetry, pal);
             if let Some(d) = telemetry.datacenters.iter().find(|d| &d.id == id) {
-                // Show nearest submarine cable landing stations within 400 km!
                 let mut nearby: Vec<(&str, f64)> = geo
                     .landing_stations
                     .iter()
@@ -1201,12 +1818,7 @@ fn draw_dossier_lower_panels(
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("NEARBY SUBSEA FIBER LANDING CORRIDORS (< 450 km)")
-                                .font(FontId::monospace(9.5_f32))
-                                .color(pal.accent_bright)
-                                .strong(),
-                        );
+                        ui.label(RichText::new("NEARBY SUBSEA FIBER LANDING CORRIDORS (< 450 km)").font(FontId::monospace(9.5_f32)).color(pal.accent_bright).strong());
                         if nearby.is_empty() {
                             ui.label(RichText::new("Inland peering hub — terrestrial long-haul fiber backhaul.").font(FontId::monospace(9.5_f32)).color(pal.text_dim));
                         } else {
@@ -1217,6 +1829,28 @@ fn draw_dossier_lower_panels(
                     });
             }
         }
+        SelectedTarget::Station(_) => {
+            draw_detailed_system_schematic(ui, sel, telemetry, pal);
+        }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feeds::global_intel::load_global_power_plants;
+
+    #[test]
+    fn sizewell_b_dossier_profile_matches_real_world_pris_metadata() {
+        let plants = load_global_power_plants();
+        let sz = plants.iter().find(|p| p.id == "npp_uk_sizewell_b").expect("Sizewell B present");
+        let prof = nuclear_reactor_tech_profile(sz);
+        assert_eq!(prof.design_label, "Westinghouse 4-Loop PWR (SNUPPS)");
+        assert!(prof.cooling_system.contains("No Cooling Towers"));
+        assert_eq!(prof.operator, "EDF Energy");
+        assert_eq!(prof.thermal_mwt, 3425);
+        assert_eq!(prof.commissioned_year, 1995);
+        assert_eq!(prof.cooling_body, "North Sea");
     }
 }
