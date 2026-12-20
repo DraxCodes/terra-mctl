@@ -1817,7 +1817,7 @@ impl TerraApp {
             request_news_article_body(self.telemetry.clone(), news_id);
         }
         if hud_action.fetch_history {
-            crate::feeds::request_history_series(self.telemetry.clone());
+            crate::feeds::request_history_series(self.telemetry.clone(), self.config.relay_url.clone());
         }
     }
 }
@@ -3299,18 +3299,14 @@ pub fn render_headless_video(
                     camera.update(dt_target as f32, true, 5.0);
                     let show_health = t >= 4.0 && t < 8.2;
                     let show_hist = t >= 8.6;
+                    if frame_i == (5.5 * fps as f32) as u32 {
+                        crate::feeds::request_history_series(telemetry.clone(), config.relay_url.clone());
+                    }
                     egui_ctx.data_mut(|d| {
                         d.insert_temp(egui::Id::new("terra_health_drawer_open"), show_health);
                     });
                     if let Ok(mut tele) = telemetry.lock() {
-                        let was_open = tele.wave2.history.open;
                         tele.wave2.history.open = show_hist;
-                        if show_hist && !was_open {
-                            tele.wave2.history.dirty = true;
-                        }
-                    }
-                    if show_hist && frame_i == (8.6 * fps as f32) as u32 {
-                        crate::feeds::request_history_series(telemetry.clone());
                     }
                 }
                 _ => {

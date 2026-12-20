@@ -33,17 +33,19 @@ pub fn draw_history_drawer(
         return false;
     }
 
-    let modal_w = (hud_w * 0.78).clamp(560.0, 980.0);
-    let modal_h = (hud_h * 0.74).clamp(420.0, 680.0);
-    let mut trigger_fetch = false;
+    let modal_w = (hud_w * 0.80).clamp(560.0, 960.0).min(hud_w - 32.0);
+    let modal_h = (hud_h * 0.74).clamp(400.0, 640.0).min(hud_h - 48.0);
+    let mut trigger_fetch = telemetry.wave2.history.dirty && !telemetry.wave2.history.loading;
     let mut close_now = false;
 
+    let origin = Pos2::new((hud_w - modal_w) * 0.5, (hud_h - modal_h) * 0.5);
     let resp = Area::new(Id::new("terra_history_analytics_drawer"))
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_pos(origin)
+        .constrain(true)
         .order(Order::Foreground)
         .interactable(true)
         .show(ctx, |ui| {
-            let opaque_bg = Color32::from_rgba_unmultiplied(pal.bg.r(), pal.bg.g(), pal.bg.b(), 250);
+            let opaque_bg = Color32::from_rgba_unmultiplied(pal.bg.r(), pal.bg.g(), pal.bg.b(), 252);
             Frame::new()
                 .fill(opaque_bg)
                 .stroke(Stroke::new(1.5_f32, pal.accent))
@@ -56,9 +58,11 @@ pub fn draw_history_drawer(
                 .corner_radius(CornerRadius::same(2))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.set_width(modal_w);
-                    ui.set_min_height(modal_h);
-                    ui.set_max_height(modal_h);
+                    let inner_w = (modal_w - 28.0).max(480.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.set_min_height(modal_h - 20.0);
+                    ui.set_max_height(modal_h - 20.0);
 
                     // Header bar
                     ui.horizontal(|ui| {
@@ -209,8 +213,10 @@ pub fn draw_history_drawer(
 
                     ui.add_space(6.0);
 
-                    // Split layout: left key list (220px), right interactive chart
-                    let body_h = (modal_h - 125.0).max(240.0);
+                    // Split layout: left key list (215px), right interactive chart
+                    let body_h = (modal_h - 155.0).max(210.0);
+                    let left_w = 215.0_f32;
+                    let chart_w = ((modal_w - 28.0) - left_w - 38.0).max(260.0);
                     ui.horizontal(|ui| {
                         // Left metric series selector
                         Frame::new()
@@ -219,7 +225,8 @@ pub fn draw_history_drawer(
                             .corner_radius(CornerRadius::same(2))
                             .inner_margin(Margin::same(6))
                             .show(ui, |ui| {
-                                ui.set_width(220.0);
+                                ui.set_min_width(left_w);
+                                ui.set_max_width(left_w);
                                 ui.set_min_height(body_h);
                                 ui.set_max_height(body_h);
                                 ui.label(
@@ -261,17 +268,17 @@ pub fn draw_history_drawer(
                                 });
                             });
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
 
                         // Right interactive chart canvas
-                        let chart_w = (modal_w - 260.0).max(300.0);
                         Frame::new()
                             .fill(pal.bg_deep)
                             .stroke(Stroke::new(1.0_f32, pal.border_dim))
                             .corner_radius(CornerRadius::same(2))
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
-                                ui.set_width(chart_w);
+                                ui.set_min_width(chart_w);
+                                ui.set_max_width(chart_w);
                                 ui.set_min_height(body_h);
                                 ui.set_max_height(body_h);
 

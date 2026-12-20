@@ -9296,10 +9296,13 @@ pub fn request_news_street_geocode(state: SharedTelemetry, news_id: String) {
 
 /// Fetches TimescaleDB recorded keys + selected series from `terra-relay` `/api/history/*`
 /// to power the `[F9]` Historical Analytics & Graphs drawer on both Desktop & WASM.
-pub fn request_history_series(state: SharedTelemetry) {
+pub fn request_history_series(state: SharedTelemetry, relay_override: Option<String>) {
     let (relay_base, selected_key, range_hours) = {
         let Ok(mut g) = state.lock() else { return };
-        let Some(rb) = g.active_relay_url.clone() else {
+        let Some(rb) = relay_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| g.active_relay_url.clone())
+        else {
             g.wave2.history.dirty = false;
             g.wave2.history.last_error = Some("No terra-relay URL configured".into());
             return;
