@@ -1821,14 +1821,15 @@ impl PlanetRenderer {
         } else if config.layers.street_detail && telemetry.vector_scene.valid {
             if is_flight_view {
                 if is_hybrid {
-                    0.82
+                    // Restrained road overlay over real satellite terrain in Cockpit/Chase views
+                    0.38
                 } else {
-                    1.0
+                    0.82
                 }
             } else {
                 let base = ((1_420.0 - eff_alt_vec) / 460.0).clamp(0.0, 1.0) as f32;
                 if is_hybrid {
-                    base * 0.85
+                    base * 0.56
                 } else {
                     base
                 }
@@ -1836,96 +1837,104 @@ impl PlanetRenderer {
         } else {
             0.0
         };
-        // Smooth altitude-adaptive line width: crisp fine motorways at 750 km regional view (0.58x),
-        // rich detailed streets & buildings at 2-30 km metro zoom (0.95-1.40x).
-        let px_scale = ((20.0 / eff_alt_vec.max(1.8)).powf(0.24)).clamp(0.56, 1.42) as f32;
+        // Smooth altitude-adaptive line width: refined strokes at regional zoom, detailed at metro zoom.
+        let px_scale = ((16.0 / eff_alt_vec.max(1.8)).powf(0.22)).clamp(0.48, 1.24) as f32;
+        // Fade minor streets & building outlines smoothly above 45 km so regional maps never turn noisy!
+        let minor_zoom_fade = ((65.0 - eff_alt_vec) / 48.0).clamp(0.20, 1.0) as f32;
+        let outline_zoom_fade = ((38.0 - eff_alt_vec) / 28.0).clamp(0.14, 1.0) as f32;
+        // Calibrated LINEAR HDR cartographic palettes (strictly below the Y > 0.58 bloom threshold so
+        // roads & street grids are refined, hierarchical, and NEVER blinding white!).
         let mut vec_uniforms = match config.theme {
             crate::config::StyleTheme::MctlGreen => VectorMapUniforms {
                 params: [vec_opacity, 0.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
-                water_col: [0.012, 0.052, 0.068, 0.92],
-                park_col: [0.030, 0.095, 0.060, 0.45],
-                apron_col: [0.065, 0.145, 0.115, 0.85],
-                building_col: [0.052, 0.125, 0.092, 0.80],
-                motorway_col: [0.92, 0.98, 0.44, 0.96],
-                primary_col: [0.36, 0.96, 0.64, 0.92],
-                secondary_col: [0.22, 0.76, 0.48, 0.82],
-                minor_col: [0.16, 0.56, 0.36, 0.60],
-                runway_col: [0.52, 0.98, 0.95, 0.98],
-                outline_col: [0.24, 0.82, 0.54, 0.52],
+                water_col: [0.006, 0.028, 0.036, 0.94],
+                park_col: [0.014, 0.062, 0.034, 0.55],
+                apron_col: [0.028, 0.072, 0.056, 0.85],
+                building_col: [0.018, 0.062, 0.042, 0.82],
+                motorway_col: [0.240, 0.340, 0.095, 0.90],
+                primary_col: [0.052, 0.245, 0.145, 0.82],
+                secondary_col: [0.026, 0.135, 0.082, 0.64],
+                minor_col: [0.014, 0.072, 0.044, 0.42 * minor_zoom_fade],
+                runway_col: [0.120, 0.360, 0.380, 0.94],
+                outline_col: [0.022, 0.105, 0.064, 0.34 * outline_zoom_fade],
             },
             crate::config::StyleTheme::MctlAmber => VectorMapUniforms {
                 params: [vec_opacity, 1.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
-                water_col: [0.032, 0.028, 0.020, 0.92],
-                park_col: [0.088, 0.062, 0.025, 0.42],
-                apron_col: [0.135, 0.095, 0.042, 0.84],
-                building_col: [0.115, 0.078, 0.034, 0.78],
-                motorway_col: [1.00, 0.88, 0.44, 0.96],
-                primary_col: [0.96, 0.68, 0.24, 0.92],
-                secondary_col: [0.76, 0.50, 0.18, 0.82],
-                minor_col: [0.54, 0.36, 0.14, 0.58],
-                runway_col: [1.00, 0.92, 0.64, 0.98],
-                outline_col: [0.85, 0.58, 0.22, 0.48],
+                water_col: [0.016, 0.012, 0.008, 0.94],
+                park_col: [0.045, 0.032, 0.012, 0.48],
+                apron_col: [0.068, 0.045, 0.018, 0.84],
+                building_col: [0.052, 0.034, 0.014, 0.80],
+                motorway_col: [0.380, 0.270, 0.068, 0.90],
+                primary_col: [0.260, 0.155, 0.036, 0.82],
+                secondary_col: [0.150, 0.088, 0.022, 0.64],
+                minor_col: [0.082, 0.048, 0.014, 0.40 * minor_zoom_fade],
+                runway_col: [0.380, 0.310, 0.150, 0.94],
+                outline_col: [0.120, 0.072, 0.020, 0.32 * outline_zoom_fade],
             },
             crate::config::StyleTheme::Matrix => VectorMapUniforms {
                 params: [vec_opacity, 2.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
-                water_col: [0.008, 0.032, 0.020, 0.92],
-                park_col: [0.018, 0.078, 0.036, 0.40],
-                apron_col: [0.035, 0.115, 0.055, 0.82],
-                building_col: [0.024, 0.095, 0.045, 0.78],
-                motorway_col: [0.68, 1.00, 0.62, 0.96],
-                primary_col: [0.20, 0.96, 0.42, 0.92],
-                secondary_col: [0.14, 0.74, 0.32, 0.80],
-                minor_col: [0.10, 0.52, 0.24, 0.58],
-                runway_col: [0.76, 1.00, 0.82, 0.98],
-                outline_col: [0.18, 0.86, 0.40, 0.50],
+                water_col: [0.004, 0.016, 0.010, 0.94],
+                park_col: [0.008, 0.044, 0.018, 0.46],
+                apron_col: [0.016, 0.062, 0.028, 0.82],
+                building_col: [0.010, 0.048, 0.022, 0.80],
+                motorway_col: [0.150, 0.360, 0.145, 0.90],
+                primary_col: [0.036, 0.240, 0.082, 0.82],
+                secondary_col: [0.018, 0.125, 0.044, 0.62],
+                minor_col: [0.010, 0.065, 0.024, 0.38 * minor_zoom_fade],
+                runway_col: [0.160, 0.380, 0.210, 0.94],
+                outline_col: [0.016, 0.095, 0.038, 0.32 * outline_zoom_fade],
             },
             crate::config::StyleTheme::CrispModern => VectorMapUniforms {
                 params: [vec_opacity, 3.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
-                water_col: [0.035, 0.078, 0.142, 0.94],
-                park_col: [0.048, 0.105, 0.095, 0.46],
-                apron_col: [0.105, 0.145, 0.205, 0.86],
-                building_col: [0.088, 0.130, 0.192, 0.84],
-                motorway_col: [0.98, 0.76, 0.36, 0.96],
-                primary_col: [0.58, 0.82, 0.98, 0.92],
-                secondary_col: [0.38, 0.60, 0.82, 0.82],
-                minor_col: [0.28, 0.44, 0.62, 0.60],
-                runway_col: [0.72, 0.94, 1.00, 0.98],
-                outline_col: [0.38, 0.62, 0.86, 0.48],
+                water_col: [0.014, 0.034, 0.068, 0.95],
+                park_col: [0.022, 0.058, 0.052, 0.52],
+                apron_col: [0.046, 0.068, 0.102, 0.86],
+                building_col: [0.036, 0.056, 0.088, 0.84],
+                motorway_col: [0.360, 0.230, 0.068, 0.90],
+                primary_col: [0.120, 0.220, 0.340, 0.82],
+                secondary_col: [0.062, 0.125, 0.205, 0.64],
+                minor_col: [0.038, 0.072, 0.120, 0.42 * minor_zoom_fade],
+                runway_col: [0.180, 0.340, 0.420, 0.94],
+                outline_col: [0.055, 0.105, 0.175, 0.34 * outline_zoom_fade],
             },
             crate::config::StyleTheme::UltraOrbital => VectorMapUniforms {
                 params: [vec_opacity, 4.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
-                water_col: [0.022, 0.058, 0.125, 0.94],
-                park_col: [0.038, 0.092, 0.088, 0.44],
-                apron_col: [0.082, 0.135, 0.200, 0.85],
-                building_col: [0.068, 0.118, 0.182, 0.82],
-                motorway_col: [1.00, 0.80, 0.40, 0.96],
-                primary_col: [0.42, 0.88, 0.98, 0.92],
-                secondary_col: [0.28, 0.66, 0.86, 0.82],
-                minor_col: [0.22, 0.48, 0.68, 0.60],
-                runway_col: [0.68, 0.96, 1.00, 0.98],
-                outline_col: [0.32, 0.72, 0.92, 0.50],
+                water_col: [0.010, 0.026, 0.058, 0.95],
+                park_col: [0.018, 0.048, 0.044, 0.48],
+                apron_col: [0.036, 0.064, 0.098, 0.85],
+                building_col: [0.028, 0.052, 0.084, 0.82],
+                motorway_col: [0.360, 0.245, 0.078, 0.90],
+                primary_col: [0.082, 0.230, 0.320, 0.82],
+                secondary_col: [0.044, 0.130, 0.210, 0.64],
+                minor_col: [0.026, 0.074, 0.125, 0.40 * minor_zoom_fade],
+                runway_col: [0.165, 0.340, 0.420, 0.94],
+                outline_col: [0.042, 0.115, 0.185, 0.32 * outline_zoom_fade],
             },
             crate::config::StyleTheme::NostromoBlueprint => VectorMapUniforms {
                 params: [vec_opacity, 5.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
-                water_col: [0.028, 0.042, 0.044, 0.92],
-                park_col: [0.055, 0.072, 0.050, 0.42],
-                apron_col: [0.095, 0.112, 0.082, 0.84],
-                building_col: [0.082, 0.098, 0.072, 0.80],
-                motorway_col: [0.96, 0.76, 0.34, 0.96],
-                primary_col: [0.78, 0.88, 0.64, 0.92],
-                secondary_col: [0.56, 0.68, 0.48, 0.82],
-                minor_col: [0.42, 0.52, 0.38, 0.58],
-                runway_col: [0.94, 0.96, 0.82, 0.98],
-                outline_col: [0.64, 0.74, 0.52, 0.48],
+                water_col: [0.012, 0.022, 0.024, 0.94],
+                park_col: [0.026, 0.036, 0.024, 0.46],
+                apron_col: [0.044, 0.056, 0.038, 0.84],
+                building_col: [0.036, 0.046, 0.032, 0.80],
+                motorway_col: [0.340, 0.230, 0.068, 0.90],
+                primary_col: [0.185, 0.235, 0.145, 0.82],
+                secondary_col: [0.098, 0.135, 0.082, 0.64],
+                minor_col: [0.055, 0.078, 0.048, 0.40 * minor_zoom_fade],
+                runway_col: [0.310, 0.340, 0.250, 0.94],
+                outline_col: [0.105, 0.135, 0.085, 0.32 * outline_zoom_fade],
             },
         };
         // In Hybrid mode, let real satellite imagery show through by zeroing opaque polygon fills
-        // while keeping luminous roads, motorways, runways, and outlines crisp on top!
+        // and keeping roads refined so terrain remains the hero!
         if is_hybrid {
             vec_uniforms.water_col[3] = 0.0;
             vec_uniforms.park_col[3] = 0.0;
             vec_uniforms.apron_col[3] = 0.0;
             vec_uniforms.building_col[3] = 0.0;
+            if is_flight_view {
+                vec_uniforms.minor_col[3] *= 0.22;
+                vec_uniforms.outline_col[3] = 0.0;
+            }
         }
         queue.write_buffer(&self.vec_uniform_buf, 0, bytemuck::bytes_of(&vec_uniforms));
 
@@ -2350,8 +2359,8 @@ impl PlanetRenderer {
         let altitude_km = camera.altitude_km().max(200.0) as f32;
         let zoom = ((15_000.0_f32 / altitude_km).ln() / 75.0_f32.ln()).clamp(0.0, 1.0);
 
-        // 2a. GPSJam GNSS Electronic Warfare Interference Zones (underlay hex rings)
-        if config.layers.gps_jamming {
+        // 2a. GPSJam GNSS Electronic Warfare Interference Zones (underlay hex rings; suppressed in Flight View)
+        if config.layers.gps_jamming && !is_flight_view {
             self.jam_cells.clear();
             let jam_px = 5.5 + zoom * 7.5;
             for z in &telemetry.gps_jam_zones {
@@ -2377,8 +2386,8 @@ impl PlanetRenderer {
             }
         }
 
-        // 2b. Landing points & Tier-1 IXPs (precomputed positions + horizon/frustum culled!)
-        if config.layers.landing_points {
+        // 2b. Landing points & Tier-1 IXPs (precomputed positions + horizon/frustum culled; suppressed in Flight View)
+        if config.layers.landing_points && !is_flight_view {
             let landing_px = 1.6 + zoom * 2.2;
             let ixp_px = 3.2 + zoom * 3.8;
             for (idx, st) in geo.landing_stations.iter().enumerate() {
@@ -2410,7 +2419,7 @@ impl PlanetRenderer {
         let ocean_cell = (18.0 - zoom * 10.0).clamp(6.0, 18.0);
         self.ocean_cells.clear();
 
-        if config.layers.ocean_buoys || config.layers.dart_tsunami {
+        if (config.layers.ocean_buoys || config.layers.dart_tsunami) && !is_flight_view {
             let buoy_px = 2.6 + zoom * 3.8;
             let dart_px = 4.2 + zoom * 4.4;
             for buoy in &telemetry.buoys {
@@ -2444,7 +2453,7 @@ impl PlanetRenderer {
             }
         }
 
-        if config.layers.argo_floats {
+        if config.layers.argo_floats && !is_flight_view {
             let argo_px = 2.8 + zoom * 3.6;
             for fl in &telemetry.argo_floats {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
@@ -2471,7 +2480,7 @@ impl PlanetRenderer {
             }
         }
 
-        if config.layers.ocean_gliders {
+        if config.layers.ocean_gliders && !is_flight_view {
             let glider_px = 3.8 + zoom * 4.0;
             for gl in &telemetry.gliders {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 256 {
@@ -2495,7 +2504,7 @@ impl PlanetRenderer {
         // 2d. Live AIS Ships (Commercial hull + bridge, Naval warship + radar ring, Fishing trawler + close-zoom V-wake!)
         self.occupied_cells.clear();
         let cell_px = (7.5 - zoom * 4.5).clamp(2.5, 7.5);
-        if config.layers.ships || config.layers.military_ships || config.layers.fishing_ships {
+        if (config.layers.ships || config.layers.military_ships || config.layers.fishing_ships) && !is_flight_view {
             let wake_scale = if zoom > 0.42 { 1.0 + (zoom - 0.42) * 0.48 } else { 1.0 };
             let ship_px = (3.4 + zoom * 6.8) * wake_scale;
             let mil_ship_px = (5.0 + zoom * 7.2) * wake_scale;
@@ -2619,6 +2628,17 @@ impl PlanetRenderer {
                     }
                     let kin = ac.current_kinematics(now);
                     let (lat, lon, alt_m) = (kin.lat_deg, kin.lon_deg, kin.alt_m);
+                    // In Cockpit / Chase 3D view, only show nearby airspace traffic (<= 140 km) so the
+                    // horizon isn't cluttered with hundreds of distant flat airplane icons!
+                    if is_flight_view {
+                        if let Some(fp) = camera.flight_pose {
+                            let dlat = (lat - fp.lat_deg) * 111.0;
+                            let dlon = (lon - fp.lon_deg) * 111.0 * fp.lat_deg.to_radians().cos().abs().max(0.2);
+                            if dlat.hypot(dlon) > 140.0 {
+                                continue;
+                            }
+                        }
+                    }
                     // In Cockpit / Chase 3D view, place nearby airborne traffic at true physical altitude
                     // above the 3,485m runway datum so passing airliners appear at their real horizon elevation!
                     let vis_alt_m = if is_flight_view {
@@ -2686,7 +2706,7 @@ impl PlanetRenderer {
         }
 
         // 2f. USGS Earthquakes (magnitude-scaled concentric seismic wave ripples)
-        if config.layers.earthquakes {
+        if config.layers.earthquakes && !is_flight_view {
             for (idx, q) in telemetry.earthquakes.iter().enumerate() {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
                     break;
@@ -2713,7 +2733,7 @@ impl PlanetRenderer {
 
         // 2g. Global Disasters, Volcanoes, Wildfires, Cyclones, Tsunamis, FIRMS Thermal & ACLED Conflicts
         // Cap FIRMS thermal hotspots in GPU scratch so satellites/stations/markers are NEVER starved!
-        if config.layers.disasters || config.layers.thermal_firms || config.layers.conflicts {
+        if (config.layers.disasters || config.layers.thermal_firms || config.layers.conflicts) && !is_flight_view {
             let ev_px = 6.2 + zoom * 5.0;
             let mut firms_drawn = 0usize;
             for ev in &telemetry.global_events {
@@ -2794,7 +2814,7 @@ impl PlanetRenderer {
         }
 
         // 2h2. Live Global Surface Weather Stations (Aviation Weather Center METARs, kind=24)
-        if config.layers.weather_stations {
+        if config.layers.weather_stations && !is_flight_view {
             let wx_px = 4.6 + zoom * 4.4;
             for st in &telemetry.weather_stations {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 96 {
@@ -2822,7 +2842,7 @@ impl PlanetRenderer {
         }
 
         // 2i. Georgia Tech IODA Internet Outages (#B394FF broken hexagon)
-        if config.layers.internet_outages {
+        if config.layers.internet_outages && !is_flight_view {
             let out_px = 7.2 + zoom * 4.8;
             for out in &telemetry.internet_outages {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 96 {
@@ -2844,7 +2864,7 @@ impl PlanetRenderer {
         }
 
         // 2i2. Geolocated World & Military News Dispatches (broadcast diamond, kind = 25)
-        if config.layers.news_events {
+        if config.layers.news_events && !is_flight_view {
             let news_px = 6.2 + zoom * 4.4;
             for item in &telemetry.news_items {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 80 {
@@ -2940,7 +2960,7 @@ impl PlanetRenderer {
         }
 
         // 2k3. Global Power, Nuclear Reactors, Radiation, Finance, Datacenters, OpenAQ & Near-Earth Asteroids
-        if config.layers.nuclear_reactors || config.layers.power_plants {
+        if (config.layers.nuclear_reactors || config.layers.power_plants) && !is_flight_view {
             let npp_px = 7.4 + zoom * 5.2;
             let pwr_px = 6.4 + zoom * 4.6;
             for (idx, plant) in telemetry.power_plants.iter().enumerate() {
@@ -2980,7 +3000,7 @@ impl PlanetRenderer {
             }
         }
 
-        if config.layers.radiation_monitors {
+        if config.layers.radiation_monitors && !is_flight_view {
             let rad_px = 6.2 + zoom * 4.6;
             for sen in &telemetry.radiation_sensors {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 128 {
@@ -3002,7 +3022,7 @@ impl PlanetRenderer {
             }
         }
 
-        if config.layers.financial_hubs {
+        if config.layers.financial_hubs && !is_flight_view {
             let fin_px = 7.4 + zoom * 5.2;
             for hub in &telemetry.financial_hubs {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 96 {
@@ -3030,7 +3050,7 @@ impl PlanetRenderer {
             }
         }
 
-        if config.layers.datacenters {
+        if config.layers.datacenters && !is_flight_view {
             let dc_px = 6.0 + zoom * 4.8;
             for dc in &telemetry.datacenters {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 96 {
@@ -3052,7 +3072,7 @@ impl PlanetRenderer {
             }
         }
 
-        if config.layers.air_quality_stations {
+        if config.layers.air_quality_stations && !is_flight_view {
             let aq_px = 4.6 + zoom * 3.8;
             for st in &telemetry.air_quality_stations {
                 if self.entity_scratch.len() >= MAX_ENTITIES - 64 {

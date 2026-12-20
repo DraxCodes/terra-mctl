@@ -129,6 +129,15 @@ fn vs_vec_seg(
     let ca = frame.view_proj * vec4<f32>(pa, 1.0);
     let cb = frame.view_proj * vec4<f32>(pb, 1.0);
 
+    // Clip segments behind or straddling the camera near plane so oblique flight views never
+    // produce wild stretched road spikes across the horizon!
+    if (ca.w <= 0.0002 || cb.w <= 0.0002) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.v_cross = 2.0;
+        out.kind = inst.kind;
+        return out;
+    }
+
     // Quad topology: 2 triangles (6 vertices) per segment
     var end_t: f32 = 0.0;
     var side: f32 = -1.0;
@@ -143,15 +152,17 @@ fn vs_vec_seg(
 
     let clip_base = mix(ca, cb, end_t);
     let vp = max(frame.viewport.xy, vec2<f32>(1.0, 1.0));
-    let ndc_a = ca.xy / max(abs(ca.w), 0.0001);
-    let ndc_b = cb.xy / max(abs(cb.w), 0.0001);
+    let ndc_a = ca.xy / ca.w;
+    let ndc_b = cb.xy / cb.w;
     let scr_d = (ndc_b - ndc_a) * vp * 0.5;
     let len = length(scr_d);
     let dir = select(vec2<f32>(1.0, 0.0), scr_d / len, len > 0.0001);
     let perp = vec2<f32>(-dir.y, dir.x);
 
-    // Smooth anti-aliased padding (+0.65px AA feather) + small endcap overlap so joints look seamless
-    let hw = max(inst.half_width_px * vm.params.z, 0.55) + 0.65;
+    // Add extra casing margin for motorways/primary/secondary roads so dark casings frame crisp cores
+    let has_casing = inst.kind <= 2u;
+    let casing_pad = select(0.0, 0.75, has_casing);
+    let hw = max(inst.half_width_px * vm.params.z, 0.48) + 0.55 + casing_pad;
     let ext = select(-0.35, 0.35, end_t > 0.5);
     let px_offset = perp * (side * hw) + dir * (ext * min(hw, 1.4));
     let ndc_offset = (px_offset / (vp * 0.5)) * clip_base.w;
@@ -167,7 +178,8 @@ fn fs_vec_seg(in: SegOut) -> @location(0) vec4<f32> {
     if (vm.params.w < 0.5 || vm.params.x < 0.01) {
         discard;
     }
-    let aa = smoothstep(1.0, 0.42, abs(in.v_cross));
+    let ax = abs(in.v_cross);
+    let aa = smoothstep(1.0, 0.52, ax);
     if (aa < 0.02) {
         discard;
     }
@@ -183,20 +195,29 @@ fn fs_vec_seg(in: SegOut) -> @location(0) vec4<f32> {
         col = vm.minor_col;
     } else if (in.kind == 4u) {
         // Rail
-        col = vec4<f32>(vm.secondary_col.rgb * 0.72, 0.62);
+        col = vec4<f32>(vm.secondary_col.rgb * 0.65, vm.secondary_col.a * 0.60);
     } else if (in.kind == 5u) {
-        // Airport Runway — crisp center brightening!
-        let core = smoothstep(0.65, 0.15, abs(in.v_cross));
-        col = vec4<f32>(mix(vm.runway_col.rgb, vec3<f32>(0.96, 0.99, 1.0), core * 0.35), vm.runway_col.a);
+        // Airport Runway — crisp center brightening without white blowout
+        let core = smoothstep(0.60, 0.14, ax);
+        col = vec4<f32>(mix(vm.runway_col.rgb, vm.runway_col.rgb * 1.45, core * 0.40), vm.runway_col.a);
     } else if (in.kind == 6u) {
         // Airport Taxiway / Apron Outline
-        col = vec4<f32>(vm.runway_col.rgb * 0.80, 0.78);
+        col = vec4<f32>(vm.runway_col.rgb * 0.68, vm.runway_col.a * 0.72);
     } else if (in.kind == 7u) {
         // Waterway
-        col = vec4<f32>(vm.water_col.rgb * 1.45 + vec3<f32>(0.02, 0.06, 0.09), 0.88);
+        col = vec4<f32>(vm.water_col.rgb * 1.65 + vec3<f32>(0.008, 0.024, 0.036), 0.84);
     } else if (in.kind == 8u) {
         // Building architectural CAD hairline outline
         col = vm.outline_col;
+    }
+
+    // Dark cartographic road casing on motorways/primary/secondary so dense grids separate cleanly
+    if (in.kind <= 2u) {
+        let core_mask = smoothstep(0.70, 0.46, ax);
+        let casing_rgb = vm.water_col.rgb * 0.45 + vec3<f32>(0.002, 0.005, 0.004);
+        let rgb = mix(casing_rgb, col.rgb, core_mask);
+        let a = mix(col.a * 0.82, col.a, core_mask);
+        return vec4<f32>(rgb, a * aa * vm.params.x);
     }
 
     return vec4<f32>(col.rgb, col.a * aa * vm.params.x);

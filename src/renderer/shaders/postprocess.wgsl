@@ -163,7 +163,9 @@ fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
         let cam_f = normalize(cross(cam_u, cam_r));
         let aspect = u.viewport.x / max(u.viewport.y, 1.0);
         let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        let tan_half = 0.56;
+        // Derive exact tan(fov_y / 2) from view_proj row 1 magnitude (matches 42°/52°/68° seamlessly!)
+        let inv_tan_half = length(vec3<f32>(u.view_proj[0].y, u.view_proj[1].y, u.view_proj[2].y));
+        let tan_half = clamp(1.0 / max(inv_tan_half, 0.5), 0.25, 1.20);
         let ray = normalize(cam_f + cam_r * (ndc.x * aspect * tan_half) + cam_u * (ndc.y * tan_half));
         let elev = dot(ray, up_local);
 

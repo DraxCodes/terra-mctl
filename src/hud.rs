@@ -333,16 +333,20 @@ pub fn draw_hud(
     // 4. Bottom Function-Key Bar (outermost bottom edge)
     draw_bottom_fkey_bar(ctx, config, telemetry, &pal, &mut action);
 
-    // 5. Bottom Live Alert Ticker (26pt strip right above the F-key bar, suppressed in wallpaper_mode)
-    if !config.wallpaper_mode {
+    let in_flight_view = camera.view_mode.is_flight_view();
+
+    // 5. Bottom Live Alert Ticker (26pt strip right above the F-key bar, suppressed in wallpaper_mode & flight view)
+    if !config.wallpaper_mode && !in_flight_view {
         draw_bottom_alert_ticker(ctx, telemetry, &pal, now, &mut action);
     }
 
-    // 6. Left 280pt Collapsible Categorized Layer Browser & Settings/API Keys
-    draw_left_layer_browser(ctx, config, camera, telemetry, geo, &pal, now, hud_h, &mut action);
+    // 6. Left 280pt Collapsible Categorized Layer Browser & Settings/API Keys (auto-hidden in Flight View for clean immersion!)
+    if !in_flight_view {
+        draw_left_layer_browser(ctx, config, camera, telemetry, geo, &pal, now, hud_h, &mut action);
+    }
 
-    // 7. Right 344pt Contextual Target Inspector with 3D CAD Wireframe & Fixed CTA (auto-hidden when None)
-    if telemetry.selected.is_some() {
+    // 7. Right 344pt Contextual Target Inspector with 3D CAD Wireframe & Fixed CTA (auto-hidden in Flight View)
+    if telemetry.selected.is_some() && !in_flight_view {
         draw_right_target_inspector(
             ctx,
             config.theme,
@@ -357,7 +361,7 @@ pub fn draw_hud(
     }
 
     // 7b. Active Flight Camera HUD (Compass Tape, Cockpit Horizon/Speed/Alt, Bottom Control Dock)
-    if camera.view_mode.is_flight_view() && !config.wallpaper_mode {
+    if in_flight_view && !config.wallpaper_mode {
         draw_flight_camera_hud(ctx, config, camera, telemetry, &pal, now, hud_w, hud_h, &mut action);
     }
 
@@ -404,6 +408,7 @@ pub fn draw_hud(
 
     // 10. Compact Dynamic Meteorological Legend (Doppler dBZ + active Temp/AQI/Wind heatmap scale)
     if (config.layers.weather_radar || config.weather_heatmap != WeatherHeatmapMode::Off)
+        && !in_flight_view
         && !config.wallpaper_mode
     {
         draw_weather_legend(
@@ -625,9 +630,8 @@ fn draw_screen_callouts(
         }
     }
 
-    // Priority 3: Zoom-Adaptive Regional / City / Local-Area Weather Badges (yield cleanly to SelectedTarget & ISS!)
-    // Falls back seamlessly to live METAR stations + global grid if Open-Meteo is rate-limited!
-    if config.layers.weather_badges {
+    // Priority 3: Zoom-Adaptive Regional / City / Local-Area Weather Badges (suppressed in Flight View!)
+    if config.layers.weather_badges && !camera.view_mode.is_flight_view() {
         let alt_km = camera.altitude_km();
         let (focus_lat, focus_lon) = camera.focus_lat_lon();
         let fallback_pts;
@@ -1007,7 +1011,9 @@ fn draw_screen_callouts(
         }
         // Native GPU Vector Map Typography (Ordered: Aerodromes & Cities FIRST -> Highway Shields -> Suburbs/Streets,
         // all sharing unified `label_rects` collision tracking with high-contrast dark capsules so roads NEVER cut through names!)
-        if config.layers.street_detail && alt_km < 1_150.0 && telemetry.vector_scene.valid {
+        // Suppress overwhelming village, street & highway-shield clutter in Cockpit / Chase flight views!
+        let in_flight_callouts = camera.view_mode.is_flight_view();
+        if config.layers.street_detail && alt_km < 1_150.0 && telemetry.vector_scene.valid && !in_flight_callouts {
             use crate::feeds::vector_tiles::VectorLabelKind;
             // Pass 1: Aerodromes & Major Cities/Towns (highest readability priority — never stomped by highway shields!)
             for lbl in &telemetry.vector_scene.labels {
