@@ -118,6 +118,22 @@ struct Cli {
     #[arg(long)]
     screenshot: Option<String>,
 
+    /// Record a live headless MP4 video via ffmpeg and exit
+    #[arg(long)]
+    record_video: Option<String>,
+
+    /// Recording duration in seconds for --record-video
+    #[arg(long, default_value_t = 12)]
+    record_secs: u32,
+
+    /// Recording frame rate (FPS) for --record-video
+    #[arg(long, default_value_t = 24)]
+    record_fps: u32,
+
+    /// Optional camera/UI choreography script for --record-video (uk-rail | eu-rail | news-health | new-layers)
+    #[arg(long)]
+    demo_script: Option<String>,
+
     /// Include Mission Control HUD, badges, legends & callouts in headless --screenshot PNGs
     #[arg(long)]
     render_hud: bool,
@@ -240,6 +256,21 @@ fn main() {
     if let Some(path) = cli.screenshot {
         if let Err(e) = terra_mctl::render_headless_screenshot(config, &path, cli.wait_live_secs) {
             eprintln!("Screenshot render failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(path) = cli.record_video {
+        if let Err(e) = terra_mctl::render_headless_video(
+            config,
+            &path,
+            cli.wait_live_secs,
+            cli.record_secs,
+            cli.record_fps,
+            cli.demo_script.as_deref(),
+        ) {
+            eprintln!("Video render failed: {e}");
             std::process::exit(1);
         }
         return;

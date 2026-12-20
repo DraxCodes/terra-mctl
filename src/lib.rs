@@ -2877,6 +2877,562 @@ pub fn render_headless_screenshot(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_headless_video(
+    mut config: AppConfig,
+    out_mp4: &str,
+    wait_live_secs: u64,
+    duration_secs: u32,
+    fps: u32,
+    demo_script: Option<&str>,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let fps = fps.clamp(10, 60);
+    let duration_secs = duration_secs.clamp(2, 60);
+    let total_frames = duration_secs * fps;
+    let width = (config.screenshot_width.max(320) / 2) * 2;
+    let height = (config.screenshot_height.max(240) / 2) * 2;
+    let script = demo_script.unwrap_or("").trim().to_ascii_lowercase();
+
+    let geo = GeoDataset::build_embedded();
+    let mut init_tele = TelemetryState::new();
+    if !config.layers.satellites {
+        init_tele.selected = None;
+    }
+    let telemetry = Arc::new(std::sync::Mutex::new(init_tele));
+    let egui_ctx = egui::Context::default();
+
+    if wait_live_secs > 0 {
+        spawn_feeds(telemetry.clone(), &config);
+        let aspect_hs = width as f64 / height as f64;
+        if config.layers.street_detail && config.initial_altitude_km < 1_450.0 {
+            request_vector_map_tiles(
+                telemetry.clone(),
+                config.initial_lat_deg,
+                config.initial_lon_deg,
+                config.initial_altitude_km,
+                aspect_hs,
+                0.0,
+                0.0,
+                config.relay_url.clone(),
+            );
+        }
+        if config.layers.weather_badges && config.initial_altitude_km <= 7_500.0 {
+            request_regional_weather(
+                telemetry.clone(),
+                config.initial_lat_deg,
+                config.initial_lon_deg,
+                config.initial_altitude_km,
+                config.relay_url.clone(),
+            );
+        }
+        if (config.layers.aircraft || config.layers.military_aircraft)
+            && config.initial_altitude_km < 3_800.0
+        {
+            request_viewport_aircraft(
+                telemetry.clone(),
+                config.initial_lat_deg,
+                config.initial_lon_deg,
+                config.initial_altitude_km,
+                config.relay_url.clone(),
+            );
+        }
+        log::info!("Waiting {wait_live_secs}s for live API telemetry before recording {out_mp4}...");
+        for step in 0..(wait_live_secs * 5) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if let Ok(mut g) = telemetry.lock() {
+                g.elapsed_sec = step as f32 * 0.2;
+            }
+            if config.map_style.uses_satellite() {
+                request_satellite_tiles(
+                    telemetry.clone(),
+                    config.initial_lat_deg,
+                    config.initial_lon_deg,
+                    config.initial_altitude_km,
+                    aspect_hs,
+                    None,
+                    config.relay_url.clone(),
+                    config.satellite_highres_esri,
+                );
+            }
+        }
+    }
+
+    // Pre-select target and fetch article/nadir data before recording starts
+    let start_utc = Utc::now();
+    if let Ok(mut tele) = telemetry.lock() {
+        tele.propagate_satellites(start_utc);
+        let mut news_fetch: Option<String> = None;
+        if let Some(ref kind) = config.screenshot_select_target {
+            match kind.to_ascii_lowercase().as_str() {
+                "train" | "rail" => {
+                    // Prefer a fast moving train near the initial coordinate so motion is obvious
+                    let picked = tele
+                        .trains
+                        .iter()
+                        .filter(|t| t.speed_kmh >= 22.0)
+                        .min_by(|a, b| {
+                            let da = crate::geodesy::haversine_km(
+                                config.initial_lat_deg,
+                                config.initial_lon_deg,
+                                a.lat_deg,
+                                a.lon_deg,
+                            );
+                            let db = crate::geodesy::haversine_km(
+                                config.initial_lat_deg,
+                                config.initial_lon_deg,
+                                b.lat_deg,
+                                b.lon_deg,
+                            );
+                            da.total_cmp(&db)
+                        })
+                        .or_else(|| tele.trains.first());
+                    if let Some(tr) = picked {
+                        tele.selected = Some(SelectedTarget::Train(tr.id.clone()));
+                    }
+                }
+                "news" | "article" => {
+                    if let Some(nid) = tele.news_items.first().map(|n| n.id.clone()) {
+                        tele.selected = Some(SelectedTarget::NewsItem(nid.clone()));
+                        news_fetch = Some(nid);
+                    }
+                }
+                "balloon" | "sonde" => {
+                    if let Some(b) = tele.weather_balloons.first() {
+                        tele.selected = Some(SelectedTarget::WeatherBalloon(b.id.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(tele);
+        if let Some(nid) = news_fetch {
+            request_news_article_body(telemetry.clone(), nid);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+
+    // Pre-warm nadir view tiles for selected target
+    if config.render_hud_in_screenshot {
+        let maybe_nreq = telemetry.lock().ok().and_then(|tele| {
+            let sel = tele.selected.as_ref()?;
+            let nt = nadir_view::resolve_nadir_target(sel, &tele, &geo, start_utc)?;
+            let z = feeds::satellite_tiles::select_nadir_zoom(nt.lat_deg, nt.base_swath_km, 324.0, 19);
+            Some((nt, z))
+        });
+        if let Some((nt, z)) = maybe_nreq {
+            for _ in 0..10 {
+                feeds::satellite_tiles::request_nadir_tiles(
+                    telemetry.clone(),
+                    nt.lat_deg,
+                    nt.lon_deg,
+                    nt.heading_deg,
+                    z,
+                    feeds::satellite_tiles::NadirImageryMode::Auto,
+                    false,
+                    config.relay_url.clone(),
+                );
+                let done = telemetry
+                    .lock()
+                    .map(|g| g.nadir_tiles.tiles.len() >= 9 && g.nadir_tiles.inflight.is_empty())
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(160));
+            }
+        }
+    }
+
+    if let Some(parent) = std::path::Path::new(out_mp4).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+
+    let mut ffmpeg = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "warning",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{width}x{height}"),
+            "-r",
+            &fps.to_string(),
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "21",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            out_mp4,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("spawn ffmpeg: {e}"))?;
+    let mut ff_in = ffmpeg
+        .stdin
+        .take()
+        .ok_or_else(|| "ffmpeg stdin unavailable".to_string())?;
+
+    let mut camera = PlanetCamera::new(
+        config.initial_lat_deg,
+        config.initial_lon_deg,
+        config.initial_altitude_km,
+        width as f64 / height as f64,
+    );
+    camera.set_projection(config.projection);
+    if config.initial_tilt_deg > 0.01 {
+        camera.tilt_deg = config.initial_tilt_deg.clamp(0.0, 55.0);
+        camera.target_tilt_deg = camera.tilt_deg;
+    }
+
+    pollster::block_on(async move {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: default_wgpu_backends(),
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or("No GPU adapter found for headless video")?;
+        let adapter_caps = AdapterCaps::probe(&adapter);
+        let device_desc = negotiate_device_descriptor(RuntimeHost::Headless, &adapter);
+        let (device, queue) = adapter
+            .request_device(&device_desc, None)
+            .await
+            .map_err(|e| format!("request_device: {e}"))?;
+        let quality = RenderQuality::resolve(
+            RuntimeHost::Headless,
+            config.quality_preset,
+            &adapter_caps,
+            &config.quality_overrides,
+            width,
+            height,
+        );
+        let target_format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = PlanetRenderer::new(&device, target_format, width, height, &geo);
+        renderer.apply_quality(&device, &quality);
+
+        let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("HeadlessVideoTarget"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bytes_per_row = ((width * 4 + 255) / 256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("VideoReadback"),
+            size: (bytes_per_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut egui_renderer = egui_wgpu::Renderer::new(&device, target_format, None, 1, false);
+        egui_ctx.style_mut(|s| s.animation_time = 0.08);
+        let screen_rect = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(width as f32, height as f32),
+        );
+
+        let mut frame_rgba = vec![0u8; (width * height * 4) as usize];
+        let start_inst = std::time::Instant::now();
+        let dt_target = 1.0_f64 / fps as f64;
+        let aspect = width as f64 / height as f64;
+
+        for frame_i in 0..total_frames {
+            // Pace recording in real wall-clock time so live telemetry & train kinematics move naturally
+            let target_t = frame_i as f64 * dt_target;
+            let elapsed_now = start_inst.elapsed().as_secs_f64();
+            if target_t > elapsed_now {
+                std::thread::sleep(std::time::Duration::from_secs_f64(target_t - elapsed_now));
+            }
+            let t = target_t as f32;
+            let frac = frame_i as f64 / total_frames.max(1) as f64;
+            let smooth = frac * frac * (3.0 - 2.0 * frac);
+
+            // Apply choreography script
+            match script.as_str() {
+                "uk-rail" => {
+                    // Glide smoothly in over Central London & Elizabeth Line so moving trains are crystal clear
+                    let alt = 58.0 + (16.0 - 58.0) * smooth;
+                    let lat = 51.512 + 0.008 * (frac * std::f64::consts::PI).sin();
+                    let lon = -0.140 + 0.045 * smooth;
+                    camera.target_lat_deg = lat;
+                    camera.target_lon_deg = lon;
+                    camera.target_altitude_km = alt;
+                    camera.lat_deg = lat;
+                    camera.lon_deg = lon;
+                    camera.altitude_km = alt;
+                    camera.tilt_deg = 16.0 + 10.0 * smooth;
+                    camera.target_tilt_deg = camera.tilt_deg;
+                    if frame_i % (fps * 2) == 0 {
+                        request_vector_map_tiles(
+                            telemetry.clone(),
+                            lat,
+                            lon,
+                            alt,
+                            aspect,
+                            0.0,
+                            0.0,
+                            config.relay_url.clone(),
+                        );
+                    }
+                }
+                "eu-rail" => {
+                    // First half: zoom smoothly into Berlin (149 live VBB trains); second half: glide to Helsinki (FI)
+                    let (lat, lon, alt) = if frac < 0.55 {
+                        let f = frac / 0.55;
+                        let s = f * f * (3.0 - 2.0 * f);
+                        (52.515 + 0.01 * s, 13.38 + 0.06 * s, 68.0 + (24.0 - 68.0) * s)
+                    } else if frac < 0.72 {
+                        let f = (frac - 0.55) / 0.17;
+                        let s = f * f * (3.0 - 2.0 * f);
+                        let arc = (f * std::f64::consts::PI).sin();
+                        (
+                            52.525 + (60.20 - 52.525) * s,
+                            13.44 + (24.94 - 13.44) * s,
+                            24.0 + 900.0 * arc + (65.0 - 24.0) * s,
+                        )
+                    } else {
+                        let f = (frac - 0.72) / 0.28;
+                        let s = f * f * (3.0 - 2.0 * f);
+                        (60.20 + 0.04 * s, 24.94 + 0.08 * s, 65.0 + (32.0 - 65.0) * s)
+                    };
+                    camera.lat_deg = lat;
+                    camera.lon_deg = lon;
+                    camera.altitude_km = alt;
+                    camera.target_lat_deg = lat;
+                    camera.target_lon_deg = lon;
+                    camera.target_altitude_km = alt;
+                    if frame_i == (total_frames as f64 * 0.73) as u32 {
+                        if let Ok(mut tele) = telemetry.lock() {
+                            if let Some(fi) = tele
+                                .trains
+                                .iter()
+                                .filter(|tr| tr.country == "FI" && tr.speed_kmh > 40.0)
+                                .min_by(|a, b| {
+                                    let da = crate::geodesy::haversine_km(60.20, 24.94, a.lat_deg, a.lon_deg);
+                                    let db = crate::geodesy::haversine_km(60.20, 24.94, b.lat_deg, b.lon_deg);
+                                    da.total_cmp(&db)
+                                })
+                            {
+                                tele.selected = Some(SelectedTarget::Train(fi.id.clone()));
+                            }
+                        }
+                    }
+                    if frame_i % (fps * 2) == 0 && alt < 300.0 {
+                        request_vector_map_tiles(
+                            telemetry.clone(),
+                            lat,
+                            lon,
+                            alt,
+                            aspect,
+                            0.0,
+                            0.0,
+                            config.relay_url.clone(),
+                        );
+                    }
+                }
+                "news-health" => {
+                    // Gently rotate globe; open undimmed Full Article Reader mid-clip, then [F8] Health Drawer
+                    camera.update(dt_target as f32, true, 4.0);
+                    let open_article = t >= 2.2 && t < 7.8;
+                    let open_health = t >= 8.4;
+                    if let Ok(mut tele) = telemetry.lock() {
+                        tele.dossier_open = open_article;
+                    }
+                    egui_ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("terra_health_drawer_open"), open_health);
+                    });
+                }
+                "new-layers" => {
+                    // Sweep across Europe -> Atlantic -> North America showing Phases 2-8 layers, then BIOSPHERE
+                    let lon = 14.0 - 92.0 * smooth;
+                    let lat = 44.0 - 12.0 * smooth;
+                    let alt = 8_200.0 - 3_600.0 * (frac * std::f64::consts::PI).sin();
+                    camera.lat_deg = lat;
+                    camera.lon_deg = lon;
+                    camera.altitude_km = alt;
+                    camera.target_lat_deg = lat;
+                    camera.target_lon_deg = lon;
+                    camera.target_altitude_km = alt;
+                    if frame_i == total_frames / 2 {
+                        config.layers.apply_preset(config::LayerPreset::Biosphere);
+                        config.active_preset = Some(config::LayerPreset::Biosphere);
+                    }
+                }
+                _ => {
+                    camera.update(dt_target as f32, config.auto_rotate, 3.0);
+                }
+            }
+
+            let now = Utc::now();
+            let sim_sec = wait_live_secs as f32 + t;
+            if let Ok(mut tele) = telemetry.lock() {
+                tele.elapsed_sec = sim_sec;
+                if frame_i % 6 == 0 {
+                    tele.propagate_satellites(now);
+                }
+                while !tele.sat_tiles.ready_uploads.is_empty() {
+                    renderer.upload_satellite_tiles(&queue, &mut tele.sat_tiles);
+                }
+                renderer.prepare_frame(&device, &queue, &camera, &config, &tele, &geo, sim_sec);
+            }
+
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("HeadlessVideoEncoder"),
+            });
+            renderer.render(&mut encoder, &target_view, &config);
+
+            let mut pending_free: Vec<egui::TextureId> = Vec::new();
+            if config.render_hud_in_screenshot && config.show_hud {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    time: Some(sim_sec as f64),
+                    ..Default::default()
+                };
+                let full_output = egui_ctx.run(raw_input, |ctx| {
+                    if let Ok(mut tele) = telemetry.lock() {
+                        tele.news_preset_active =
+                            config.active_preset == Some(config::LayerPreset::News);
+                        let _ = hud::draw_hud(
+                            ctx,
+                            &mut config,
+                            &camera,
+                            &mut tele,
+                            &geo,
+                            fps as f32,
+                            width as f32,
+                            height as f32,
+                        );
+                    }
+                });
+                for (id, image_delta) in &full_output.textures_delta.set {
+                    egui_renderer.update_texture(&device, &queue, *id, image_delta);
+                }
+                pending_free.extend(full_output.textures_delta.free.iter().copied());
+                let tris = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+                let screen_descriptor = egui_wgpu::ScreenDescriptor {
+                    size_in_pixels: [width, height],
+                    pixels_per_point: full_output.pixels_per_point,
+                };
+                egui_renderer.update_buffers(&device, &queue, &mut encoder, &tris, &screen_descriptor);
+                {
+                    let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("HeadlessVideoHudPass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    egui_renderer.render(&mut rpass.forget_lifetime(), &tris, &screen_descriptor);
+                }
+            }
+
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            device.poll(wgpu::Maintain::Wait);
+            rx.recv()
+                .map_err(|e| format!("map recv: {e}"))?
+                .map_err(|e| format!("map_async: {e:?}"))?;
+
+            // Free egui textures strictly AFTER GPU submission + completion (never destroy in-flight textures)
+            for id in &pending_free {
+                egui_renderer.free_texture(id);
+            }
+
+            let data = slice.get_mapped_range();
+            let row_bytes = width as usize * 4;
+            for row in 0..height as usize {
+                let src_start = row * bytes_per_row as usize;
+                let dst_start = row * row_bytes;
+                frame_rgba[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&data[src_start..src_start + row_bytes]);
+            }
+            drop(data);
+            readback.unmap();
+
+            ff_in
+                .write_all(&frame_rgba)
+                .map_err(|e| format!("ffmpeg write frame {frame_i}: {e}"))?;
+        }
+
+        drop(ff_in);
+        let status = ffmpeg
+            .wait()
+            .map_err(|e| format!("ffmpeg wait: {e}"))?;
+        if !status.success() {
+            return Err(format!("ffmpeg exited with status {status}"));
+        }
+        log::info!(
+            "Saved headless live video to {out_mp4} ({width}x{height} @ {fps}fps, {duration_secs}s)"
+        );
+        Ok(())
+    })
+}
+
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static WASM_PROXY: std::cell::RefCell<Option<winit::event_loop::EventLoopProxy<GpuState>>> =
