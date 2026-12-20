@@ -163,13 +163,38 @@ pub enum WireframeKind {
     AsteroidNeo(u8),
 }
 
-/// Interactive per-viewport orbit & zoom state persisted in egui temporary memory.
+/// Interactive CAD inspection display mode inside `draw_wireframe_viewport`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WireframeRenderMode {
+    /// Occluded technical CAD hidden-line wireframe (default).
+    #[default]
+    Wire,
+    /// Transparent blueprint X-Ray showing internal structure and obscured edges.
+    XRay,
+    /// Realistic directional-lit shaded / skinned CAD surface view.
+    Skinned,
+}
+
+impl WireframeRenderMode {
+    pub const ALL: [WireframeRenderMode; 3] = [Self::Wire, Self::XRay, Self::Skinned];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wire => "WIRE",
+            Self::XRay => "X-RAY",
+            Self::Skinned => "SKINNED",
+        }
+    }
+}
+
+/// Interactive per-viewport orbit, zoom & display-mode state persisted in egui temporary memory.
 #[derive(Debug, Clone, Copy)]
 pub struct WireframeViewState {
     pub azimuth_deg: f32,
     pub elevation_deg: f32,
     pub zoom: f32,
     pub auto_spin: bool,
+    pub render_mode: WireframeRenderMode,
 }
 
 impl Default for WireframeViewState {
@@ -179,6 +204,7 @@ impl Default for WireframeViewState {
             elevation_deg: 20.0,
             zoom: 1.0,
             auto_spin: true,
+            render_mode: WireframeRenderMode::Wire,
         }
     }
 }
@@ -968,13 +994,19 @@ pub fn draw_wireframe_viewport(
         StyleTheme::MctlGreen | StyleTheme::MctlAmber => (32u8, 1.04_f32),
     };
 
-    // Enhanced CPU hidden-line + subtle depth-shaded face fill when `surface_geo` is present!
+    // Enhanced CPU hidden-line, transparent X-Ray, OR realistic directional-lit Skinned CAD rendering!
     let mut edge_vis_flags: Option<Vec<u8>> = None; // 0 = obscured, 1 = crease/front, 2 = silhouette contour
+    let is_xray = view.render_mode == WireframeRenderMode::XRay;
+    let is_skinned = view.render_mode == WireframeRenderMode::Skinned;
+
     if let Some(geo) = &model.surface_geo {
         if !geo.triangles.is_empty() && rotated.len() == geo.positions.len() {
-            let light_dir = Vec3::new(0.42, 0.72, 0.55).normalize();
+            let key_dir = Vec3::new(0.45, 0.72, 0.52).normalize();
+            let fill_dir = Vec3::new(-0.55, 0.36, 0.74).normalize();
+            let view_dir = Vec3::Z;
+            let half_vec = (key_dir + view_dir).normalize();
             let mut front_flags = vec![false; geo.triangles.len()];
-            let mut draw_tris: Vec<(f32, usize, f32)> = Vec::with_capacity(geo.triangles.len() / 2);
+            let mut draw_tris: Vec<(f32, usize, Vec3)> = Vec::with_capacity(geo.triangles.len() / 2);
 
             for (ti, &[ia, ib, ic]) in geo.triangles.iter().enumerate() {
                 let pa = rotated[ia as usize];
@@ -984,56 +1016,99 @@ pub fn draw_wireframe_viewport(
                 let n = (pb - pa).cross(pc - pa);
                 if n.z > 1e-6 {
                     front_flags[ti] = true;
-                    let z_avg = (pa.z + pb.z + pc.z) * (1.0 / 3.0);
-                    let nu = n.normalize_or_zero();
-                    let ndotl = nu.dot(light_dir).clamp(0.0, 1.0);
-                    draw_tris.push((z_avg, ti, ndotl));
+                    if !is_xray {
+                        let z_avg = (pa.z + pb.z + pc.z) * (1.0 / 3.0);
+                        draw_tris.push((z_avg, ti, n.normalize_or_zero()));
+                    }
                 }
             }
-            draw_tris.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-            let bg_mix = pal.bg_deep;
-            let fill_alpha = match theme {
-                StyleTheme::CrispModern => 220u8,
-                StyleTheme::NostromoBlueprint => 210u8,
-                _ => 205u8,
-            };
-            let mut mesh = egui::Mesh::default();
-            mesh.vertices.reserve(draw_tris.len() * 3);
-            mesh.indices.reserve(draw_tris.len() * 3);
-            for &(_, ti, ndotl) in &draw_tris {
-                let [ia, ib, ic] = geo.triangles[ti];
-                let p0 = Pos2::new(center.x + rotated[ia as usize].x * scale, center.y - rotated[ia as usize].y * scale);
-                let p1 = Pos2::new(center.x + rotated[ib as usize].x * scale, center.y - rotated[ib as usize].y * scale);
-                let p2 = Pos2::new(center.x + rotated[ic as usize].x * scale, center.y - rotated[ic as usize].y * scale);
-                let mat_rgba = geo.tri_materials.get(ti).copied().unwrap_or(geometry::SurfaceMaterial::Concrete).base_rgba();
-                let shade = 0.20 + 0.32 * ndotl;
-                let tint = if matches!(theme, StyleTheme::CrispModern | StyleTheme::NostromoBlueprint) {
-                    Color32::from_rgba_unmultiplied(
-                        (bg_mix.r() as f32 * (1.0 - shade) + mat_rgba[0] as f32 * shade * 0.72) as u8,
-                        (bg_mix.g() as f32 * (1.0 - shade) + mat_rgba[1] as f32 * shade * 0.72) as u8,
-                        (bg_mix.b() as f32 * (1.0 - shade) + mat_rgba[2] as f32 * shade * 0.72) as u8,
-                        fill_alpha,
-                    )
+            if !is_xray {
+                draw_tris.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+                let bg_mix = pal.bg_deep;
+                let fill_alpha = if is_skinned {
+                    250u8
                 } else {
-                    // Phosphor tactical themes keep clean dark occluded silhouette fills tinted gently by accent
-                    let accent_w = 0.08 + 0.16 * ndotl;
-                    Color32::from_rgba_unmultiplied(
-                        (bg_mix.r() as f32 * (1.0 - accent_w) + pal.accent.r() as f32 * accent_w) as u8,
-                        (bg_mix.g() as f32 * (1.0 - accent_w) + pal.accent.g() as f32 * accent_w) as u8,
-                        (bg_mix.b() as f32 * (1.0 - accent_w) + pal.accent.b() as f32 * accent_w) as u8,
-                        fill_alpha,
-                    )
+                    match theme {
+                        StyleTheme::CrispModern => 220u8,
+                        StyleTheme::NostromoBlueprint => 210u8,
+                        _ => 205u8,
+                    }
                 };
-                // Raw egui::Mesh triangles avoid epaint convex_polygon AA feathering spikes on sharp nose cones!
-                let base = mesh.vertices.len() as u32;
-                mesh.colored_vertex(p0, tint);
-                mesh.colored_vertex(p1, tint);
-                mesh.colored_vertex(p2, tint);
-                mesh.add_triangle(base, base + 1, base + 2);
-            }
-            if !mesh.indices.is_empty() {
-                painter.add(egui::Shape::mesh(mesh));
+                let mut mesh = egui::Mesh::default();
+                mesh.vertices.reserve(draw_tris.len() * 3);
+                mesh.indices.reserve(draw_tris.len() * 3);
+                for &(_, ti, nu) in &draw_tris {
+                    let [ia, ib, ic] = geo.triangles[ti];
+                    let p0 = Pos2::new(
+                        center.x + rotated[ia as usize].x * scale,
+                        center.y - rotated[ia as usize].y * scale,
+                    );
+                    let p1 = Pos2::new(
+                        center.x + rotated[ib as usize].x * scale,
+                        center.y - rotated[ib as usize].y * scale,
+                    );
+                    let p2 = Pos2::new(
+                        center.x + rotated[ic as usize].x * scale,
+                        center.y - rotated[ic as usize].y * scale,
+                    );
+                    let mat = geo
+                        .tri_materials
+                        .get(ti)
+                        .copied()
+                        .unwrap_or(geometry::SurfaceMaterial::Concrete);
+                    let mat_rgba = mat.base_rgba();
+                    let ndotl = nu.dot(key_dir).clamp(0.0, 1.0);
+                    let tint = if is_skinned {
+                        // Realistic dual-light + hemisphere + subtle material specular CAD shading
+                        let fill = nu.dot(fill_dir).clamp(0.0, 1.0);
+                        let hemi = 0.28 + 0.14 * (nu.y * 0.5 + 0.5);
+                        let (spec_w, spec_pow) = match mat {
+                            geometry::SurfaceMaterial::Glazing => (0.48_f32, 48.0_f32),
+                            geometry::SurfaceMaterial::WaterChannel => (0.36, 36.0),
+                            geometry::SurfaceMaterial::SolarArray => (0.34, 32.0),
+                            geometry::SurfaceMaterial::Steel | geometry::SurfaceMaterial::Copper => {
+                                (0.28, 28.0)
+                            }
+                            geometry::SurfaceMaterial::WhiteDome
+                            | geometry::SurfaceMaterial::Composite => (0.14, 22.0),
+                            _ => (0.04, 14.0),
+                        };
+                        let spec = nu.dot(half_vec).clamp(0.0, 1.0).powf(spec_pow) * spec_w;
+                        let lit = (hemi + 0.62 * ndotl + 0.18 * fill).clamp(0.18, 1.15);
+                        let r = (mat_rgba[0] as f32 * lit + 225.0 * spec).clamp(0.0, 255.0) as u8;
+                        let g = (mat_rgba[1] as f32 * lit + 232.0 * spec).clamp(0.0, 255.0) as u8;
+                        let b = (mat_rgba[2] as f32 * lit + 242.0 * spec).clamp(0.0, 255.0) as u8;
+                        Color32::from_rgba_unmultiplied(r, g, b, mat_rgba[3].min(fill_alpha))
+                    } else if matches!(theme, StyleTheme::CrispModern | StyleTheme::NostromoBlueprint) {
+                        let shade = 0.20 + 0.32 * ndotl;
+                        Color32::from_rgba_unmultiplied(
+                            (bg_mix.r() as f32 * (1.0 - shade) + mat_rgba[0] as f32 * shade * 0.72) as u8,
+                            (bg_mix.g() as f32 * (1.0 - shade) + mat_rgba[1] as f32 * shade * 0.72) as u8,
+                            (bg_mix.b() as f32 * (1.0 - shade) + mat_rgba[2] as f32 * shade * 0.72) as u8,
+                            fill_alpha,
+                        )
+                    } else {
+                        // Phosphor tactical themes keep clean dark occluded silhouette fills tinted gently by accent
+                        let accent_w = 0.08 + 0.16 * ndotl;
+                        Color32::from_rgba_unmultiplied(
+                            (bg_mix.r() as f32 * (1.0 - accent_w) + pal.accent.r() as f32 * accent_w) as u8,
+                            (bg_mix.g() as f32 * (1.0 - accent_w) + pal.accent.g() as f32 * accent_w) as u8,
+                            (bg_mix.b() as f32 * (1.0 - accent_w) + pal.accent.b() as f32 * accent_w) as u8,
+                            fill_alpha,
+                        )
+                    };
+                    // Raw egui::Mesh triangles avoid epaint convex_polygon AA feathering spikes on sharp nose cones!
+                    let base = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(p0, tint);
+                    mesh.colored_vertex(p1, tint);
+                    mesh.colored_vertex(p2, tint);
+                    mesh.add_triangle(base, base + 1, base + 2);
+                }
+                if !mesh.indices.is_empty() {
+                    painter.add(egui::Shape::mesh(mesh));
+                }
             }
 
             // Compute exact face-adjacency silhouette vs visible vs hidden flags per technical edge
@@ -1089,7 +1164,31 @@ pub fn draw_wireframe_viewport(
             (back_facing || (e.kind == EdgeKind::Detail && z_norm < 0.34), false)
         };
 
-        let (base_col, width) = if is_obscured {
+        // In SKINNED mode, omit occluded back edges and keep only subtle crisp dark contour creases
+        if is_skinned && is_obscured {
+            continue;
+        }
+
+        let (base_col, width) = if is_skinned {
+            let a = if is_sil_edge {
+                86u8
+            } else if e.kind == EdgeKind::Structural {
+                44u8
+            } else {
+                26u8
+            };
+            (
+                Color32::from_rgba_unmultiplied(12, 16, 22, a),
+                if is_sil_edge { 0.85_f32 } else { 0.50_f32 },
+            )
+        } else if is_xray && is_obscured {
+            // Transparent X-Ray illuminates obscured internal ribs & back edges cleanly
+            let a = (68.0 + 42.0 * z_norm).clamp(0.0, 255.0) as u8;
+            (
+                Color32::from_rgba_unmultiplied(pal.info.r(), pal.info.g(), pal.info.b(), a),
+                0.68_f32 * stroke_mul,
+            )
+        } else if is_obscured {
             (
                 Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 36),
                 0.52_f32 * stroke_mul,
@@ -1149,7 +1248,11 @@ pub fn draw_wireframe_viewport(
             }
         };
 
-        if glow_alpha > 0 && !is_obscured && matches!(e.kind, EdgeKind::Silhouette | EdgeKind::Accent) {
+        if glow_alpha > 0
+            && !is_skinned
+            && !is_obscured
+            && matches!(e.kind, EdgeKind::Silhouette | EdgeKind::Accent)
+        {
             let gcol = Color32::from_rgba_unmultiplied(
                 base_col.r(),
                 base_col.g(),
@@ -1245,11 +1348,11 @@ pub fn draw_wireframe_viewport(
         StrokeKind::Inside,
     );
 
-    // Optional camera & zoom preset bar underneath (used in Full Engineering Dossier modal)
-    if show_view_buttons {
-        ui.add_space(4.0_f32);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0_f32;
+    // Camera & [WIRE | X-RAY | SKINNED] mode toggle pills underneath the viewport
+    ui.add_space(4.0_f32);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0_f32;
+        if show_view_buttons {
             for (lbl, target_az, target_el, auto) in [
                 ("ISO", 34.0_f32, 20.0_f32, true),
                 ("PLAN", 0.0_f32, 85.0_f32, false),
@@ -1307,8 +1410,33 @@ pub fn draw_wireframe_viewport(
             {
                 view = WireframeViewState::default();
             }
-        });
-    }
+            ui.add_space(4.0_f32);
+        }
+
+        // [WIRE] [X-RAY] [SKINNED] CAD display mode toggle pills (available on every site & aircraft!)
+        for mode in WireframeRenderMode::ALL {
+            let active = view.render_mode == mode;
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(mode.label())
+                            .font(FontId::monospace(8.2_f32))
+                            .strong()
+                            .color(if active { pal.accent_bright } else { pal.text_dim }),
+                    )
+                    .fill(if active { pal.bg_active } else { pal.bg_deep })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if active { pal.accent } else { pal.border_dim },
+                    ))
+                    .corner_radius(CornerRadius::same(1)),
+                )
+                .clicked()
+            {
+                view.render_mode = mode;
+            }
+        }
+    });
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, view));
     response

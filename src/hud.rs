@@ -19,7 +19,7 @@ use egui::{
     TopBottomPanel, Ui, Vec2, Visuals,
 };
 
-use crate::camera::{CameraViewMode, PlanetCamera};
+use crate::camera::{CameraViewMode, ChaseCameraAngle, PlanetCamera};
 use crate::config::{
     ApiKeyField, AppConfig, HudMode, LayerPreset, MapStyle, ProjectionMode, StyleTheme,
     WeatherBadgeMetric, WeatherHeatmapMode, API_KEY_SPECS,
@@ -49,6 +49,7 @@ pub struct HudAction {
     pub query_weather: Option<(String, f64, f64)>,
     pub fetch_news_detail: Option<String>,
     pub set_camera_view: Option<CameraViewMode>,
+    pub set_chase_angle: Option<ChaseCameraAngle>,
 }
 
 #[derive(Clone, Copy)]
@@ -5091,43 +5092,65 @@ fn draw_flight_camera_hud(
     };
     let is_cockpit = matches!(camera.view_mode, CameraViewMode::Cockpit(_));
     let ac = telemetry.aircraft.iter().find(|a| a.icao24 == icao);
-    let (label, alt_ft_opt, vs_fpm, spd_kt, spd_kmh, hdg_deg, pitch_deg, roll_deg, lat_deg, lon_deg) =
-        if let Some(ac) = ac {
-            let kin = ac.current_kinematics(now);
-            let name = if ac.callsign.is_empty() {
-                ac.icao24.to_uppercase()
-            } else if !ac.aircraft_type.is_empty() {
-                format!("{} · {}", ac.callsign, ac.aircraft_type)
-            } else {
-                ac.callsign.clone()
-            };
-            let alt_ft = if ac.on_ground {
-                None
-            } else {
-                Some((kin.alt_m * 3.280_84).round() as i64)
-            };
-            let vs = (ac.vertical_rate_mps * 196.850_4).round() as i64;
-            let kt = (ac.velocity_mps / 0.514_444).round() as i64;
-            let kmh = (ac.velocity_mps * 3.6).round() as i64;
-            (
-                name,
-                alt_ft,
-                vs,
-                kt,
-                kmh,
-                kin.fuselage_heading_deg,
-                kin.pitch_deg,
-                kin.roll_deg,
-                kin.lat_deg,
-                kin.lon_deg,
-            )
+    let signal_lost = ac.is_none();
+
+    struct FlightHudData {
+        label: String,
+        alt_ft_opt: Option<i64>,
+        alt_m: f64,
+        vs_fpm: i64,
+        spd_kt: i64,
+        spd_kmh: i64,
+        gs_mps: f64,
+        vr_mps: f64,
+        hdg_deg: f64,
+        track_deg: f64,
+        pitch_deg: f64,
+        roll_deg: f64,
+        lat_deg: f64,
+        lon_deg: f64,
+    }
+
+    let data = ac.map(|ac| {
+        let kin = ac.current_kinematics(now);
+        let label = if ac.callsign.is_empty() {
+            ac.icao24.to_uppercase()
+        } else if !ac.aircraft_type.is_empty() {
+            format!("{} · {}", ac.callsign, ac.aircraft_type)
         } else {
-            (icao.to_string(), None, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            ac.callsign.clone()
         };
+        let alt_ft_opt = if ac.on_ground {
+            None
+        } else {
+            Some((kin.alt_m * 3.280_84).round() as i64)
+        };
+        FlightHudData {
+            label,
+            alt_ft_opt,
+            alt_m: kin.alt_m,
+            vs_fpm: (ac.vertical_rate_mps * 196.850_4).round() as i64,
+            spd_kt: (ac.velocity_mps / 0.514_444).round() as i64,
+            spd_kmh: (ac.velocity_mps * 3.6).round() as i64,
+            gs_mps: ac.velocity_mps,
+            vr_mps: ac.vertical_rate_mps,
+            hdg_deg: kin.fuselage_heading_deg,
+            track_deg: kin.track_deg,
+            pitch_deg: kin.pitch_deg,
+            roll_deg: kin.roll_deg,
+            lat_deg: kin.lat_deg,
+            lon_deg: kin.lon_deg,
+        }
+    });
 
     let look_yaw_deg = camera.look_yaw_rad.to_degrees();
     let look_pitch_deg = camera.look_pitch_rad.to_degrees();
-    let view_hdg = (hdg_deg + look_yaw_deg).rem_euclid(360.0);
+    let hdg_for_tape = data
+        .as_ref()
+        .map(|d| d.hdg_deg)
+        .or_else(|| camera.flight_pose.map(|fp| fp.heading_deg))
+        .unwrap_or(0.0);
+    let view_hdg = (hdg_for_tape + look_yaw_deg).rem_euclid(360.0);
 
     let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::new("terra_flight_hud_gfx")));
     let cx = hud_w * 0.5_f32;
@@ -5136,20 +5159,20 @@ fn draw_flight_camera_hud(
         pal.accent_bright.r(),
         pal.accent_bright.g(),
         pal.accent_bright.b(),
-        195,
+        210,
     );
     let hud_dim = Color32::from_rgba_unmultiplied(
         pal.accent_bright.r(),
         pal.accent_bright.g(),
         pal.accent_bright.b(),
-        115,
+        130,
     );
+    let hud_shadow = Color32::from_rgba_unmultiplied(0, 0, 0, 140);
 
-    // 1. Top-Center Scrolling Compass Heading Tape (matching OSIRIS/EFIS glass cockpit look in theme palette)
+    // 1. Top-Center Scrolling Compass Heading Tape (theme-harmonized aerospace EFIS)
     let tape_y = 46.0_f32;
-    let tape_half_w = 152.0_f32;
-    let px_per_deg = 2.6_f32;
-    // Subtle dark strip backing for guaranteed readability against bright sky or satellite horizon
+    let tape_half_w = 158.0_f32;
+    let tape_px_per_deg = 2.6_f32;
     let tape_bg = Rect::from_min_max(
         Pos2::new(cx - tape_half_w - 8.0, tape_y - 14.0),
         Pos2::new(cx + tape_half_w + 8.0, tape_y + 42.0),
@@ -5157,7 +5180,7 @@ fn draw_flight_camera_hud(
     painter.rect_filled(
         tape_bg,
         CornerRadius::same(3),
-        Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 145),
+        Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 158),
     );
     painter.line_segment(
         [
@@ -5176,12 +5199,12 @@ fn draw_flight_camera_hud(
         } else if diff < -180.0 {
             diff += 360.0;
         }
-        let x = cx + (diff as f32) * px_per_deg;
+        let x = cx + (diff as f32) * tape_px_per_deg;
         if (x - cx).abs() > tape_half_w - 4.0 {
             continue;
         }
         let edge_fade = (1.0 - ((x - cx).abs() / tape_half_w).powf(2.0)).clamp(0.15, 1.0);
-        let alpha = (210.0 * edge_fade) as u8;
+        let alpha = (215.0 * edge_fade) as u8;
         let tick_col = Color32::from_rgba_unmultiplied(
             pal.accent_bright.r(),
             pal.accent_bright.g(),
@@ -5223,32 +5246,83 @@ fn draw_flight_camera_hud(
             );
         }
     }
-    // Center caret triangle
+    // Center heading caret triangle
     painter.add(egui::Shape::convex_polygon(
         vec![
             Pos2::new(cx, tape_y + 7.5),
             Pos2::new(cx - 4.5, tape_y + 13.0),
             Pos2::new(cx + 4.5, tape_y + 13.0),
         ],
-        hud_col,
+        if signal_lost { pal.err } else { hud_col },
         Stroke::NONE,
     ));
-    // TRK + Coordinates + Callsign strip below caret
-    let mode_short = if is_cockpit { "COCKPIT" } else { "CHASE 3D" };
-    painter.text(
-        Pos2::new(cx, tape_y + 21.0),
-        Align2::CENTER_CENTER,
-        format!("{mode_short} · {label} · TRK {:03.0}°", hdg_deg.rem_euclid(360.0)),
-        FontId::monospace(9.5_f32),
-        pal.accent_bright,
-    );
-    painter.text(
-        Pos2::new(cx, tape_y + 33.0),
-        Align2::CENTER_CENTER,
-        format!("{}   {}", format_lat_deg(lat_deg), format_lon_deg(lon_deg)),
-        FontId::monospace(8.2_f32),
-        pal.text_dim,
-    );
+
+    let mode_short = if is_cockpit {
+        "COCKPIT".to_string()
+    } else {
+        format!("CHASE · {}", camera.chase_angle.label())
+    };
+    if let Some(d) = &data {
+        painter.text(
+            Pos2::new(cx, tape_y + 21.0),
+            Align2::CENTER_CENTER,
+            format!(
+                "{mode_short} · {} · HDG {:03.0}° · TRK {:03.0}°",
+                d.label,
+                d.hdg_deg.rem_euclid(360.0),
+                d.track_deg.rem_euclid(360.0)
+            ),
+            FontId::monospace(9.2_f32),
+            pal.accent_bright,
+        );
+        painter.text(
+            Pos2::new(cx, tape_y + 33.0),
+            Align2::CENTER_CENTER,
+            format!("{}   {}", format_lat_deg(d.lat_deg), format_lon_deg(d.lon_deg)),
+            FontId::monospace(8.2_f32),
+            pal.text_dim,
+        );
+    } else {
+        painter.text(
+            Pos2::new(cx, tape_y + 21.0),
+            Align2::CENTER_CENTER,
+            format!("{mode_short} · {} · SIGNAL LOST", icao.to_uppercase()),
+            FontId::monospace(9.4_f32),
+            pal.err,
+        );
+        painter.text(
+            Pos2::new(cx, tape_y + 33.0),
+            Align2::CENTER_CENTER,
+            "ADS-B TRANSPONDER STREAM INTERRUPTED",
+            FontId::monospace(8.0_f32),
+            pal.warn,
+        );
+    }
+
+    // Crisp SIGNAL LOST badge when ADS-B drops (never render bogus zeros!)
+    let mut badge_y = tape_y + 52.0;
+    if signal_lost {
+        let txt = "SIGNAL LOST · NO LIVE ADS-B FIX";
+        let gal = painter.layout_no_wrap(txt.to_string(), FontId::monospace(9.2_f32), pal.err);
+        let pill = Rect::from_center_size(
+            Pos2::new(cx, badge_y),
+            gal.size() + Vec2::new(14.0, 6.0),
+        );
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 230),
+        );
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(2),
+            Stroke::new(1.2_f32, pal.err),
+            StrokeKind::Inside,
+        );
+        painter.galley(pill.min + Vec2::new(7.0, 3.0), gal, pal.err);
+        badge_y += 22.0;
+    }
+
     if look_yaw_deg.abs() > 1.0 || look_pitch_deg.abs() > 1.0 {
         let h_dir = if look_yaw_deg >= 0.0 { "RIGHT" } else { "LEFT" };
         let v_dir = if look_pitch_deg >= 0.0 { "UP" } else { "DN" };
@@ -5259,7 +5333,7 @@ fn draw_flight_camera_hud(
         );
         let gal = painter.layout_no_wrap(look_txt, FontId::monospace(8.5_f32), pal.info);
         let pill = Rect::from_center_size(
-            Pos2::new(cx, tape_y + 50.0),
+            Pos2::new(cx, badge_y),
             gal.size() + Vec2::new(10.0, 4.0),
         );
         painter.rect_filled(
@@ -5276,59 +5350,155 @@ fn draw_flight_camera_hud(
         painter.galley(pill.min + Vec2::new(5.0, 2.0), gal, pal.info);
     }
 
-    // 2. Cockpit Center Glass Instruments (Horizon Line, Pitch Ladder, SPEED KT & ALT FT Boxes)
+    // 2. Cockpit True-FOV Collimated Glass HUD (Horizon, FOV Pitch Ladder, FPM, Mach/GS & ALT/FPM)
     if is_cockpit {
-        let stroke = Stroke::new(1.3_f32, hud_col);
-        let fine = Stroke::new(1.0_f32, hud_dim);
-        let faint = Stroke::new(
-            0.9_f32,
-            Color32::from_rgba_unmultiplied(hud_col.r(), hud_col.g(), hud_col.b(), 65),
-        );
+        let stroke = Stroke::new(1.35_f32, hud_col);
+        let fine = Stroke::new(1.05_f32, hud_dim);
+        let shadow_stroke = Stroke::new(2.6_f32, hud_shadow);
 
-        // Wide subtle horizon reference guides
-        painter.line_segment([Pos2::new(cx - 260.0, cy), Pos2::new(cx - 130.0, cy)], faint);
-        painter.line_segment([Pos2::new(cx + 130.0, cy), Pos2::new(cx + 260.0, cy)], faint);
+        // True mathematical pitch-ladder scale derived from the active camera vertical FOV!
+        let fov_y = camera
+            .flight_pose
+            .map(|fp| fp.fov_y_rad as f32)
+            .unwrap_or_else(|| 68.0_f32.to_radians());
+        let px_per_deg = (hud_h * 0.5) / (fov_y * 0.5).tan() * (std::f32::consts::PI / 180.0);
+
+        // Clipped central combiner glass zone so pitch ladder never collides with tape or dock
+        let hud_clip = Rect::from_min_max(
+            Pos2::new(cx - 210.0, (tape_y + 62.0).min(cy - 60.0)),
+            Pos2::new(cx + 210.0, (hud_h - 120.0).max(cy + 60.0)),
+        );
+        let hud_p = painter.with_clip_rect(hud_clip);
 
         // Center aircraft boresight watermark (-v-)
-        painter.line_segment([Pos2::new(cx - 22.0, cy), Pos2::new(cx - 8.0, cy)], stroke);
-        painter.line_segment([Pos2::new(cx - 8.0, cy), Pos2::new(cx, cy + 7.0)], stroke);
-        painter.line_segment([Pos2::new(cx, cy + 7.0), Pos2::new(cx + 8.0, cy)], stroke);
-        painter.line_segment([Pos2::new(cx + 8.0, cy), Pos2::new(cx + 22.0, cy)], stroke);
+        for &(a, b) in &[
+            (Pos2::new(cx - 20.0, cy), Pos2::new(cx - 7.0, cy)),
+            (Pos2::new(cx - 7.0, cy), Pos2::new(cx, cy + 6.0)),
+            (Pos2::new(cx, cy + 6.0), Pos2::new(cx + 7.0, cy)),
+            (Pos2::new(cx + 7.0, cy), Pos2::new(cx + 20.0, cy)),
+        ] {
+            hud_p.line_segment([a, b], shadow_stroke);
+            hud_p.line_segment([a, b], stroke);
+        }
 
-        // Artificial horizon & pitch ladder tilted by bank angle
-        let bank_rad = -(roll_deg as f32).to_radians();
-        let pitch_px = (pitch_deg as f32).clamp(-20.0, 20.0) * 5.0_f32;
-        let (sb, cb) = bank_rad.sin_cos();
-        let rot = |dx: f32, dy: f32| {
-            Pos2::new(cx + dx * cb - dy * sb, cy + pitch_px + dx * sb + dy * cb)
-        };
-        painter.line_segment([rot(-96.0, 0.0), rot(-34.0, 0.0)], fine);
-        painter.line_segment([rot(34.0, 0.0), rot(96.0, 0.0)], fine);
-        for &p_deg in &[-10.0_f32, -5.0, 5.0, 10.0] {
-            let py = -p_deg * 5.0;
-            let hw = if p_deg.abs() > 7.5 { 44.0 } else { 32.0 };
-            painter.line_segment([rot(-hw, py), rot(-18.0, py)], fine);
-            painter.line_segment([rot(18.0, py), rot(hw, py)], fine);
-            if p_deg.abs() > 7.5 {
-                let lbl = format!("{:+.0}", p_deg);
-                painter.text(rot(-hw - 12.0, py), Align2::CENTER_CENTER, &lbl, FontId::monospace(8.0), hud_dim);
-                painter.text(rot(hw + 12.0, py), Align2::CENTER_CENTER, &lbl, FontId::monospace(8.0), hud_dim);
+        if let Some(d) = &data {
+            // Collimated artificial horizon & pitch ladder using true FOV scale + head-look offset
+            let bank_rad = -(d.roll_deg as f32).to_radians();
+            let pitch_px = ((d.pitch_deg - look_pitch_deg) as f32) * px_per_deg;
+            let yaw_px = -(look_yaw_deg as f32) * px_per_deg;
+            let (sb, cb) = bank_rad.sin_cos();
+            let rot = |dx: f32, dy: f32| {
+                let py = dy + pitch_px;
+                Pos2::new(cx + yaw_px + dx * cb - py * sb, cy + dx * sb + py * cb)
+            };
+
+            // Extended horizon reference line (0° pitch)
+            for &(x0, x1) in &[(-135.0_f32, -32.0_f32), (32.0, 135.0)] {
+                let a = rot(x0, 0.0);
+                let b = rot(x1, 0.0);
+                hud_p.line_segment([a, b], shadow_stroke);
+                hud_p.line_segment([a, b], fine);
+            }
+
+            // FOV-calibrated pitch rungs (-20°..+20° in 5° steps; solid climb, dashed descent)
+            for p_step in -4..=4 {
+                if p_step == 0 {
+                    continue;
+                }
+                let p_deg = (p_step * 5) as f32;
+                let py = -p_deg * px_per_deg;
+                let hw = if p_step % 2 == 0 { 46.0_f32 } else { 32.0_f32 };
+                let tick_dir = if p_deg > 0.0 { 4.5_f32 } else { -4.5_f32 };
+                for side in [-1.0_f32, 1.0] {
+                    let inner = side * 18.0;
+                    let outer = side * hw;
+                    if p_deg > 0.0 {
+                        let a = rot(inner, py);
+                        let b = rot(outer, py);
+                        hud_p.line_segment([a, b], shadow_stroke);
+                        hud_p.line_segment([a, b], fine);
+                    } else {
+                        // Dashed negative-pitch bar (standard aviation HUD convention)
+                        let mid1 = side * (18.0 + (hw - 18.0) * 0.42);
+                        let mid2 = side * (18.0 + (hw - 18.0) * 0.62);
+                        for &(s0, s1) in &[(inner, mid1), (mid2, outer)] {
+                            let a = rot(s0, py);
+                            let b = rot(s1, py);
+                            hud_p.line_segment([a, b], shadow_stroke);
+                            hud_p.line_segment([a, b], fine);
+                        }
+                    }
+                    // Horizon-pointing inner tick
+                    hud_p.line_segment([rot(inner, py), rot(inner, py + tick_dir)], fine);
+                }
+                if p_step % 2 == 0 {
+                    let lbl = format!("{:+.0}", p_deg);
+                    hud_p.text(
+                        rot(-hw - 14.0, py),
+                        Align2::CENTER_CENTER,
+                        &lbl,
+                        FontId::monospace(8.0_f32),
+                        hud_dim,
+                    );
+                    hud_p.text(
+                        rot(hw + 14.0, py),
+                        Align2::CENTER_CENTER,
+                        &lbl,
+                        FontId::monospace(8.0_f32),
+                        hud_dim,
+                    );
+                }
+            }
+
+            // Razor-sharp Collimated Flight Path Marker (velocity vector circle + gull wings + tail fin)
+            if let Some((dx_norm, dy_norm)) =
+                camera.velocity_vector_screen_offset(d.track_deg, d.gs_mps, d.vr_mps)
+            {
+                let fpm = Pos2::new(
+                    cx + dx_norm * (hud_w * 0.5),
+                    cy + dy_norm * (hud_h * 0.5),
+                );
+                let r = 6.5_f32;
+                let fpm_col = pal.accent_bright;
+                let fpm_stroke = Stroke::new(1.55_f32, fpm_col);
+                hud_p.circle_stroke(fpm, r, Stroke::new(2.8_f32, hud_shadow));
+                hud_p.circle_stroke(fpm, r, fpm_stroke);
+                for &(a, b) in &[
+                    // Left & right velocity vector gull wings
+                    (Pos2::new(fpm.x - r - 11.0, fpm.y), Pos2::new(fpm.x - r, fpm.y)),
+                    (Pos2::new(fpm.x + r, fpm.y), Pos2::new(fpm.x + r + 11.0, fpm.y)),
+                    // Top dorsal fin
+                    (Pos2::new(fpm.x, fpm.y - r), Pos2::new(fpm.x, fpm.y - r - 6.5)),
+                ] {
+                    hud_p.line_segment([a, b], shadow_stroke);
+                    hud_p.line_segment([a, b], fpm_stroke);
+                }
+                let fpa_deg = d.vr_mps.atan2(d.gs_mps.max(1.0)).to_degrees();
+                if fpa_deg.abs() >= 0.4 {
+                    hud_p.text(
+                        Pos2::new(fpm.x + r + 15.0, fpm.y),
+                        Align2::LEFT_CENTER,
+                        format!("{:+.1}°", fpa_deg),
+                        FontId::monospace(7.8_f32),
+                        fpm_col,
+                    );
+                }
             }
         }
 
-        // Flanking Tactical Readout Boxes: Left SPEED KT & Right ALT FT (+ VS FPM)
-        let box_offset_x = (hud_w * 0.145).clamp(112.0, 195.0);
+        // Flanking Tactical Readout Boxes: Left GS / MACH & Right ALT FT / VS FPM
+        let box_offset_x = (hud_w * 0.155).clamp(118.0, 212.0);
         let draw_hud_box = |center_x: f32, hdr: &str, big: &str, sub: &str, accent: Color32| {
-            let rect = Rect::from_center_size(Pos2::new(center_x, cy + 4.0), Vec2::new(88.0, 48.0));
+            let rect = Rect::from_center_size(Pos2::new(center_x, cy + 4.0), Vec2::new(98.0, 50.0));
             painter.rect_filled(
                 rect,
                 CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 196),
+                Color32::from_rgba_unmultiplied(pal.bg_deep.r(), pal.bg_deep.g(), pal.bg_deep.b(), 202),
             );
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(2),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 175)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 180)),
                 StrokeKind::Inside,
             );
             painter.text(
@@ -5339,50 +5509,60 @@ fn draw_flight_camera_hud(
                 pal.text_dim,
             );
             painter.text(
-                Pos2::new(rect.center().x, rect.top() + 24.0),
+                Pos2::new(rect.center().x, rect.top() + 24.5),
                 Align2::CENTER_CENTER,
                 big,
-                FontId::monospace(13.5_f32),
+                FontId::monospace(13.2_f32),
                 accent,
             );
             painter.text(
                 Pos2::new(rect.center().x, rect.bottom() - 8.5),
                 Align2::CENTER_CENTER,
                 sub,
-                FontId::monospace(8.0_f32),
+                FontId::monospace(7.8_f32),
                 pal.text,
             );
         };
 
-        draw_hud_box(
-            cx - box_offset_x,
-            "SPEED KT",
-            &format!("{spd_kt}"),
-            &format!("{spd_kmh} KM/H"),
-            pal.accent_bright,
-        );
-        let alt_big = alt_ft_opt
-            .map(format_commas_i64)
-            .unwrap_or_else(|| "GND".to_string());
-        let vs_sub = if alt_ft_opt.is_none() {
-            "ON GROUND".to_string()
-        } else if vs_fpm > 50 {
-            format!("↑ {} FPM", format_commas_i64(vs_fpm))
-        } else if vs_fpm < -50 {
-            format!("↓ {} FPM", format_commas_i64(vs_fpm.abs()))
+        if let Some(d) = &data {
+            // ISA speed of sound at current altitude for accurate Mach display
+            let temp_k = (288.15 - 0.0065 * d.alt_m.clamp(0.0, 11_000.0)).max(216.65);
+            let a_sound = (1.4 * 287.05 * temp_k).sqrt();
+            let mach = (d.gs_mps / a_sound).clamp(0.0, 4.0);
+            let spd_sub = if d.alt_ft_opt.unwrap_or(0) >= 15_000 && mach >= 0.25 {
+                format!("M{mach:.2} · {} KM/H", d.spd_kmh)
+            } else {
+                format!("{} KM/H", d.spd_kmh)
+            };
+            draw_hud_box(
+                cx - box_offset_x,
+                "GS KT",
+                &format!("{}", d.spd_kt),
+                &spd_sub,
+                pal.accent_bright,
+            );
+
+            let alt_big = d
+                .alt_ft_opt
+                .map(format_commas_i64)
+                .unwrap_or_else(|| "GND".to_string());
+            let vs_sub = if d.alt_ft_opt.is_none() {
+                "ON GROUND".to_string()
+            } else if d.vs_fpm > 50 {
+                format!("+{} FPM", format_commas_i64(d.vs_fpm))
+            } else if d.vs_fpm < -50 {
+                format!("-{} FPM", format_commas_i64(d.vs_fpm.abs()))
+            } else {
+                "LEVEL".to_string()
+            };
+            draw_hud_box(cx + box_offset_x, "ALT FT", &alt_big, &vs_sub, pal.info);
         } else {
-            "LEVEL".to_string()
-        };
-        draw_hud_box(
-            cx + box_offset_x,
-            "ALT FT",
-            &alt_big,
-            &vs_sub,
-            pal.info,
-        );
+            draw_hud_box(cx - box_offset_x, "GS KT", "---", "SIGNAL LOST", pal.err);
+            draw_hud_box(cx + box_offset_x, "ALT FT", "---", "NO ADS-B", pal.err);
+        }
     }
 
-    // 3. Bottom-Center Flight Control Dock ([RESET LOOK] [MAP | SAT | HYB] [COCKPIT | CHASE 3D] [EXIT])
+    // 3. Bottom-Center Flight Control Dock ([RESET LOOK] [MAP | SAT | HYB] [COCKPIT | CHASE 3D] [ANGLE] [EXIT])
     Area::new(Id::new("terra_flight_camera_dock"))
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0_f32, -64.0_f32))
         .order(Order::Middle)
@@ -5393,7 +5573,7 @@ fn draw_flight_camera_hud(
                     pal.bg_deep.r(),
                     pal.bg_deep.g(),
                     pal.bg_deep.b(),
-                    225,
+                    228,
                 ))
                 .stroke(Stroke::new(
                     1.0_f32,
@@ -5495,6 +5675,39 @@ fn draw_flight_camera_hud(
                             .corner_radius(CornerRadius::same(1));
                             if ui.add(chase_btn).clicked() && is_cockpit {
                                 action.set_camera_view = Some(CameraViewMode::Chase(icao.to_string()));
+                            }
+
+                            // Chase Camera Angle presets ([REAR 3/4 | CLOSE | WING | TOP])
+                            if !is_cockpit {
+                                draw_vsep(ui, pal);
+                                for angle in ChaseCameraAngle::ALL {
+                                    let active = camera.chase_angle == angle;
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(angle.label())
+                                                    .font(FontId::monospace(8.2_f32))
+                                                    .strong()
+                                                    .color(if active {
+                                                        pal.accent_bright
+                                                    } else {
+                                                        pal.text_dim
+                                                    }),
+                                            )
+                                            .fill(if active { pal.bg_active } else { pal.bg_deep })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if active { pal.info } else { pal.border_dim },
+                                            ))
+                                            .corner_radius(CornerRadius::same(1)),
+                                        )
+                                        .on_hover_text("Switch 3D chase camera preset angle")
+                                        .clicked()
+                                        && !active
+                                    {
+                                        action.set_chase_angle = Some(angle);
+                                    }
+                                }
                             }
 
                             draw_vsep(ui, pal);

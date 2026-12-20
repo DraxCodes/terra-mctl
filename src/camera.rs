@@ -21,6 +21,67 @@ pub enum CameraViewMode {
     Chase(String),
 }
 
+/// Curated chase-camera viewing angles for inspecting the 3D PBR aircraft in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChaseCameraAngle {
+    /// Elevated rear 3/4 view showcasing 3D fuselage contour, engines & livery (default).
+    #[default]
+    RearQuarter,
+    /// Tight trailing tail chase view.
+    CloseTail,
+    /// Starboard wingtip/engine cinematic profile view.
+    WingView,
+    /// High tactical overhead chase angle.
+    Overhead,
+}
+
+impl ChaseCameraAngle {
+    pub const ALL: [ChaseCameraAngle; 4] = [
+        Self::RearQuarter,
+        Self::CloseTail,
+        Self::WingView,
+        Self::Overhead,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::RearQuarter => Self::CloseTail,
+            Self::CloseTail => Self::WingView,
+            Self::WingView => Self::Overhead,
+            Self::Overhead => Self::RearQuarter,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RearQuarter => "REAR 3/4",
+            Self::CloseTail => "CLOSE",
+            Self::WingView => "WING",
+            Self::Overhead => "TOP",
+        }
+    }
+
+    /// `(azimuth_offset_rad, pitch_offset_rad, distance_multiplier)` relative to tail-rear axis.
+    pub fn preset_offsets(self) -> (f64, f64, f64) {
+        match self {
+            Self::RearQuarter => (24.0_f64.to_radians(), 0.06, 1.00),
+            Self::CloseTail => (0.0, -0.07, 0.72),
+            Self::WingView => (74.0_f64.to_radians(), -0.04, 0.86),
+            Self::Overhead => (12.0_f64.to_radians(), 0.74, 1.24),
+        }
+    }
+}
+
+/// Analytic critically damped 2nd-order spring step (stable for any `dt > 0`, zero overshoot).
+#[inline]
+fn critically_damped_step(value: f64, target: f64, vel: &mut f64, omega: f64, dt: f64) -> f64 {
+    let delta = value - target;
+    let exp = (-omega * dt).exp();
+    let new_delta = (delta + (*vel + omega * delta) * dt) * exp;
+    *vel = (*vel - (*vel + omega * delta) * omega * dt) * exp;
+    target + new_delta
+}
+
 impl CameraViewMode {
     pub fn followed_aircraft(&self) -> Option<&str> {
         match self {
@@ -236,8 +297,13 @@ pub struct PlanetCamera {
     pub flat_zoom: f64,
     pub target_flat_zoom: f64,
 
+    /// Tilted 3D orbital inspection angle in degrees (`0.0` = nadir, up to `55.0` oblique skyline view)
+    pub tilt_deg: f64,
+    pub target_tilt_deg: f64,
+
     /// Active flight camera mode (Orbital / Cockpit / Chase) + smoothed flight pose
     pub view_mode: CameraViewMode,
+    pub chase_angle: ChaseCameraAngle,
     pub flight_pose: Option<FlightCameraPose>,
     pub look_yaw_rad: f64,
     pub look_pitch_rad: f64,
@@ -245,6 +311,15 @@ pub struct PlanetCamera {
     smooth_flight_hdg_deg: Option<f64>,
     smooth_flight_pitch_deg: f64,
     smooth_flight_roll_deg: f64,
+    flight_hdg_vel: f64,
+    flight_pitch_vel: f64,
+    flight_roll_vel: f64,
+    smooth_chase_yaw: f64,
+    smooth_chase_pitch: f64,
+    smooth_chase_dist: f64,
+    chase_yaw_vel: f64,
+    chase_pitch_vel: f64,
+    chase_dist_vel: f64,
 }
 
 impl PlanetCamera {
@@ -273,7 +348,10 @@ impl PlanetCamera {
             target_flat_center: Vec2::ZERO,
             flat_zoom: 1.0,
             target_flat_zoom: 1.0,
+            tilt_deg: 0.0,
+            target_tilt_deg: 0.0,
             view_mode: CameraViewMode::Orbital,
+            chase_angle: ChaseCameraAngle::RearQuarter,
             flight_pose: None,
             look_yaw_rad: 0.0,
             look_pitch_rad: 0.0,
@@ -281,7 +359,36 @@ impl PlanetCamera {
             smooth_flight_hdg_deg: None,
             smooth_flight_pitch_deg: 0.0,
             smooth_flight_roll_deg: 0.0,
+            flight_hdg_vel: 0.0,
+            flight_pitch_vel: 0.0,
+            flight_roll_vel: 0.0,
+            smooth_chase_yaw: ChaseCameraAngle::RearQuarter.preset_offsets().0,
+            smooth_chase_pitch: ChaseCameraAngle::RearQuarter.preset_offsets().1,
+            smooth_chase_dist: ChaseCameraAngle::RearQuarter.preset_offsets().2,
+            chase_yaw_vel: 0.0,
+            chase_pitch_vel: 0.0,
+            chase_dist_vel: 0.0,
         }
+    }
+
+    /// Adjusts the 3D orbital inspection camera tilt angle (`0.0..=55.0` degrees).
+    pub fn set_tilt_delta(&mut self, d_deg: f64) {
+        self.target_tilt_deg = (self.target_tilt_deg + d_deg).clamp(0.0, 55.0);
+    }
+
+    pub fn set_tilt_deg(&mut self, deg: f64) {
+        self.target_tilt_deg = deg.clamp(0.0, 55.0);
+    }
+
+    pub fn set_chase_angle(&mut self, angle: ChaseCameraAngle) {
+        self.chase_angle = angle;
+        self.look_yaw_rad = 0.0;
+        self.look_pitch_rad = 0.0;
+        self.chase_dist_mul = 1.0;
+    }
+
+    pub fn cycle_chase_angle(&mut self) {
+        self.set_chase_angle(self.chase_angle.next());
     }
 
     pub fn set_view_mode(&mut self, mode: CameraViewMode) {
@@ -300,6 +407,16 @@ impl PlanetCamera {
                 self.smooth_flight_hdg_deg = None;
                 self.smooth_flight_pitch_deg = 0.0;
                 self.smooth_flight_roll_deg = 0.0;
+                self.flight_hdg_vel = 0.0;
+                self.flight_pitch_vel = 0.0;
+                self.flight_roll_vel = 0.0;
+                let (py, pp, pd) = self.chase_angle.preset_offsets();
+                self.smooth_chase_yaw = py;
+                self.smooth_chase_pitch = pp;
+                self.smooth_chase_dist = pd;
+                self.chase_yaw_vel = 0.0;
+                self.chase_pitch_vel = 0.0;
+                self.chase_dist_vel = 0.0;
             }
         } else {
             if let Some(fp) = self.flight_pose {
@@ -311,6 +428,9 @@ impl PlanetCamera {
             }
             self.flight_pose = None;
             self.smooth_flight_hdg_deg = None;
+            self.flight_hdg_vel = 0.0;
+            self.flight_pitch_vel = 0.0;
+            self.flight_roll_vel = 0.0;
         }
         self.view_mode = mode;
     }
@@ -345,18 +465,43 @@ impl PlanetCamera {
             return;
         }
         let dt = dt_sec.clamp(0.001, 0.1) as f64;
-        let k = 1.0 - (-(if is_cockpit { 7.0 } else { 5.5 }) * dt).exp();
+        // Critically damped spring frequencies: responsive in cockpit, cinematic lag in chase cam!
+        let omega_att = if is_cockpit { 10.5 } else { 6.2 };
+        let omega_roll = if is_cockpit { 10.0 } else { 4.8 };
 
         let sm_hdg = match self.smooth_flight_hdg_deg {
             Some(prev) => {
                 let diff = ((heading_deg - prev + 540.0).rem_euclid(360.0)) - 180.0;
-                (prev + diff * k).rem_euclid(360.0)
+                let unwrapped_target = prev + diff;
+                critically_damped_step(
+                    prev,
+                    unwrapped_target,
+                    &mut self.flight_hdg_vel,
+                    omega_att,
+                    dt,
+                )
+                .rem_euclid(360.0)
             }
-            None => heading_deg.rem_euclid(360.0),
+            None => {
+                self.flight_hdg_vel = 0.0;
+                heading_deg.rem_euclid(360.0)
+            }
         };
         self.smooth_flight_hdg_deg = Some(sm_hdg);
-        self.smooth_flight_pitch_deg += (pitch_deg - self.smooth_flight_pitch_deg) * k;
-        self.smooth_flight_roll_deg += (roll_deg - self.smooth_flight_roll_deg) * k;
+        self.smooth_flight_pitch_deg = critically_damped_step(
+            self.smooth_flight_pitch_deg,
+            pitch_deg,
+            &mut self.flight_pitch_vel,
+            omega_att,
+            dt,
+        );
+        self.smooth_flight_roll_deg = critically_damped_step(
+            self.smooth_flight_roll_deg,
+            roll_deg,
+            &mut self.flight_roll_vel,
+            omega_roll,
+            dt,
+        );
 
         let visual_alt_m = Self::FLIGHT_GROUND_DATUM_M + real_alt_m.max(0.0);
         let origin_world = geodetic_to_world_dvec3(lat_deg, lon_deg, visual_alt_m);
@@ -380,24 +525,56 @@ impl PlanetCamera {
             let target = eye + look_world * (500.0 / WGS84_A_M);
             (eye, target, body.y_axis, 68.0_f64.to_radians(), 12.0)
         } else {
-            // Orbitable chase camera behind & slightly above the 3D skinned aircraft
-            let base = chase_offset_local.as_dvec3() * self.chase_dist_mul.clamp(0.55, 3.2);
+            // Critically damped Chase Cam preset + user orbit + gentle banking lag feel
+            let (preset_yaw, preset_pitch, preset_dist) = self.chase_angle.preset_offsets();
+            let target_yaw = preset_yaw + self.look_yaw_rad;
+            let target_pitch = preset_pitch + self.look_pitch_rad;
+            let target_dist = (preset_dist * self.chase_dist_mul).clamp(0.50, 3.4);
+
+            // Shortest angular delta for damped yaw transitions across presets
+            let yaw_diff = ((target_yaw - self.smooth_chase_yaw + std::f64::consts::PI)
+                .rem_euclid(std::f64::consts::TAU))
+                - std::f64::consts::PI;
+            self.smooth_chase_yaw = critically_damped_step(
+                self.smooth_chase_yaw,
+                self.smooth_chase_yaw + yaw_diff,
+                &mut self.chase_yaw_vel,
+                6.5,
+                dt,
+            );
+            self.smooth_chase_pitch = critically_damped_step(
+                self.smooth_chase_pitch,
+                target_pitch,
+                &mut self.chase_pitch_vel,
+                6.5,
+                dt,
+            );
+            self.smooth_chase_dist = critically_damped_step(
+                self.smooth_chase_dist,
+                target_dist,
+                &mut self.chase_dist_vel,
+                6.5,
+                dt,
+            );
+
+            let base = chase_offset_local.as_dvec3() * self.smooth_chase_dist;
             let dist_xz = base.x.hypot(base.z).max(12.0);
             let base_pitch = (base.y / dist_xz).atan();
-            let orb_pitch = (base_pitch + self.look_pitch_rad).clamp(-0.65, 1.15);
-            let orb_yaw = self.look_yaw_rad;
+            let orb_pitch = (base_pitch + self.smooth_chase_pitch).clamp(-0.60, 1.25);
+            // Subtle bank-induced trailing yaw swing makes turns look naturally alive
+            let bank_lag_yaw = -(self.smooth_flight_roll_deg.to_radians() * 0.14).clamp(-0.14, 0.14);
+            let orb_yaw = self.smooth_chase_yaw + bank_lag_yaw;
             let total_dist = base.length().max(16.0);
             let (sy, cy) = orb_yaw.sin_cos();
             let (sp, cp) = orb_pitch.sin_cos();
-            // Behind aircraft at yaw=0 -> local (-X, +Y, 0)
+            // Behind aircraft at yaw=0 -> local (-X, +Y, 0); +yaw orbits starboard so rear 3/4 shows flank
             let local_off = DVec3::new(-cy * cp * total_dist, sp * total_dist, sy * cp * total_dist);
-            // Keep chase camera upright with local ENU up blended with gentle bank feel
             let (_, _, enu_up) = enu_basis(lat_deg, lon_deg);
             let eye = origin_world + body * local_off / WGS84_A_M;
-            let target = origin_world + body.x_axis * (6.0 / WGS84_A_M);
-            let up = enu_up.lerp(body.y_axis, 0.35).normalize();
-            let near_m = (total_dist * 0.12).clamp(3.0, 20.0);
-            (eye, target, up, 52.0_f64.to_radians(), near_m)
+            let target = origin_world + body.x_axis * (4.5 / WGS84_A_M);
+            let up = enu_up.lerp(body.y_axis, 0.28).normalize();
+            let near_m = (total_dist * 0.10).clamp(2.5, 20.0);
+            (eye, target, up, 50.0_f64.to_radians(), near_m)
         };
 
         // Keep orbital/tile-streaming lat/lon/altitude synced to the aircraft!
@@ -431,12 +608,54 @@ impl PlanetCamera {
         });
     }
 
+    /// Projects the aircraft's true 3D ENU velocity vector into the active flight camera's
+    /// normalized half-screen coordinates `(dx_norm, dy_norm)` (`+x` right, `+y` down),
+    /// matching the exact camera FOV and head-look orientation for collimated FPM HUD rendering.
+    /// Multiply by `(hud_w * 0.5, hud_h * 0.5)` to obtain pixel offset from screen center.
+    pub fn velocity_vector_screen_offset(
+        &self,
+        track_deg: f64,
+        gs_mps: f64,
+        vr_mps: f64,
+    ) -> Option<(f32, f32)> {
+        let fp = self.flight_pose?;
+        let speed = gs_mps.hypot(vr_mps);
+        if !speed.is_finite() || speed < 5.0 {
+            return None;
+        }
+        let (east, north, up) = enu_basis(fp.lat_deg, fp.lon_deg);
+        let trk = track_deg.to_radians();
+        let horiz = north * trk.cos() + east * trk.sin();
+        let vel_world = (horiz * gs_mps + up * vr_mps) / speed;
+
+        let fwd = (fp.target_world - fp.eye_world).normalize();
+        let right = fwd.cross(fp.up_world).normalize();
+        let cam_up = right.cross(fwd).normalize();
+
+        let vz = vel_world.dot(fwd);
+        if vz <= 0.15 {
+            return None;
+        }
+        let vx = vel_world.dot(right);
+        let vy = vel_world.dot(cam_up);
+
+        let tan_half_y = (fp.fov_y_rad * 0.5).tan().max(1e-4);
+        let tan_half_x = tan_half_y * self.aspect.max(0.1);
+        let dx_norm = (vx / vz) / tan_half_x;
+        let dy_norm = -(vy / vz) / tan_half_y;
+        if dx_norm.abs() > 1.25 || dy_norm.abs() > 1.25 {
+            return None;
+        }
+        Some((dx_norm as f32, dy_norm as f32))
+    }
+
     pub fn set_projection(&mut self, mode: ProjectionMode) {
         self.target_morph = match mode {
             ProjectionMode::Globe3D => 0.0,
             ProjectionMode::FlatMctl => 1.0,
         };
         if mode == ProjectionMode::FlatMctl {
+            self.target_tilt_deg = 0.0;
             // Preserve current focus if zoomed in, or frame full world cleanly at overview
             if self.altitude_km > 9_000.0 {
                 self.target_flat_center = Vec2::ZERO;
@@ -452,6 +671,7 @@ impl PlanetCamera {
         self.focus_on(lat_deg, lon_deg, Some(altitude_km));
         self.target_flat_center = Vec2::ZERO;
         self.target_flat_zoom = 1.0;
+        self.target_tilt_deg = 0.0;
     }
 
     /// Shortest-longitude smooth Fly-To with automatic high-altitude clearance for orbital targets
@@ -593,6 +813,9 @@ impl PlanetCamera {
         let log_tfz = self.target_flat_zoom.ln();
         self.flat_zoom = (log_fz + (log_tfz - log_fz) * k).exp();
 
+        self.target_tilt_deg = self.target_tilt_deg.clamp(0.0, 55.0);
+        self.tilt_deg = (self.tilt_deg + (self.target_tilt_deg - self.tilt_deg) * k).clamp(0.0, 55.0);
+
         // Smooth 650ms quintic-eased 3D <-> 2D morph transition
         let step = (dt_sec / 0.65).min(1.0);
         if (self.target_morph - self.morph_linear).abs() <= step {
@@ -623,13 +846,19 @@ impl PlanetCamera {
         self.altitude_km + (flat_equiv_alt - self.altitude_km) * m
     }
 
-    /// Ellipsoid-aware 3D eye: `surface_point + geodetic_up * (altitude_km + LAND_DATUM_KM) / WGS84_A_KM`.
-    /// Offsetting by the 3.45 km land/street mesh datum ensures `altitude_km` is true height AGL above
-    /// the rendered terrain & street-tile patch so zooming to 0.8 km NEVER plunges beneath the +3.2 km land mesh!
+    /// Ellipsoid-aware 3D eye with optional tilted orbital inspection (`tilt_deg` in `0.0..=55.0`).
+    /// At `tilt_deg == 0.0`, identical to `surface_point + up * (altitude_km + 3.45) / WGS84_A_KM`.
     fn globe_eye_dvec3(&self) -> DVec3 {
         let surf = geodetic_to_world_dvec3(self.lat_deg, self.lon_deg, 0.0);
-        let (_, _, up) = enu_basis(self.lat_deg, self.lon_deg);
-        surf + up * ((self.altitude_km + 3.45) / WGS84_A_KM)
+        let (_, north, up) = enu_basis(self.lat_deg, self.lon_deg);
+        let tilt = self.tilt_deg.clamp(0.0, 55.0);
+        if tilt <= 1e-4 {
+            return surf + up * ((self.altitude_km + 3.45) / WGS84_A_KM);
+        }
+        let surf_datum = surf + up * (3.45 / WGS84_A_KM);
+        let (st, ct) = tilt.to_radians().sin_cos();
+        let eye_dir = (up * ct - north * st).normalize();
+        surf_datum + eye_dir * (self.altitude_km / WGS84_A_KM)
     }
 
     /// Safe, non-collapsing eye interpolation (spherical slerp/arc around origin so eye NEVER passes through 0!).
@@ -669,7 +898,17 @@ impl PlanetCamera {
 
     pub fn target_world_dvec3(&self) -> DVec3 {
         let flat_target = DVec3::new(self.flat_center.x as f64, self.flat_center.y as f64, 0.0);
-        DVec3::ZERO.lerp(flat_target, self.morph as f64)
+        let tilt = self.tilt_deg.clamp(0.0, 55.0);
+        let globe_target = if tilt <= 1e-4 {
+            DVec3::ZERO
+        } else {
+            let surf = geodetic_to_world_dvec3(self.lat_deg, self.lon_deg, 0.0);
+            let (_, _, up) = enu_basis(self.lat_deg, self.lon_deg);
+            let surf_datum = surf + up * (3.45 / WGS84_A_KM);
+            let blend = (tilt / 8.0).clamp(0.0, 1.0);
+            DVec3::ZERO.lerp(surf_datum, blend)
+        };
+        globe_target.lerp(flat_target, self.morph as f64)
     }
 
     pub fn view_proj_mat4_and_proj(&self) -> (Mat4, DMat4, Vec3, Vec3, Vec3) {
@@ -868,5 +1107,68 @@ mod tests {
         let a_north = frame.project_heading_rad(40.0, -70.0, 0.0, anchor.pos_globe, anchor.pos_flat);
         let rp_north = wgsl_rot2d((0.0, 1.0), a_north);
         assert!(rp_north.0.abs() < 0.05 && rp_north.1 > 0.95, "North nose mismatch: {rp_north:?}");
+    }
+
+    #[test]
+    fn chase_camera_angles_and_tilted_orbital_camera_behave_cleanly() {
+        assert_eq!(ChaseCameraAngle::default(), ChaseCameraAngle::RearQuarter);
+        assert_eq!(ChaseCameraAngle::RearQuarter.label(), "REAR 3/4");
+        assert_eq!(ChaseCameraAngle::RearQuarter.next(), ChaseCameraAngle::CloseTail);
+        assert_eq!(ChaseCameraAngle::CloseTail.next(), ChaseCameraAngle::WingView);
+        assert_eq!(ChaseCameraAngle::WingView.next(), ChaseCameraAngle::Overhead);
+        assert_eq!(ChaseCameraAngle::Overhead.next(), ChaseCameraAngle::RearQuarter);
+
+        // Tilted orbital inspection camera defaults to 0° and stays valid up to 55° over cities
+        let mut cam = PlanetCamera::new(40.7128, -74.0060, 4.5, 16.0 / 9.0);
+        assert_eq!(cam.tilt_deg, 0.0);
+        let eye_nadir = cam.eye_world_dvec3();
+        let target_nadir = cam.target_world_dvec3();
+        assert_eq!(target_nadir, DVec3::ZERO);
+
+        cam.set_tilt_delta(80.0);
+        assert_eq!(cam.target_tilt_deg, 55.0);
+        for _ in 0..80 {
+            cam.update(0.05, false, 0.0);
+        }
+        assert!((cam.tilt_deg - 55.0).abs() < 0.25);
+        let (vp, eye, right, up) = cam.view_proj_mat4();
+        assert!(vp.is_finite() && eye.is_finite() && right.is_finite() && up.is_finite());
+        assert!(cam.eye_world_dvec3().distance(eye_nadir) > 1e-5);
+        assert!(cam.target_world_dvec3().length() > 0.99);
+    }
+
+    #[test]
+    fn velocity_vector_screen_offset_matches_fov_for_crab_and_climb() {
+        let mut cam = PlanetCamera::new(51.47, -0.46, 10.0, 16.0 / 9.0);
+        cam.set_view_mode(CameraViewMode::Cockpit("406A91".into()));
+        // Level flight heading due East (090°), pitch 0, roll 0
+        for _ in 0..30 {
+            cam.update_flight_pose(
+                0.05,
+                51.47,
+                -0.46,
+                10_000.0,
+                90.0,
+                0.0,
+                0.0,
+                Vec3::new(16.0, 1.5, 0.0),
+                Vec3::new(-55.0, 17.0, 0.0),
+            );
+        }
+        // Straight ahead (track == heading, vr == 0) -> centered FPM
+        let (dx0, dy0) = cam.velocity_vector_screen_offset(90.0, 220.0, 0.0).unwrap();
+        assert!(dx0.abs() < 0.01 && dy0.abs() < 0.01, "expected centered FPM, got ({dx0}, {dy0})");
+
+        // 5° starboard crosswind crab + climbing flight path angle (+5°)
+        let gs = 200.0;
+        let vr = gs * 5.0_f64.to_radians().tan();
+        let (dx, dy) = cam.velocity_vector_screen_offset(95.0, gs, vr).unwrap();
+        let fp = cam.flight_pose.unwrap();
+        let expected_dy = -(5.0_f64.to_radians().tan() / (fp.fov_y_rad * 0.5).tan()) as f32;
+        assert!(dx > 0.05, "starboard crab should shift FPM right: dx={dx}");
+        assert!(
+            (dy - expected_dy).abs() < 0.02,
+            "climb FPM mismatch: got {dy}, expected {expected_dy}"
+        );
     }
 }

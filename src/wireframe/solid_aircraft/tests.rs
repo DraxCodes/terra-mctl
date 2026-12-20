@@ -2,6 +2,11 @@ use super::*;
 use crate::geodesy::{enu_basis, geodetic_to_world_dvec3, WGS84_A_M};
 use std::mem::{size_of, size_of_val};
 
+// Compile-checks & unit-tests `src/renderer/cockpit.rs` + `cockpit_3d.wgsl` cleanly in this
+// isolated worktree without modifying `src/renderer/mod.rs`.
+#[path = "../../renderer/cockpit.rs"]
+mod cockpit_pass_check;
+
 #[test]
 fn geometry_and_budget() {
     let mut total = 0;
