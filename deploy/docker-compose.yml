@@ -16,13 +16,17 @@ services:
       TERRA_RELAY_PORT: "8787"
       TERRA_PMTILES_PATH: "/data/tiles/planet.pmtiles"
       TERRA_CACHE_DIR: "/data/cache"
+      TERRA_STATIC_DIR: "/data/static"
       NASA_API_KEY: "${NASA_API_KEY:-DEMO_KEY}"
+      OPENWATERS_API_KEY: "${OPENWATERS_API_KEY:-}"
+      AISSTREAM_API_KEY: "${AISSTREAM_API_KEY:-}"
       TZ: "UTC"
     ports:
       - "${TERRA_RELAY_BIND_IP:-100.68.122.81}:${TERRA_RELAY_HOST_PORT:-8787}:8787"
     volumes:
       - "${TERRA_TILES_DIR:-/home/drax/terra-mctl/tiles}:/data/tiles:ro"
       - "${TERRA_CACHE_HOST_DIR:-/home/drax/terra-mctl/cache}:/data/cache"
+      - "${TERRA_STATIC_HOST_DIR:-/home/drax/terra-mctl/data}:/data/static:ro"
     networks:
       - terra-internal
     deploy:

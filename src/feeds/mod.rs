@@ -3849,10 +3849,16 @@ async fn wasm_fetch_text(url: &str, headers: &[(&str, &str)]) -> Result<String, 
         .ok_or_else(|| "non-string response".to_string())
 }
 
-/// On-demand non-blocking public enrichment for a selected aircraft (HexDB aircraft + route + airports),
-/// backed by smart split-TTL disk caching (30d airframe spec / 12h per-callsign route / 90d airports)
-/// so multi-hour flights never re-query HexDB on repeat clicks or app restarts!
-pub fn request_aircraft_enrichment(state: SharedTelemetry, icao24: String, callsign: String) {
+/// On-demand non-blocking public enrichment for a selected aircraft (local OpenSky/tar1090/OurAirports
+/// via `terra-relay` `/api/aircraft/enrich`, or direct HexDB fallback), backed by smart split-TTL disk
+/// caching (30d airframe spec / 12h per-callsign route / 90d airports) so multi-hour flights never
+/// re-query upstream APIs on repeat clicks or app restarts!
+pub fn request_aircraft_enrichment(
+    state: SharedTelemetry,
+    icao24: String,
+    callsign: String,
+    relay_url: Option<String>,
+) {
     let key = icao24.trim().to_ascii_uppercase();
     if key.is_empty() {
         return;
@@ -3893,8 +3899,61 @@ pub fn request_aircraft_enrichment(state: SharedTelemetry, icao24: String, calls
             let client = shared_http_client();
             base_enr.loading = false;
             let mut new_airports: Vec<(String, aircraft::CachedAirport)> = Vec::new();
+            let mut relay_satisfied = false;
 
-            if need_airframe {
+            // Fast path: 1 single `<2 ms` GET to self-hosted `terra-relay` (OpenSky + tar1090-db +
+            // OurAirports + shared 12h route cache — zero direct HexDB calls from the client!)
+            if let Some(ref rbase) = relay_url.filter(|s| !s.trim().is_empty()) {
+                let u = aircraft::relay_aircraft_enrich_url(rbase, &key, &cs_norm);
+                if let Ok(resp) = client
+                    .get(&u)
+                    .timeout(std::time::Duration::from_secs(7))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(mut enriched) = resp.json::<AircraftEnrichment>().await {
+                            enriched.icao24 = key.clone();
+                            enriched.loading = false;
+                            if enriched.airframe_fetched_unix <= 0 {
+                                enriched.airframe_fetched_unix = Utc::now().timestamp();
+                            }
+                            if cs_norm.len() >= 3 && enriched.route_callsign.is_empty() {
+                                enriched.route_callsign = cs_norm.clone();
+                                enriched.route_fetched_unix = Utc::now().timestamp();
+                            }
+                            if let (Some((la, lo)), false) =
+                                (enriched.origin_lat_lon, enriched.origin_icao.is_empty())
+                            {
+                                new_airports.push((
+                                    enriched.origin_icao.clone(),
+                                    aircraft::CachedAirport {
+                                        label: enriched.origin_name.clone(),
+                                        lat_deg: la,
+                                        lon_deg: lo,
+                                    },
+                                ));
+                            }
+                            if let (Some((la, lo)), false) =
+                                (enriched.dest_lat_lon, enriched.dest_icao.is_empty())
+                            {
+                                new_airports.push((
+                                    enriched.dest_icao.clone(),
+                                    aircraft::CachedAirport {
+                                        label: enriched.dest_name.clone(),
+                                        lat_deg: la,
+                                        lon_deg: lo,
+                                    },
+                                ));
+                            }
+                            base_enr = enriched;
+                            relay_satisfied = true;
+                        }
+                    }
+                }
+            }
+
+            if !relay_satisfied && need_airframe {
                 if let Ok(resp) = client
                     .get(aircraft::hexdb_aircraft_url(&key))
                     .timeout(std::time::Duration::from_secs(7))
@@ -3910,7 +3969,7 @@ pub fn request_aircraft_enrichment(state: SharedTelemetry, icao24: String, calls
                 base_enr.airframe_fetched_unix = Utc::now().timestamp();
             }
 
-            if need_route && cs_norm.len() >= 3 {
+            if !relay_satisfied && need_route && cs_norm.len() >= 3 {
                 if let Ok(resp) = client
                     .get(aircraft::hexdb_route_url(&cs_norm))
                     .timeout(std::time::Duration::from_secs(7))
@@ -4037,13 +4096,25 @@ pub fn request_aircraft_enrichment(state: SharedTelemetry, icao24: String, calls
         let _ = known_airports;
         wasm_bindgen_futures::spawn_local(async move {
             base_enr.loading = false;
-            if need_airframe {
+            let mut relay_ok = false;
+            if let Some(ref rbase) = relay_url.filter(|s| !s.trim().is_empty()) {
+                let u = aircraft::relay_aircraft_enrich_url(rbase, &key, &cs_norm);
+                if let Ok(body) = wasm_fetch_text(&u, &[]).await {
+                    if let Ok(mut enriched) = serde_json::from_str::<AircraftEnrichment>(&body) {
+                        enriched.icao24 = key.clone();
+                        enriched.loading = false;
+                        base_enr = enriched;
+                        relay_ok = true;
+                    }
+                }
+            }
+            if !relay_ok && need_airframe {
                 if let Ok(body) = wasm_fetch_text(&aircraft::hexdb_aircraft_url(&key), &[]).await {
                     aircraft::parse_hexdb_aircraft(&body, &mut base_enr);
                 }
                 base_enr.airframe_fetched_unix = Utc::now().timestamp();
             }
-            if need_route && cs_norm.len() >= 3 {
+            if !relay_ok && need_route && cs_norm.len() >= 3 {
                 if let Ok(body) = wasm_fetch_text(&aircraft::hexdb_route_url(&cs_norm), &[]).await {
                     if let Some((orig, dest, route_str)) = aircraft::parse_hexdb_route(&body) {
                         base_enr.origin_icao = orig.clone();

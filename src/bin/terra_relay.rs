@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,9 @@ const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8787;
 const DEFAULT_PMTILES_PATH: &str = "/data/tiles/planet.pmtiles";
 const DEFAULT_CACHE_DIR: &str = "/data/cache";
+const DEFAULT_STATIC_DIR: &str = "/data/static";
+const MAX_DISK_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2.0 GiB hard cap on /data/cache
+const ROUTE_CACHE_TTL_SECS: i64 = 12 * 3600;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(20);
@@ -418,6 +421,349 @@ fn pmtiles_zxy_to_id(z: u8, x: u32, y: u32) -> u64 {
 }
 
 // ============================================================================
+// Static Local Aviation Databases (OpenSky + tar1090-db + OurAirports)
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+struct StaticAirframe {
+    registration: String,
+    manufacturer: String,
+    model: String,
+    icao_type: String,
+    owner_operator: String,
+}
+
+#[derive(Debug, Clone)]
+struct StaticAirport {
+    label: String,
+    lat_deg: f64,
+    lon_deg: f64,
+}
+
+#[derive(Default)]
+struct StaticAviationDb {
+    airframes: HashMap<String, StaticAirframe>,
+    airports: HashMap<String, StaticAirport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedRoute {
+    origin_icao: String,
+    dest_icao: String,
+    route_str: String,
+    fetched_unix: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AircraftEnrichPayload {
+    icao24: String,
+    registration: String,
+    manufacturer: String,
+    model: String,
+    icao_type: String,
+    owner_operator: String,
+    route_str: String,
+    origin_icao: String,
+    origin_name: String,
+    origin_lat_lon: Option<(f64, f64)>,
+    dest_icao: String,
+    dest_name: String,
+    dest_lat_lon: Option<(f64, f64)>,
+    airframe_fetched_unix: i64,
+    route_callsign: String,
+    route_fetched_unix: i64,
+}
+
+/// RFC-4180 quote-aware single-line CSV parser (handles commas inside quoted fields).
+fn parse_csv_line(line: &str) -> Vec<String> {
+    let mut cols = Vec::with_capacity(20);
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.trim_end_matches(&['\r', '\n'][..]).chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                cols.push(std::mem::take(&mut cur));
+            }
+            other => cur.push(other),
+        }
+    }
+    cols.push(cur);
+    cols
+}
+
+fn load_ourairports_from_reader<R: BufRead>(reader: R, out: &mut HashMap<String, StaticAirport>) -> usize {
+    let mut lines = reader.lines();
+    let Some(Ok(header_line)) = lines.next() else {
+        return 0;
+    };
+    let headers: Vec<String> = parse_csv_line(&header_line)
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let idx = |name: &str| headers.iter().position(|h| h == name);
+    let (Some(i_ident), Some(i_name), Some(i_lat), Some(i_lon)) = (
+        idx("ident"),
+        idx("name"),
+        idx("latitude_deg"),
+        idx("longitude_deg"),
+    ) else {
+        return 0;
+    };
+    let i_cc = idx("iso_country");
+    let i_icao = idx("icao_code");
+    let i_iata = idx("iata_code");
+    let i_gps = idx("gps_code");
+
+    let mut count = 0usize;
+    for line in lines.map_while(Result::ok) {
+        if line.is_empty() {
+            continue;
+        }
+        let cols = parse_csv_line(&line);
+        let get = |i: Option<usize>| -> &str {
+            i.and_then(|k| cols.get(k)).map(|s| s.trim()).unwrap_or("")
+        };
+        let lat: f64 = match cols.get(i_lat).and_then(|s| s.trim().parse().ok()) {
+            Some(v) => v,
+            None => continue,
+        };
+        let lon: f64 = match cols.get(i_lon).and_then(|s| s.trim().parse().ok()) {
+            Some(v) => v,
+            None => continue,
+        };
+        if !lat.is_finite() || !lon.is_finite() {
+            continue;
+        }
+        let name = cols.get(i_name).map(|s| s.trim()).unwrap_or("");
+        let cc = get(i_cc);
+        let iata = get(i_iata).to_ascii_uppercase();
+        let icao = get(i_icao).to_ascii_uppercase();
+        let ident = cols.get(i_ident).map(|s| s.trim().to_ascii_uppercase()).unwrap_or_default();
+        let gps = get(i_gps).to_ascii_uppercase();
+
+        let label = if !iata.is_empty() && !name.is_empty() {
+            format!("{iata} · {name} ({cc})")
+        } else if !name.is_empty() {
+            format!("{name} ({cc})")
+        } else {
+            ident.clone()
+        };
+        let ap = StaticAirport {
+            label,
+            lat_deg: lat,
+            lon_deg: lon,
+        };
+        if !icao.is_empty() {
+            out.insert(icao, ap.clone());
+        }
+        if !ident.is_empty() {
+            out.entry(ident).or_insert_with(|| ap.clone());
+        }
+        if gps.len() == 4 {
+            out.entry(gps).or_insert_with(|| ap.clone());
+        }
+        if iata.len() == 3 {
+            out.entry(iata).or_insert(ap);
+        }
+        count += 1;
+    }
+    count
+}
+
+fn load_opensky_from_reader<R: BufRead>(reader: R, out: &mut HashMap<String, StaticAirframe>) -> usize {
+    let mut lines = reader.lines();
+    let Some(Ok(header_line)) = lines.next() else {
+        return 0;
+    };
+    let headers: Vec<String> = parse_csv_line(&header_line)
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let idx = |name: &str| headers.iter().position(|h| h == name);
+    let Some(i_icao) = idx("icao24") else {
+        return 0;
+    };
+    let i_reg = idx("registration");
+    let i_mfr = idx("manufacturername").or_else(|| idx("manufacturericao"));
+    let i_model = idx("model");
+    let i_type = idx("typecode");
+    let i_op = idx("operator");
+    let i_owner = idx("owner");
+
+    let mut count = 0usize;
+    for line in lines.map_while(Result::ok) {
+        if line.is_empty() {
+            continue;
+        }
+        let cols = parse_csv_line(&line);
+        let icao = cols
+            .get(i_icao)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        if icao.len() != 6 {
+            continue;
+        }
+        let get = |i: Option<usize>| -> String {
+            i.and_then(|k| cols.get(k))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        let reg = get(i_reg);
+        let mfr = get(i_mfr);
+        let model = get(i_model);
+        let icao_type = get(i_type).to_ascii_uppercase();
+        let op = get(i_op);
+        let owner = get(i_owner);
+        let owner_operator = if !op.is_empty() { op } else { owner };
+        if reg.is_empty() && model.is_empty() && icao_type.is_empty() && owner_operator.is_empty() {
+            continue;
+        }
+        out.insert(
+            icao,
+            StaticAirframe {
+                registration: reg,
+                manufacturer: mfr,
+                model,
+                icao_type,
+                owner_operator,
+            },
+        );
+        count += 1;
+    }
+    count
+}
+
+fn load_tar1090_from_reader<R: BufRead>(reader: R, out: &mut HashMap<String, StaticAirframe>) -> usize {
+    let mut count = 0usize;
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Format: icao;reg;typecode;dbflags;desc;year;owner;...
+        let mut parts = trimmed.split(';');
+        let icao = parts.next().unwrap_or("").trim().to_ascii_uppercase();
+        if icao.len() != 6 {
+            continue;
+        }
+        let reg = parts.next().unwrap_or("").trim().to_string();
+        let icao_type = parts.next().unwrap_or("").trim().to_ascii_uppercase();
+        let _flags = parts.next();
+        let desc = parts.next().unwrap_or("").trim().to_string();
+        let _year = parts.next();
+        let owner = parts.next().unwrap_or("").trim().to_string();
+        if reg.is_empty() && icao_type.is_empty() && desc.is_empty() && owner.is_empty() {
+            continue;
+        }
+        let entry = out.entry(icao).or_default();
+        if entry.registration.is_empty() && !reg.is_empty() {
+            entry.registration = reg;
+        }
+        if entry.icao_type.is_empty() && !icao_type.is_empty() {
+            entry.icao_type = icao_type;
+        }
+        if entry.model.is_empty() && !desc.is_empty() {
+            entry.model = desc;
+        }
+        if entry.owner_operator.is_empty() && !owner.is_empty() {
+            entry.owner_operator = owner;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn load_static_aviation_db_sync(static_dir: &Path) -> StaticAviationDb {
+    let mut db = StaticAviationDb::default();
+    let airports_path = static_dir.join("airports.csv");
+    if let Ok(f) = File::open(&airports_path) {
+        let n = load_ourairports_from_reader(BufReader::new(f), &mut db.airports);
+        println!(
+            "[terra-relay] Loaded OurAirports DB: {n} rows ({} lookup keys) from {}",
+            db.airports.len(),
+            airports_path.display()
+        );
+    }
+    let opensky_path = static_dir.join("aircraftDatabase.csv");
+    if let Ok(f) = File::open(&opensky_path) {
+        let n = load_opensky_from_reader(BufReader::new(f), &mut db.airframes);
+        println!(
+            "[terra-relay] Loaded OpenSky Aircraft DB: {n} airframes from {}",
+            opensky_path.display()
+        );
+    }
+    let tar_path = static_dir.join("tar1090_aircraft.csv.gz");
+    if let Ok(f) = File::open(&tar_path) {
+        let dec = GzDecoder::new(BufReader::new(f));
+        let n = load_tar1090_from_reader(BufReader::new(dec), &mut db.airframes);
+        println!(
+            "[terra-relay] Merged tar1090-db: {n} rows -> {} total unique airframes in RAM",
+            db.airframes.len()
+        );
+    }
+    db
+}
+
+fn load_routes_disk_cache(cache_dir: &Path) -> HashMap<String, CachedRoute> {
+    let p = cache_dir.join("routes_cache.json");
+    fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Computes total disk bytes under `dir` and evicts oldest files if over `max_bytes`.
+fn enforce_disk_cache_budget(dir: &Path, max_bytes: u64) -> u64 {
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    fn walk(d: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>) {
+        if let Ok(rd) = fs::read_dir(d) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if let Ok(meta) = ent.metadata() {
+                    if meta.is_dir() {
+                        walk(&p, out);
+                    } else if meta.is_file() {
+                        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        out.push((p, meta.len(), mtime));
+                    }
+                }
+            }
+        }
+    }
+    walk(dir, &mut files);
+    let mut total: u64 = files.iter().map(|(_, sz, _)| *sz).sum();
+    if total > max_bytes {
+        // Evict oldest files until down to 85% of budget
+        let target = (max_bytes * 85) / 100;
+        files.sort_by_key(|(_, _, mt)| *mt);
+        let mut removed = 0usize;
+        for (p, sz, _) in files {
+            if total <= target {
+                break;
+            }
+            if fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(sz);
+                removed += 1;
+            }
+        }
+        println!(
+            "[terra-relay] Cache budget sweeper evicted {removed} oldest files -> {:.1} MiB used",
+            total as f64 / (1024.0 * 1024.0)
+        );
+    }
+    total
+}
+
+// ============================================================================
 // App State & CLI Config
 // ============================================================================
 
@@ -427,9 +773,13 @@ struct AppState {
     client: reqwest::Client,
     cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
     cache_dir: PathBuf,
+    static_dir: PathBuf,
     pmtiles_path: PathBuf,
     pmtiles: Arc<RwLock<Option<Arc<LoadedPmtiles>>>>,
     ofm_template: Arc<RwLock<Option<(Instant, String)>>>,
+    aviation_db: Arc<RwLock<Arc<StaticAviationDb>>>,
+    routes_cache: Arc<RwLock<HashMap<String, CachedRoute>>>,
+    disk_cache_bytes: Arc<std::sync::atomic::AtomicU64>,
     global_aircraft: Arc<RwLock<GlobalAircraftSnapshot>>,
     global_satellites: Arc<RwLock<GlobalSatellitesSnapshot>>,
     lightning: Arc<Mutex<VecDeque<LightningStrike>>>,
@@ -450,6 +800,7 @@ struct RelayConfig {
     port: u16,
     pmtiles_path: PathBuf,
     cache_dir: PathBuf,
+    static_dir: PathBuf,
 }
 
 fn parse_args() -> Result<RelayConfig, String> {
@@ -471,6 +822,11 @@ fn parse_args() -> Result<RelayConfig, String> {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_DIR));
+    let mut static_dir = std::env::var("TERRA_STATIC_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STATIC_DIR));
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -498,6 +854,12 @@ fn parse_args() -> Result<RelayConfig, String> {
                 cache_dir = PathBuf::from(
                     args.next()
                         .ok_or_else(|| "Missing value after --cache-dir".to_string())?,
+                );
+            }
+            "--static-dir" => {
+                static_dir = PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| "Missing value after --static-dir".to_string())?,
                 );
             }
             "--help" | "-h" => {
@@ -538,6 +900,7 @@ fn parse_args() -> Result<RelayConfig, String> {
         port,
         pmtiles_path,
         cache_dir,
+        static_dir,
     })
 }
 
@@ -613,15 +976,20 @@ async fn main() {
         updated_unix: 0,
     });
 
+    let init_routes = load_routes_disk_cache(&config.cache_dir);
     let lightning = Arc::new(Mutex::new(VecDeque::with_capacity(LIGHTNING_MAX_STRIKES)));
     let state = AppState {
         started_at: Instant::now(),
         client,
         cache: Arc::new(RwLock::new(HashMap::new())),
         cache_dir: config.cache_dir,
+        static_dir: config.static_dir,
         pmtiles_path: config.pmtiles_path,
         pmtiles: Arc::new(RwLock::new(initial_pmtiles)),
         ofm_template: Arc::new(RwLock::new(None)),
+        aviation_db: Arc::new(RwLock::new(Arc::new(StaticAviationDb::default()))),
+        routes_cache: Arc::new(RwLock::new(init_routes)),
+        disk_cache_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         global_aircraft: Arc::new(RwLock::new(GlobalAircraftSnapshot {
             json_bytes: Arc::new(
                 br#"{"updated_unix":0,"source":"BOOTING","aircraft":[]}"#.to_vec(),
@@ -633,6 +1001,33 @@ async fn main() {
         global_satellites: Arc::new(RwLock::new(init_sats)),
         lightning: Arc::clone(&lightning),
     };
+
+    // Load local OpenSky + tar1090-db + OurAirports databases on a blocking thread so HTTP binds immediately!
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let dir = st.static_dir.clone();
+            if let Ok(loaded) = tokio::task::spawn_blocking(move || load_static_aviation_db_sync(&dir)).await {
+                *st.aviation_db.write().await = Arc::new(loaded);
+            }
+        });
+    }
+    // Enforce hard 2.0 GiB cap on /data/cache so total server storage stays well below 250 GiB!
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let dir = st.cache_dir.clone();
+                if let Ok(bytes) =
+                    tokio::task::spawn_blocking(move || enforce_disk_cache_budget(&dir, MAX_DISK_CACHE_BYTES)).await
+                {
+                    st.disk_cache_bytes
+                        .store(bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        });
+    }
 
     // Spawn active background collectors
     tokio::spawn(run_blitzortung_ws(lightning));
@@ -1589,6 +1984,14 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
         drop(sat);
         let light_count = state.lightning.lock().map(|g| g.len()).unwrap_or(0);
         let cache_count = state.cache.read().await.len();
+        let av_db = state.aviation_db.read().await.clone();
+        let airframes_count = av_db.airframes.len();
+        let airports_count = av_db.airports.len();
+        let routes_cached = state.routes_cache.read().await.len();
+        let disk_cache_mb = state
+            .disk_cache_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            / (1024 * 1024);
 
         let health = serde_json::json!({
             "status": "ok",
@@ -1596,11 +1999,15 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
             "pmtiles_ready": pm_ready,
             "pmtiles_path": state.pmtiles_path.display().to_string(),
             "pmtiles_size_bytes": pm_size,
+            "static_airframes_count": airframes_count,
+            "static_airports_count": airports_count,
+            "routes_cached": routes_cached,
             "aircraft_count": air_count,
             "aircraft_source": air_src,
             "satellites_count": sat_count,
             "lightning_count": light_count,
             "cache_entries": cache_count,
+            "disk_cache_mb": disk_cache_mb,
             "uptime_secs": state.started_at.elapsed().as_secs(),
         });
         let body = serde_json::to_vec(&health).unwrap_or_else(|_| br#"{"status":"ok"}"#.to_vec());
@@ -1639,6 +2046,11 @@ async fn handle_connection(stream: TcpStream, state: AppState) -> Result<(), Str
             bytes.as_slice(),
         )
         .await;
+    }
+
+    // Local OpenSky + tar1090-db + OurAirports + shared 12h flight-plan route enrichment (<1 ms!)
+    if path == "/api/aircraft/enrich" {
+        return handle_aircraft_enrich(&stream, &state, query, accept_gzip).await;
     }
 
     // Unified Active Global SGP4 Satellite Catalog (instant RAM hit!)
@@ -2554,6 +2966,179 @@ fn resolve_upstream(path: &str, query: &str) -> Result<UpstreamSpec, (u16, &'sta
     }
 }
 
+async fn handle_aircraft_enrich(
+    stream: &TcpStream,
+    state: &AppState,
+    query: &str,
+    accept_gzip: bool,
+) -> Result<(), String> {
+    let params = parse_query_params(query);
+    let icao24 = params
+        .get("icao24")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_default();
+    if icao24.is_empty() {
+        return send_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "Missing or invalid 6-hex-char 'icao24' query parameter",
+        )
+        .await;
+    }
+    let callsign = params
+        .get("callsign")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s.len() >= 3 && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or_default();
+
+    let now_unix = Utc::now().timestamp();
+    let av_db = state.aviation_db.read().await.clone();
+    let mut payload = AircraftEnrichPayload {
+        icao24: icao24.clone(),
+        airframe_fetched_unix: now_unix,
+        ..Default::default()
+    };
+    let mut source_parts: Vec<&'static str> = Vec::new();
+
+    // 1. Sub-millisecond local OpenSky + tar1090-db airframe lookup!
+    if let Some(af) = av_db.airframes.get(&icao24) {
+        payload.registration = af.registration.clone();
+        payload.manufacturer = af.manufacturer.clone();
+        payload.model = af.model.clone();
+        payload.icao_type = af.icao_type.clone();
+        payload.owner_operator = af.owner_operator.clone();
+        source_parts.push("LOCAL-AIRFRAME");
+    } else {
+        // Fallback to HexDB only if completely absent from all 700,000+ local airframes
+        let url = format!(
+            "https://hexdb.io/api/v1/aircraft/{}",
+            icao24.to_ascii_lowercase()
+        );
+        if let Ok(resp) = state
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    let gs = |k: &str| {
+                        v.get(k)
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default()
+                    };
+                    payload.registration = gs("Registration");
+                    payload.manufacturer = gs("Manufacturer");
+                    payload.model = gs("Type");
+                    payload.icao_type = gs("ICAOTypeCode").to_ascii_uppercase();
+                    payload.owner_operator = gs("RegisteredOwners");
+                    source_parts.push("HEXDB-AIRFRAME");
+                }
+            }
+        }
+    }
+
+    // 2. Shared 12-hour per-callsign flight plan route cache (persisted on NVMe!)
+    if !callsign.is_empty() {
+        payload.route_callsign = callsign.clone();
+        let cached_route = {
+            let guard = state.routes_cache.read().await;
+            guard
+                .get(&callsign)
+                .filter(|r| (now_unix - r.fetched_unix) < ROUTE_CACHE_TTL_SECS)
+                .cloned()
+        };
+
+        let resolved_route = if let Some(cr) = cached_route {
+            source_parts.push("ROUTE-CACHE");
+            Some(cr)
+        } else {
+            let url = format!("https://hexdb.io/api/v1/route/icao/{callsign}");
+            let mut found: Option<CachedRoute> = None;
+            if let Ok(resp) = state
+                .client
+                .get(&url)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(route_str) = v.get("route").and_then(|x| x.as_str()).map(str::trim) {
+                            let mut parts = route_str.split('-');
+                            let orig = parts.next().unwrap_or("").trim().to_ascii_uppercase();
+                            let dest = parts.next_back().unwrap_or("").trim().to_ascii_uppercase();
+                            if orig.len() >= 3 && dest.len() >= 3 && orig != dest {
+                                found = Some(CachedRoute {
+                                    origin_icao: orig,
+                                    dest_icao: dest,
+                                    route_str: route_str.to_string(),
+                                    fetched_unix: now_unix,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref cr) = found {
+                source_parts.push("HEXDB-ROUTE");
+                let mut guard = state.routes_cache.write().await;
+                guard.insert(callsign.clone(), cr.clone());
+                if guard.len() > 20_000 {
+                    let cutoff = now_unix - ROUTE_CACHE_TTL_SECS;
+                    guard.retain(|_, v| v.fetched_unix >= cutoff);
+                }
+                if let Ok(bytes) = serde_json::to_vec(&*guard) {
+                    let _ = fs::write(state.cache_dir.join("routes_cache.json"), bytes);
+                }
+            }
+            found
+        };
+
+        // 3. Sub-millisecond local OurAirports coordinate lookup (zero HexDB airport calls!)
+        if let Some(cr) = resolved_route {
+            payload.origin_icao = cr.origin_icao.clone();
+            payload.dest_icao = cr.dest_icao.clone();
+            payload.route_str = cr.route_str;
+            payload.route_fetched_unix = cr.fetched_unix;
+
+            if let Some(ap) = av_db.airports.get(&cr.origin_icao) {
+                payload.origin_name = ap.label.clone();
+                payload.origin_lat_lon = Some((ap.lat_deg, ap.lon_deg));
+            }
+            if let Some(ap) = av_db.airports.get(&cr.dest_icao) {
+                payload.dest_name = ap.label.clone();
+                payload.dest_lat_lon = Some((ap.lat_deg, ap.lon_deg));
+            }
+            if payload.origin_lat_lon.is_some() || payload.dest_lat_lon.is_some() {
+                source_parts.push("LOCAL-AIRPORTS");
+            }
+        }
+    }
+
+    let src_tag = if source_parts.is_empty() {
+        "MISS".to_string()
+    } else {
+        source_parts.join("+")
+    };
+    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    send_response(
+        stream,
+        200,
+        "OK",
+        "application/json; charset=utf-8",
+        Some("ENRICH"),
+        &[("X-Terra-Enrich-Source", src_tag.as_str())],
+        accept_gzip,
+        &body,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2586,5 +3171,48 @@ mod tests {
         let mut out = String::new();
         dec.read_to_string(&mut out).unwrap();
         assert_eq!(out, big);
+    }
+
+    #[test]
+    fn static_aviation_csv_loaders_parse_ourairports_opensky_and_tar1090() {
+        let airports_csv = concat!(
+            "\"id\",\"ident\",\"type\",\"name\",\"latitude_deg\",\"longitude_deg\",\"elevation_ft\",\"continent\",\"iso_country\",\"iso_region\",\"municipality\",\"scheduled_service\",\"icao_code\",\"iata_code\",\"gps_code\",\"local_code\"\n",
+            "2406,\"EGCC\",\"large_airport\",\"Manchester Airport, UK\",53.353744,-2.27495,257,\"EU\",\"GB\",\"GB-ENG\",\"Manchester\",\"yes\",\"EGCC\",\"MAN\",\"EGCC\",\n",
+            "2434,\"EGLL\",\"large_airport\",\"London Heathrow Airport\",51.4706,-0.461941,83,\"EU\",\"GB\",\"GB-ENG\",\"London\",\"yes\",\"EGLL\",\"LHR\",\"EGLL\",\n"
+        );
+        let mut aps = HashMap::new();
+        let n_ap = load_ourairports_from_reader(std::io::Cursor::new(airports_csv), &mut aps);
+        assert_eq!(n_ap, 2);
+        let man = aps.get("EGCC").expect("EGCC airport");
+        assert!(man.label.contains("MAN"));
+        assert!(man.label.contains("Manchester Airport, UK"));
+        assert!((man.lat_deg - 53.353744).abs() < 1e-5);
+        assert!(aps.contains_key("LHR"));
+
+        let opensky_csv = concat!(
+            "\"icao24\",\"registration\",\"manufacturericao\",\"manufacturername\",\"model\",\"typecode\",\"operator\",\"owner\"\n",
+            "\"406a91\",\"G-ZBKA\",\"BOEING\",\"Boeing\",\"787-9 Dreamliner\",\"B789\",\"British Airways\",\"British Airways\"\n"
+        );
+        let mut afs = HashMap::new();
+        assert_eq!(
+            load_opensky_from_reader(std::io::Cursor::new(opensky_csv), &mut afs),
+            1
+        );
+        let b789 = afs.get("406A91").expect("406A91 airframe");
+        assert_eq!(b789.registration, "G-ZBKA");
+        assert_eq!(b789.icao_type, "B789");
+        assert_eq!(b789.owner_operator, "British Airways");
+
+        // Merge newer airframe from tar1090-db semicolon format without overwriting richer OpenSky entry
+        let tar_csv = "406a91;G-ZBKA;B789;00;BOEING 787-9;;;\n4cac86;EI-HMZ;B38M;00;BOEING 737 MAX 8;2023;Ryanair;\n";
+        assert_eq!(
+            load_tar1090_from_reader(std::io::Cursor::new(tar_csv), &mut afs),
+            2
+        );
+        assert_eq!(afs.get("406A91").unwrap().model, "787-9 Dreamliner");
+        let ryr = afs.get("4CAC86").expect("tar1090 merged airframe");
+        assert_eq!(ryr.registration, "EI-HMZ");
+        assert_eq!(ryr.icao_type, "B38M");
+        assert_eq!(ryr.owner_operator, "Ryanair");
     }
 }

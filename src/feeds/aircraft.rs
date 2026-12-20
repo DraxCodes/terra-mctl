@@ -545,6 +545,17 @@ pub fn relay_global_aircraft_url(relay_url: &str) -> String {
     format!("{}/api/aircraft/global", relay_url.trim_end_matches('/'))
 }
 
+pub fn relay_aircraft_enrich_url(relay_url: &str, icao24: &str, callsign: &str) -> String {
+    let base = relay_url.trim_end_matches('/');
+    let hex = icao24.trim().to_ascii_uppercase();
+    let cs = callsign.trim().to_ascii_uppercase();
+    if cs.len() >= 3 {
+        format!("{base}/api/aircraft/enrich?icao24={hex}&callsign={cs}")
+    } else {
+        format!("{base}/api/aircraft/enrich?icao24={hex}")
+    }
+}
+
 pub fn hexdb_aircraft_url(icao24: &str) -> String {
     format!("https://hexdb.io/api/v1/aircraft/{}", icao24.trim().to_ascii_lowercase())
 }

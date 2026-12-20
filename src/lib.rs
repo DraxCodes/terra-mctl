@@ -712,7 +712,12 @@ impl TerraApp {
         }
         drop(tele);
         if let Some((icao, cs)) = enrich_air {
-            request_aircraft_enrichment(self.telemetry.clone(), icao, cs);
+            request_aircraft_enrichment(
+                self.telemetry.clone(),
+                icao,
+                cs,
+                self.config.relay_url.clone(),
+            );
         }
         if let Some((lbl, lat, lon)) = fetch_wx {
             request_aggregated_weather(
