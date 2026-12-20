@@ -1959,8 +1959,10 @@ impl PlanetRenderer {
             }
 
             // Selected Aircraft Live Flight Path (historical trail + great-circle Origin->Aircraft->Dest or 25m projected track!)
+            // Suppress trail/drop-line on the followed aircraft while in Chase/Cockpit view so it never slices through the 3D hull!
             if let Some(ref air_id) = selected_air_id {
-                if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == air_id) {
+                if camera.view_mode.followed_aircraft() != Some(air_id.as_str()) {
+                    if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == air_id) {
                     let cam_alt_km = camera.altitude_km();
                     let (cur_lat, cur_lon, cur_alt) = ac.current_position(now);
                     let cur_vis_alt = aircraft_visual_alt_m(cur_alt, ac.on_ground, cam_alt_km);
@@ -2086,6 +2088,7 @@ impl PlanetRenderer {
                             }
                             prev = next;
                         }
+                    }
                     }
                 }
             }

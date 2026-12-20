@@ -102,6 +102,8 @@ pub(crate) struct LabelPlacer {
     occupied: Vec<Rect>,
     /// Tracks placed positions for repeat-spaced labels (highway shields, street names) by normalized key.
     repeat_positions: HashMap<String, Vec<Pos2>>,
+    /// Deduplicates identical normalized place/city names across Natural Earth & MVT vector layers.
+    placed_names: HashSet<String>,
 }
 
 impl LabelPlacer {
@@ -120,7 +122,16 @@ impl LabelPlacer {
             bounds: layout.safe_map_bounds,
             occupied,
             repeat_positions: HashMap::new(),
+            placed_names: HashSet::new(),
         }
+    }
+
+    pub(crate) fn has_placed_name(&self, name: &str) -> bool {
+        self.placed_names.contains(&name.trim().to_ascii_uppercase())
+    }
+
+    pub(crate) fn record_placed_name(&mut self, name: &str) {
+        self.placed_names.insert(name.trim().to_ascii_uppercase());
     }
 
     pub(crate) fn bounds(&self) -> Rect {
@@ -1020,6 +1031,9 @@ pub(crate) fn draw_screen_callouts(
             if *carto_count >= budget.max_carto_labels {
                 return false;
             }
+            if placer.has_placed_name(text) {
+                return false;
+            }
             let Some(pt) = project_pt(pos_globe, pos_flat) else {
                 return false;
             };
@@ -1068,6 +1082,7 @@ pub(crate) fn draw_screen_callouts(
             let Some(rect) = placer.try_place_centered(&candidates, total_sz, 3.5_f32) else {
                 return false;
             };
+            placer.record_placed_name(text);
             *carto_count += 1;
 
             if draw_dot {

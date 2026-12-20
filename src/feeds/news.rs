@@ -1522,11 +1522,13 @@ pub fn parse_news_bundle_json(json: &str, now: DateTime<Utc>) -> Vec<NewsItem> {
     };
     let mut out = Vec::with_capacity(bundle.items.len());
     for raw in bundle.items {
-        if raw.title.trim().is_empty() || skip_stub_url(&raw.url) {
+        let title = crate::feeds::events::decode_html_entities_clean(&raw.title);
+        let summary = crate::feeds::events::decode_html_entities_clean(&raw.summary);
+        if title.trim().is_empty() || skip_stub_url(&raw.url) {
             continue;
         }
         let default_region = find_source(&raw.source).and_then(|s| s.default_region);
-        let Some(geo) = geolocate_headline_summary(&raw.title, &raw.summary, default_region) else {
+        let Some(geo) = geolocate_headline_summary(&title, &summary, default_region) else {
             continue;
         };
         let (date_known, time_utc) = match raw.published_unix {
@@ -1536,14 +1538,14 @@ pub fn parse_news_bundle_json(json: &str, now: DateTime<Utc>) -> Vec<NewsItem> {
             ),
             _ => (false, now - Duration::hours(12)),
         };
-        let is_military_related = is_military_headline(&format!("{} {}", raw.title, raw.summary));
-        let id = canonical_news_id(&raw.url, &raw.source, &raw.title);
+        let is_military_related = is_military_headline(&format!("{title} {summary}"));
+        let id = canonical_news_id(&raw.url, &raw.source, &title);
         let importance = compute_importance(is_military_related, geo.precision, date_known, 1);
 
         out.push(NewsItem {
             id,
-            title: raw.title,
-            summary: raw.summary.chars().take(400).collect(),
+            title,
+            summary: summary.chars().take(400).collect(),
             source: raw.source,
             region_label: geo.label,
             country_iso2: geo.iso2,

@@ -3451,7 +3451,7 @@ async fn native_feed_supervisor(
                                 global_live_sources.push("ELEXON-UK");
                                 if let Ok(mut g) = state.lock() {
                                     for p in &mut g.power_plants {
-                                        if p.country.eq_ignore_ascii_case("United Kingdom") {
+                                        if matches!(p.country.to_ascii_uppercase().as_str(), "UK" | "UNITED KINGDOM" | "GREAT BRITAIN") {
                                             if let Some(ren) = mix.renewable_pct {
                                                 p.live_renewable_pct = Some(ren);
                                             }
@@ -3486,7 +3486,7 @@ async fn native_feed_supervisor(
                                 global_live_sources.push("NESO-CO2");
                                 if let Ok(mut g) = state.lock() {
                                     for p in &mut g.power_plants {
-                                        if p.country.eq_ignore_ascii_case("United Kingdom") {
+                                        if matches!(p.country.to_ascii_uppercase().as_str(), "UK" | "UNITED KINGDOM" | "GREAT BRITAIN") {
                                             if gco2 > 0.0 {
                                                 p.live_grid_carbon_gco2 = Some(gco2);
                                             }

@@ -162,14 +162,16 @@ fn fs_opaque(input: Surface) -> @location(0) vec4<f32> {
 
     // Sky-through-windshield bounce + subtle theme-colored EFIS uplight on glare shield brow
     let up_hemi = n.y * 0.5 + 0.5;
-    let sky_fill = mix(vec3<f32>(0.032, 0.036, 0.042), vec3<f32>(0.14, 0.18, 0.24), up_hemi)
-                 * (0.26 + 0.74 * day);
-    let panel_bounce = accent * max(-n.y, 0.0) * 0.045 * cockpit.theme_accent.a;
+    let sky_fill = mix(vec3<f32>(0.055, 0.062, 0.072), vec3<f32>(0.22, 0.27, 0.34), up_hemi)
+                 * (0.48 + 0.52 * day);
+    let rim_glow = pow(1.0 - ndotv, 3.0) * vec3<f32>(0.045, 0.055, 0.068) * (0.45 + 0.55 * day);
+    let panel_bounce = accent * (max(-n.y, 0.0) * 0.055 + max(n.y, 0.0) * 0.015) * cockpit.theme_accent.a;
 
     let sun_col = vec3<f32>(0.95, 0.90, 0.82) * day;
-    let color = (base * (sky_fill + cockpit.ambient_time.rgb * 0.35 + sun_col * ndotl * 0.55)
+    let color = (base * (sky_fill + cockpit.ambient_time.rgb * 0.55 + sun_col * ndotl * 0.55)
                 + sun_col * spec * ndotl
-                + panel_bounce) * mix(0.32, 1.0, ao);
+                + rim_glow
+                + panel_bounce) * mix(0.40, 1.0, ao);
 
     return vec4<f32>(color, 1.0);
 }

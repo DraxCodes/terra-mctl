@@ -157,9 +157,9 @@ fn env_radiance(dir: vec3<f32>, up: vec3<f32>, sun: vec3<f32>, day: f32, roughne
     let day_horizon = vec3<f32>(0.76, 0.83, 0.90);
     let day_ground = vec3<f32>(0.28, 0.30, 0.33);
 
-    let night_zenith = vec3<f32>(0.035, 0.055, 0.095);
-    let night_horizon = vec3<f32>(0.11, 0.145, 0.20);
-    let night_ground = vec3<f32>(0.065, 0.072, 0.085);
+    let night_zenith = vec3<f32>(0.075, 0.115, 0.185);
+    let night_horizon = vec3<f32>(0.21, 0.26, 0.34);
+    let night_ground = vec3<f32>(0.115, 0.130, 0.155);
 
     let zenith = mix(night_zenith, day_zenith, day);
     let horizon = mix(night_horizon, day_horizon, day);

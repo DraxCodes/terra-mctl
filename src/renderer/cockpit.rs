@@ -720,77 +720,96 @@ pub fn build_cockpit_mesh(family: CockpitFamily) -> CockpitMeshData {
 
     match family {
         CockpitFamily::Airliner => {
-            // Wide 4-pane airliner flight deck: slim center post, angled A/B pillars, overhead brow & dual EFIS
-            b.add_glare_shield_and_efis(1.22, -0.37, 0.78, 1.12);
+            // Wide panoramic airliner flight deck: sleek angled A/B pillars, overhead brow & dual EFIS
+            // (unobstructed center forward glass so the collimated HUD pitch ladder & FPM read cleanly!)
+            b.add_glare_shield_and_efis(1.24, -0.39, 0.80, 1.14);
 
             // Overhead flight-deck brow / MCP ceiling panel
             let brow_f = [
-                vec3(1.10, 0.50, -1.16),
-                vec3(1.10, 0.50, 1.16),
-                vec3(1.10, 0.68, 1.16),
-                vec3(1.10, 0.68, -1.16),
+                vec3(1.10, 0.54, -1.16),
+                vec3(1.10, 0.54, 1.16),
+                vec3(1.10, 0.70, 1.16),
+                vec3(1.10, 0.70, -1.16),
             ];
             let brow_b = [
-                vec3(0.66, 0.54, -1.10),
-                vec3(0.66, 0.54, 1.10),
-                vec3(0.66, 0.72, 1.10),
-                vec3(0.66, 0.72, -1.10),
+                vec3(0.66, 0.58, -1.10),
+                vec3(0.66, 0.58, 1.10),
+                vec3(0.66, 0.74, 1.10),
+                vec3(0.66, 0.74, -1.10),
             ];
-            b.slab(brow_f, brow_b, 0.64, 0.80, MAT_FRAME);
+            b.slab(brow_f, brow_b, 0.68, 0.84, MAT_FRAME);
+            // Subtle anodized aluminum brow lip trim
+            b.strut(
+                vec3(0.92, 0.555, -0.92),
+                vec3(0.92, 0.555, 0.92),
+                0.008,
+                0.010,
+                0.92,
+                MAT_TRIM,
+            );
             // Subtle backlit overhead compass/status legend strip
             b.display_panel(
-                vec3(0.76, 0.515, -0.22),
-                vec3(0.76, 0.515, 0.22),
-                vec3(0.72, 0.555, 0.22),
-                vec3(0.72, 0.555, -0.22),
+                vec3(0.76, 0.555, -0.22),
+                vec3(0.76, 0.555, 0.22),
+                vec3(0.72, 0.595, 0.22),
+                vec3(0.72, 0.595, -0.22),
                 MAT_ANNUNCIATOR,
             );
 
-            // Slim center windshield mullion post (narrow enough to keep horizon & FPM clear)
-            b.strut(vec3(1.06, -0.37, 0.0), vec3(0.98, 0.53, 0.0), 0.020, 0.028, 0.76, MAT_FRAME);
-            b.strut(vec3(1.03, -0.36, 0.0), vec3(0.96, 0.52, 0.0), 0.008, 0.010, 0.90, MAT_TRIM);
+            // Subtle anodized glare shield top trim strip
+            b.strut(
+                vec3(0.84, -0.382, -1.06),
+                vec3(0.84, -0.382, 1.06),
+                0.007,
+                0.009,
+                0.92,
+                MAT_TRIM,
+            );
 
             for side in [-1.0_f32, 1.0] {
-                // Main angled A-pillar
+                // Sleek angled A-pillar (wide panoramic forward window)
                 b.strut(
-                    vec3(0.96, -0.38, side * 0.88),
-                    vec3(0.84, 0.53, side * 0.78),
-                    0.030,
-                    0.036,
-                    0.74,
+                    vec3(0.94, -0.40, side * 0.96),
+                    vec3(0.82, 0.57, side * 0.86),
+                    0.026,
+                    0.032,
+                    0.78,
                     MAT_FRAME,
+                );
+                b.strut(
+                    vec3(0.91, -0.39, side * 0.935),
+                    vec3(0.79, 0.56, side * 0.835),
+                    0.007,
+                    0.009,
+                    0.92,
+                    MAT_TRIM,
                 );
                 // Side window B-pillar & window sill
                 b.strut(
-                    vec3(0.54, -0.36, side * 1.16),
-                    vec3(0.50, 0.54, side * 1.04),
-                    0.032,
-                    0.036,
-                    0.70,
+                    vec3(0.54, -0.38, side * 1.18),
+                    vec3(0.50, 0.58, side * 1.06),
+                    0.028,
+                    0.034,
+                    0.74,
                     MAT_FRAME,
                 );
                 b.strut(
-                    vec3(0.96, -0.37, side * 0.88),
-                    vec3(0.24, -0.35, side * 1.18),
-                    0.028,
-                    0.034,
-                    0.72,
+                    vec3(0.94, -0.39, side * 0.96),
+                    vec3(0.24, -0.37, side * 1.20),
+                    0.026,
+                    0.032,
+                    0.76,
                     MAT_GLARESHIELD,
                 );
-                // Subtle perimeter windshield glass pane (Fresnel corner sheen only!)
-                let (z_in, z_out) = if side < 0.0 {
-                    (-0.84, -0.025)
-                } else {
-                    (0.025, 0.84)
-                };
-                b.glass_pane(
-                    vec3(1.05, -0.35, z_in),
-                    vec3(1.05, -0.35, z_out),
-                    vec3(0.95, 0.51, z_out * 0.92),
-                    vec3(0.95, 0.51, z_in * 0.92),
-                    MAT_GLASS,
-                );
             }
+            // Panoramic forward windshield glass (Fresnel corner sheen only!)
+            b.glass_pane(
+                vec3(1.06, -0.37, -0.92),
+                vec3(1.06, -0.37, 0.92),
+                vec3(0.94, 0.55, 0.84),
+                vec3(0.94, 0.55, -0.84),
+                MAT_GLASS,
+            );
         }
 
         CockpitFamily::BizjetGa => {

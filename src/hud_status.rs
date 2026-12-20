@@ -892,8 +892,9 @@ pub(crate) fn draw_health_monitor_drawer(
 
                 ScrollArea::vertical()
                     .id_salt("terra_health_drawer_scroll")
-                    .max_height((max_drawer_h - 42.0_f32).max(200.0_f32))
-                    .auto_shrink([false, true])
+                    .min_scrolled_height((max_drawer_h - 46.0_f32).max(400.0_f32))
+                    .max_height((max_drawer_h - 42.0_f32).max(400.0_f32))
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0_f32;
 

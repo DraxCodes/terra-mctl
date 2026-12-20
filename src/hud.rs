@@ -620,8 +620,10 @@ pub fn draw_hud(
         draw_left_layer_browser(ctx, config, camera, telemetry, geo, &pal, now, hud_h, &mut action);
     }
 
-    // 7. Right 344pt Contextual Target Inspector with 3D CAD Wireframe & Fixed CTA (auto-hidden in Flight View)
-    if telemetry.selected.is_some() && !in_flight_view {
+    // 7. Right 344pt Contextual Target Inspector with 3D CAD Wireframe & Fixed CTA
+    // (auto-hidden in Flight View and while the [F8] System Health Monitor drawer owns the right edge)
+    let health_open = hud_status::is_health_drawer_open(ctx);
+    if telemetry.selected.is_some() && !in_flight_view && !health_open {
         draw_right_target_inspector(
             ctx,
             config.theme,
