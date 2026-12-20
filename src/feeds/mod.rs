@@ -12,6 +12,7 @@ pub mod aircraft;
 pub mod events;
 pub mod global_intel;
 pub mod health;
+pub mod news;
 pub mod ocean;
 pub mod satellites;
 pub mod ships;
@@ -770,9 +771,47 @@ impl TelemetryState {
             }
         }
 
-        // 6b. Geolocated Military & Breaking World News
-        for item in self.news_items.iter().take(6) {
-            let rank = if item.is_military_related { 76 } else { 52 };
+        // 6b. Geolocated World & Military News (6 slots normally, 12 when news preset active, rotating across regions)
+        let news_budget = if self.news_preset_active { 12usize } else { 6usize };
+        let mut by_region: Vec<(&str, Vec<&NewsItem>)> = Vec::new();
+        for item in &self.news_items {
+            let reg = if item.macro_region.is_empty() {
+                "GLOBAL"
+            } else {
+                item.macro_region.as_str()
+            };
+            if let Some((_, list)) = by_region.iter_mut().find(|(r, _)| *r == reg) {
+                list.push(item);
+            } else {
+                by_region.push((reg, vec![item]));
+            }
+        }
+        let mut picked_news: Vec<&NewsItem> = Vec::with_capacity(news_budget);
+        let mut round = 0usize;
+        while picked_news.len() < news_budget {
+            let mut added_any = false;
+            for (_, list) in &by_region {
+                if picked_news.len() >= news_budget {
+                    break;
+                }
+                if let Some(item) = list.get(round) {
+                    picked_news.push(*item);
+                    added_any = true;
+                }
+            }
+            if !added_any {
+                break;
+            }
+            round += 1;
+        }
+        for item in picked_news {
+            let rank = if self.news_preset_active {
+                if item.is_military_related { 88 } else { 80 }
+            } else if item.is_military_related {
+                76
+            } else {
+                52
+            };
             alerts.push(TickerAlert {
                 severity_rank: rank,
                 badge: if item.is_military_related { "MIL NEWS" } else { "WORLD" }.to_string(),
@@ -806,7 +845,7 @@ impl TelemetryState {
                 .cmp(&a.severity_rank)
                 .then_with(|| b.time_utc.cmp(&a.time_utc))
         });
-        alerts.truncate(16);
+        alerts.truncate(if self.news_preset_active { 24 } else { 18 });
         alerts
     }
 }
@@ -2532,54 +2571,111 @@ async fn native_feed_supervisor(
                         }
                     }
 
-                    // Live Geolocated World, Military & Subsea Cable Fault News RSS (100% Free Public Broadcasters, 5m)
-                    let r_opt = relay.as_deref();
-                    let news_feeds = [
-                        (events::bbc_world_rss_url(r_opt), "BBC-WORLD"),
-                        (events::aljazeera_rss_url(r_opt), "AL-JAZEERA"),
-                        (relay_or(r_opt, "/api/news/dw", events::dw_world_rss_url()), "DW-WORLD"),
-                        (relay_or(r_opt, "/api/news/france24", events::france24_rss_url()), "FRANCE24"),
-                        (relay_or(r_opt, "/api/news/guardian", events::guardian_world_rss_url()), "GUARDIAN"),
-                        (relay_or(r_opt, "/api/news/npr", events::npr_world_rss_url()), "NPR-WORLD"),
-                        (relay_or(r_opt, "/api/news/abc-au", events::abc_au_world_rss_url()), "ABC-AU"),
-                        (relay_or(r_opt, "/api/news/un-news", events::un_news_rss_url()), "UN-NEWS"),
-                        (relay_or(r_opt, "/api/news/subtelforum", global_intel::subtelforum_faults_rss_url()), "SUBTEL-CABLE"),
-                    ];
-                    let news_futs = news_feeds.into_iter().map(|(u, tag)| {
-                        let c = client.clone();
-                        async move {
-                            let xml = match c
-                                .get(&u)
-                                .timeout(std::time::Duration::from_secs(7))
-                                .send()
-                                .await
-                            {
-                                Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
-                                _ => None,
-                            };
-                            (tag, xml)
-                        }
-                    });
-                    let mut news = Vec::new();
-                    for (tag, xml_opt) in futures_util::future::join_all(news_futs).await {
-                        if let Some(xml) = xml_opt {
-                            news.extend(events::parse_geolocated_news_rss(&xml, tag));
+                    // Global Zero-Key News Engine (relay `/api/news/bundle` first, bounded concurrency-8 direct fallback)
+                    let now_news = Utc::now();
+                    let mut incoming_news: Vec<NewsItem> = Vec::new();
+                    let mut news_transport = health::TransportKind::Direct;
+                    let mut news_cache_tag = String::new();
+                    let mut news_http_code: Option<u16> = None;
+                    let t_news = std::time::Instant::now();
+                    let mut bundle_ok = false;
+
+                    if let Some(ref rbase) = relay {
+                        let bundle_url = format!("{}/api/news/bundle", rbase.trim_end_matches('/'));
+                        match client
+                            .get(&bundle_url)
+                            .timeout(std::time::Duration::from_secs(12))
+                            .send()
+                            .await
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                news_http_code = Some(resp.status().as_u16());
+                                news_cache_tag = response_cache_tag(&resp);
+                                news_transport = health::TransportKind::Relay;
+                                if let Ok(body) = resp.text().await {
+                                    let parsed = news::parse_news_bundle_json(&body, now_news);
+                                    if !parsed.is_empty() {
+                                        incoming_news = parsed;
+                                        bundle_ok = true;
+                                    }
+                                }
+                            }
+                            Ok(resp) => {
+                                news_http_code = Some(resp.status().as_u16());
+                            }
+                            Err(_) => {}
                         }
                     }
-                    if !news.is_empty() {
-                        news.sort_by(|a, b| {
-                            b.is_military_related
-                                .cmp(&a.is_military_related)
-                                .then_with(|| b.time_utc.cmp(&a.time_utc))
-                        });
-                        news.truncate(80);
-                        // Spread overlapping pins cleanly across ALL merged feeds so every pin stays individually clickable!
-                        events::spread_overlapping_news_pins(&mut news);
+
+                    if !bundle_ok {
+                        use futures_util::stream::{self, StreamExt};
+                        news_transport = health::TransportKind::Direct;
+                        news_cache_tag = "DIRECT".to_string();
+                        let fetched_batches: Vec<Vec<NewsItem>> =
+                            stream::iter(news::NEWS_SOURCES.iter().copied().map(|src| {
+                                let c = client.clone();
+                                async move {
+                                    let Ok(resp) = c
+                                        .get(src.url)
+                                        .timeout(std::time::Duration::from_secs(7))
+                                        .send()
+                                        .await
+                                    else {
+                                        return Vec::new();
+                                    };
+                                    if !resp.status().is_success() {
+                                        return Vec::new();
+                                    }
+                                    let Ok(body) = resp.text().await else {
+                                        return Vec::new();
+                                    };
+                                    match src.format {
+                                        news::NewsFormat::Rss => news::parse_news_source_xml(&body, &src, now_news),
+                                        news::NewsFormat::SpaceflightJson => {
+                                            news::parse_spaceflight_json(&body, &src, now_news)
+                                        }
+                                    }
+                                }
+                            }))
+                            .buffer_unordered(8)
+                            .collect()
+                            .await;
+                        for batch in fetched_batches {
+                            incoming_news.extend(batch);
+                        }
+                    }
+
+                    let news_lat = t_news.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    if !incoming_news.is_empty() {
+                        let merged = {
+                            let existing = state.lock().map(|g| g.news_items.clone()).unwrap_or_default();
+                            news::merge_and_balance_news(&existing, incoming_news)
+                        };
+                        let count = merged.len();
+                        let tag = if bundle_ok { "NEWS-BUNDLE" } else { "GLOBAL-NEWS-DIRECT" };
+                        health::record_ok_shared(
+                            &health_reg,
+                            "news.bundle",
+                            count,
+                            news_transport,
+                            Some(news_lat),
+                            news_http_code,
+                            &news_cache_tag,
+                        );
                         if let Ok(mut g) = state.lock() {
-                            g.news_items = news;
-                            g.news_meta.mark_live("GLOBAL-NEWS-RSS");
+                            g.news_items = merged;
+                            g.news_meta.mark_live(tag);
                             g.ticker_dirty = true;
                         }
+                    } else {
+                        health::record_error_shared(
+                            &health_reg,
+                            "news.bundle",
+                            news_http_code,
+                            "all news sources returned empty",
+                            news_transport,
+                            false,
+                        );
                     }
                 }
 
@@ -3847,28 +3943,32 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                                 g.ticker_dirty = true;
                             }
                         }
-                        let mut news = Vec::new();
-                        if let Ok(xml) =
-                            wasm_fetch_text(&events::bbc_world_rss_url(Some(r)), &[]).await
-                        {
-                            news.extend(events::parse_geolocated_news_rss(&xml, "BBC-WORLD"));
+                        let bundle_url = format!("{}/api/news/bundle", r.trim_end_matches('/'));
+                        let mut incoming_news = if let Ok(json) = wasm_fetch_text(&bundle_url, &[]).await {
+                            news::parse_news_bundle_json(&json, Utc::now())
+                        } else {
+                            Vec::new()
+                        };
+                        let mut news_tag = "NEWS-BUNDLE";
+                        if incoming_news.is_empty() {
+                            news_tag = "BBC+AJ-RSS";
+                            if let Ok(xml) =
+                                wasm_fetch_text(&events::bbc_world_rss_url(Some(r)), &[]).await
+                            {
+                                incoming_news.extend(events::parse_geolocated_news_rss(&xml, "BBC-WORLD"));
+                            }
+                            if let Ok(xml) =
+                                wasm_fetch_text(&events::aljazeera_rss_url(Some(r)), &[]).await
+                            {
+                                incoming_news.extend(events::parse_geolocated_news_rss(&xml, "AL-JAZEERA"));
+                            }
                         }
-                        if let Ok(xml) =
-                            wasm_fetch_text(&events::aljazeera_rss_url(Some(r)), &[]).await
-                        {
-                            news.extend(events::parse_geolocated_news_rss(&xml, "AL-JAZEERA"));
-                        }
-                        if !news.is_empty() {
-                            news.sort_by(|a, b| {
-                                b.is_military_related
-                                    .cmp(&a.is_military_related)
-                                    .then_with(|| b.time_utc.cmp(&a.time_utc))
-                            });
-                            news.truncate(48);
-                            events::spread_overlapping_news_pins(&mut news);
+                        if !incoming_news.is_empty() {
+                            let existing = state.lock().map(|g| g.news_items.clone()).unwrap_or_default();
+                            let merged = news::merge_and_balance_news(&existing, incoming_news);
                             if let Ok(mut g) = state.lock() {
-                                g.news_items = news;
-                                g.news_meta.mark_live("BBC+AJ-RSS");
+                                g.news_items = merged;
+                                g.news_meta.mark_live(news_tag);
                                 g.ticker_dirty = true;
                             }
                         }

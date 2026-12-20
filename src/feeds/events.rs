@@ -145,8 +145,18 @@ pub struct NewsItem {
     pub summary: String,
     pub source: String,
     pub region_label: String,
+    pub country_iso2: String,
+    pub macro_region: String,
+    pub cluster_id: u64,
+    pub corroboration_count: u16,
+    pub corroborating_sources: Vec<String>,
     pub lat_deg: f64,
     pub lon_deg: f64,
+    pub anchor_lat: f64,
+    pub anchor_lon: f64,
+    pub importance: f32,
+    pub lod_rank: u16,
+    pub date_known: bool,
     pub location_precision: LocationPrecision,
     pub street_address: Option<String>,
     pub time_utc: DateTime<Utc>,
@@ -1148,7 +1158,7 @@ pub fn parse_acled_json(json: &str) -> Vec<GlobalEvent> {
 }
 
 /// Embedded ISO-3166-1 alpha-2 country centroid lookup table (~180 countries/territories).
-fn country_centroid(code: &str) -> Option<(f64, f64)> {
+pub(crate) fn country_centroid(code: &str) -> Option<(f64, f64)> {
     let c = code.trim().to_ascii_uppercase();
     let coords = match c.as_str() {
         "AD" => (42.55, 1.60), "AE" => (23.42, 53.85), "AF" => (33.94, 67.71),
@@ -1394,7 +1404,7 @@ pub fn parse_nhc_current_storms(json: &str) -> Vec<GlobalEvent> {
     out
 }
 
-fn extract_xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+pub(crate) fn extract_xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let start_idx = xml.find(&open)?;
@@ -1541,20 +1551,16 @@ pub fn photon_reverse_url(lat: f64, lon: f64, relay: Option<&str>) -> String {
     }
 }
 
-fn clean_xml_cdata(s: &str) -> String {
+pub(crate) fn clean_xml_cdata(s: &str) -> String {
     let t = s.trim();
     let inner = t
         .strip_prefix("<![CDATA[")
         .and_then(|x| x.strip_suffix("]]>"))
         .unwrap_or(t);
-    strip_html_tags(inner)
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
+    decode_html_entities_clean(&strip_html_tags(inner))
 }
 
-fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let nlen = needle.len();
     let mut start = 0usize;
@@ -1700,11 +1706,12 @@ pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
         {
             continue;
         }
-        let time_utc = extract_xml_tag_text(item, "pubDate")
+        let parsed_pub_date = extract_xml_tag_text(item, "pubDate")
             .map(clean_xml_cdata)
             .and_then(|s| DateTime::parse_from_rfc2822(s.trim()).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(Utc::now);
+            .map(|dt| dt.with_timezone(&Utc));
+        let date_known = parsed_pub_date.is_some();
+        let time_utc = parsed_pub_date.unwrap_or_else(|| Utc::now() - chrono::Duration::hours(12));
         let low = combined.to_ascii_lowercase();
         let is_military_related = [
             "military", "troop", "navy", "warship", "missile", "strike", "exercise", "drill",
@@ -1742,14 +1749,26 @@ pub fn parse_geolocated_news_rss(xml: &str, source: &str) -> Vec<NewsItem> {
             LocationPrecision::Country
         };
 
+        let init_lat = lat_deg.clamp(-85.0, 85.0);
+        let init_lon = lon_deg.clamp(-179.5, 179.5);
         out.push(NewsItem {
             id: format!("news_{source}_{idx}"),
             title,
             summary: summary.chars().take(900).collect(),
             source: source.to_string(),
             region_label: region.to_string(),
-            lat_deg: lat_deg.clamp(-85.0, 85.0),
-            lon_deg: lon_deg.clamp(-179.5, 179.5),
+            country_iso2: String::new(),
+            macro_region: "GLOBAL".to_string(),
+            cluster_id: 0,
+            corroboration_count: 1,
+            corroborating_sources: Vec::new(),
+            lat_deg: init_lat,
+            lon_deg: init_lon,
+            anchor_lat: init_lat,
+            anchor_lon: init_lon,
+            importance: if is_military_related { 1.5 } else { 1.0 },
+            lod_rank: 0,
+            date_known,
             location_precision: init_prec,
             street_address: None,
             time_utc,
@@ -1805,11 +1824,12 @@ pub fn spread_overlapping_news_pins(items: &mut [NewsItem]) {
 
 /// Returns `true` if a region label describes a sea, ocean, strait, canal, or maritime zone
 /// (which should NEVER be land-geocoded onto an arbitrary coastal town!).
+/// Uses word-boundary matching so names like "Seattle" or "Chelsea" never match "sea".
 pub fn is_maritime_region(region: &str) -> bool {
     let low = region.to_ascii_lowercase();
     ["sea", "ocean", "strait", "canal", "gulf", "channel", "mandeb", "arctic"]
         .iter()
-        .any(|kw| low.contains(kw))
+        .any(|kw| contains_word_phrase(&low, kw))
 }
 
 /// Extracts a specific street, road, avenue, square, landmark, station, hospital, or district phrase
@@ -1949,7 +1969,7 @@ fn strip_tag_block(input: &str, tag: &str) -> String {
     out
 }
 
-fn decode_html_entities_clean(s: &str) -> String {
+pub(crate) fn decode_html_entities_clean(s: &str) -> String {
     let base = s
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
