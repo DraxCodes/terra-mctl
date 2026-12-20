@@ -12,6 +12,7 @@ mod aircraft;
 mod buildings;
 mod mesh;
 mod ships;
+pub mod solid_aircraft;
 mod space;
 
 use std::collections::HashMap;
