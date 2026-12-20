@@ -1,8 +1,10 @@
-// TERRA-MCTL Pass 2 Full-Screen Post-Processing Shader (Calibrated Linear -> sRGB):
+// TERRA-MCTL Pass 2 Full-Screen Post-Processing & Multiresolution Dual-Filter Kawase Bloom Shader:
+// - 3-level half/quarter/eighth-resolution Dual-Filter Kawase bloom pyramid:
+//   fs_bloom_extract (Y > 0.54 soft knee) -> fs_bloom_down (2x) -> fs_bloom_up (2x additive) -> 1 tap in fs_post
 // - GPT 6.3 Astra CRT sweet-spot: zero chromatic aberration, razor-sharp 1px coastlines,
-//   2px scanlines (6% max), 3px aperture grille (2.5% max), 8% corner vignette,
-//   thresholded selective phosphor bloom (Y > 0.58) so ISS & pulses glow without blurring geography.
-// - Single ACES tonemap + linear-to-sRGB display encoding at output.
+//   2px scanlines (6% max), 3px aperture grille (2.5% max), 8% corner vignette.
+// - Single ACES tonemap + conditional linear-to-sRGB output (fs_post_linear for sRGB surfaces,
+//   fs_post_srgb for unorm/linear surfaces — zero double-encoding!).
 
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -22,6 +24,9 @@ var scene_tex: texture_2d<f32>;
 
 @group(1) @binding(1)
 var scene_sampler: sampler;
+
+@group(1) @binding(2)
+var bloom_tex: texture_2d<f32>;
 
 struct PostOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -110,8 +115,63 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// ----------------------------------------------------------------------------
+// MULTIRESOLUTION DUAL-FILTER KAWASE BLOOM PYRAMID (1/2 -> 1/4 -> 1/8 -> 1/4 -> 1/2)
+// ----------------------------------------------------------------------------
+
+fn bloom_threshold(rgb: vec3<f32>) -> vec3<f32> {
+    // Selective linear luminance threshold (Y > 0.54, soft knee to 0.78) so ISS, optical pulses,
+    // lightning, and selected beacons glow smoothly without blurring coastlines or vector streets!
+    let y = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let k = smoothstep(0.54, 0.78, y);
+    return min(rgb * k, vec3<f32>(4.0));
+}
+
 @fragment
-fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
+fn fs_bloom_extract(in: PostOut) -> @location(0) vec4<f32> {
+    let texel = 1.0 / max(vec2<f32>(textureDimensions(scene_tex)), vec2<f32>(1.0));
+    let uv = in.uv;
+    let c  = bloom_threshold(textureSample(scene_tex, scene_sampler, uv).rgb) * 4.0;
+    let tl = bloom_threshold(textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(-texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb);
+    let tr = bloom_threshold(textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>( texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb);
+    let bl = bloom_threshold(textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(-texel.x,  texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb);
+    let br = bloom_threshold(textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>( texel.x,  texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb);
+    return vec4<f32>((c + tl + tr + bl + br) * 0.125, 1.0);
+}
+
+@fragment
+fn fs_bloom_down(in: PostOut) -> @location(0) vec4<f32> {
+    let texel = 1.0 / max(vec2<f32>(textureDimensions(scene_tex)), vec2<f32>(1.0));
+    let uv = in.uv;
+    let c  = textureSample(scene_tex, scene_sampler, uv).rgb * 4.0;
+    let tl = textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(-texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let tr = textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>( texel.x, -texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let bl = textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(-texel.x,  texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    let br = textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>( texel.x,  texel.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    return vec4<f32>((c + tl + tr + bl + br) * 0.125, 1.0);
+}
+
+@fragment
+fn fs_bloom_up(in: PostOut) -> @location(0) vec4<f32> {
+    let hp = 0.5 / max(vec2<f32>(textureDimensions(scene_tex)), vec2<f32>(1.0));
+    let uv = in.uv;
+    var sum = vec3<f32>(0.0);
+    sum += textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(-hp.x * 2.0, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    sum += textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>( hp.x * 2.0, 0.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    sum += textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(0.0, -hp.y * 2.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    sum += textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(0.0,  hp.y * 2.0), vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+    sum += textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(-hp.x, -hp.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 2.0;
+    sum += textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>( hp.x, -hp.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 2.0;
+    sum += textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>(-hp.x,  hp.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 2.0;
+    sum += textureSample(scene_tex, scene_sampler, clamp(uv + vec2<f32>( hp.x,  hp.y), vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 2.0;
+    return vec4<f32>((sum / 12.0) * 0.65, 1.0);
+}
+
+// ----------------------------------------------------------------------------
+// FINAL COMPOSITE (SINGLE BLOOM SAMPLE + STARFIELD/SKY + CRT + ACES TONEMAP)
+// ----------------------------------------------------------------------------
+
+fn post_composite_linear(in: PostOut) -> vec3<f32> {
     let theme = i32(u.viewport.z + 0.5);
     let crt_on = u.fx_params.x > 0.5 && theme != 3 && theme != 4 && theme != 5;
     let base_crt_amt = select(u.fx_params.y, min(u.fx_params.y, 0.35), theme == 2);
@@ -120,34 +180,11 @@ fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
 
     // Subtle glass curvature that keeps 1px coastlines ultra-crisp
     let uv = crt_barrel(in.uv, 0.012 * crt_amt);
+    let uv_clamped = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let scene = textureSample(scene_tex, scene_sampler, uv_clamped);
+    let bloom = textureSample(bloom_tex, scene_sampler, uv_clamped).rgb * step(0.01, bloom_amt);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    }
-
-    let texel = 1.0 / max(u.viewport.xy, vec2<f32>(1.0));
-    let scene = textureSample(scene_tex, scene_sampler, uv);
-
-    // Thresholded selective Gaussian bloom (linear Y threshold 0.58, soft knee 0.10)
-    // Only ISS, optical fiber packet peaks, and selected highlights bloom — geography stays razor sharp!
-    var bloom = vec3<f32>(0.0);
-    if (bloom_amt > 0.01) {
-        let r1 = texel * 1.45;
-        let r2 = texel * 3.10;
-        let offsets = array<vec2<f32>, 8>(
-            vec2<f32>( 1.0,  0.0), vec2<f32>(-1.0,  0.0),
-            vec2<f32>( 0.0,  1.0), vec2<f32>( 0.0, -1.0),
-            vec2<f32>( 0.707,  0.707), vec2<f32>(-0.707,  0.707),
-            vec2<f32>( 0.707, -0.707), vec2<f32>(-0.707, -0.707),
-        );
-        for (var i = 0; i < 8; i = i + 1) {
-            let s1 = textureSample(scene_tex, scene_sampler, clamp(uv + offsets[i] * r1, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
-            let s2 = textureSample(scene_tex, scene_sampler, clamp(uv + offsets[i] * r2, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
-            let y1 = dot(s1, vec3<f32>(0.2126, 0.7152, 0.0722));
-            let y2 = dot(s2, vec3<f32>(0.2126, 0.7152, 0.0722));
-            let k1 = smoothstep(0.54, 0.74, y1);
-            let k2 = smoothstep(0.58, 0.78, y2);
-            bloom += s1 * k1 * 0.085 + s2 * k2 * 0.044;
-        }
+        return vec3<f32>(0.0);
     }
 
     var bg = starfield(uv, theme);
@@ -190,7 +227,7 @@ fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
         bg = mix(bg, sky_col + bg * star_keep * 0.55, atmo_blend);
     }
 
-    var col = mix(bg, scene.rgb, clamp(scene.a, 0.0, 1.0)) + bloom * (0.28 * bloom_amt);
+    var col = mix(bg, scene.rgb, clamp(scene.a, 0.0, 1.0)) + bloom * (0.24 * bloom_amt);
 
     // Authentic calibrated CRT mask (zero chromatic aberration, 6% max scanline, 2.5% aperture grille)
     if (crt_amt > 0.01) {
@@ -210,8 +247,18 @@ fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
         col *= (1.0 - 0.06 * clamp(dot(c, c) * 0.5, 0.0, 1.0));
     }
 
-    // ACES Filmic tonemap + single linear-to-sRGB display encode
-    col = aces_tonemap(col * 1.18);
-    col = linear_to_srgb(col);
-    return vec4<f32>(col, 1.0);
+    // ACES Filmic tonemap (outputs calibrated linear display light in [0, 1])
+    return aces_tonemap(col * 1.18);
+}
+
+/// Entry point for sRGB swapchain formats (hardware automatically performs linear -> sRGB encode).
+@fragment
+fn fs_post_linear(in: PostOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(post_composite_linear(in), 1.0);
+}
+
+/// Entry point for non-sRGB swapchain formats (shader performs exact linear -> sRGB encode once).
+@fragment
+fn fs_post_srgb(in: PostOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(linear_to_srgb(post_composite_linear(in)), 1.0);
 }
