@@ -20,8 +20,8 @@ use crate::config::{AppConfig, MapStyle};
 use crate::feeds::aircraft::lookup_aircraft_spec;
 use crate::feeds::events::DisasterKind;
 use crate::feeds::satellite_tiles::{
-    SatAtlasAllocator, SatTileUniforms, SatelliteTileQueue, SAT_ATLAS_LAYERS,
-    SAT_MAX_UPLOADS_PER_FRAME, SAT_TILE_PX,
+    generate_tile_mipmaps, SatAtlasAllocator, SatTileUniforms, SatelliteTileQueue,
+    SAT_ATLAS_LAYERS, SAT_MAX_UPLOADS_PER_FRAME, SAT_MIP_LEVELS, SAT_TILE_PX,
 };
 use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::ships::ShipCategory;
@@ -46,6 +46,10 @@ use crate::wireframe::{classify_aircraft_wireframe, WireframeKind};
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 #[cfg(target_arch = "wasm32")]
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+#[cfg(not(target_arch = "wasm32"))]
+const SAT_GPU_MIP_LEVELS: u32 = SAT_MIP_LEVELS;
+#[cfg(target_arch = "wasm32")]
+const SAT_GPU_MIP_LEVELS: u32 = 1;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_DYNAMIC_LINE_VERTS: usize = 65_536;
 const MAX_ENTITIES: usize = 50_000;
@@ -609,7 +613,7 @@ impl PlanetRenderer {
                 height: SAT_TILE_PX,
                 depth_or_array_layers: SAT_ATLAS_LAYERS as u32,
             },
-            mip_level_count: 1,
+            mip_level_count: SAT_GPU_MIP_LEVELS,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -624,9 +628,14 @@ impl PlanetRenderer {
             label: Some("SatImagerySampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: if SAT_GPU_MIP_LEVELS > 1 {
+                wgpu::FilterMode::Linear
+            } else {
+                wgpu::FilterMode::Nearest
+            },
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
+            anisotropy_clamp: if SAT_GPU_MIP_LEVELS > 1 { 8 } else { 1 },
             ..Default::default()
         });
         let sat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1283,13 +1292,19 @@ impl PlanetRenderer {
         self.has_rendered_frame
     }
 
-    /// Drain up to `SAT_MAX_UPLOADS_PER_FRAME` decoded satellite tiles from the async queue
-    /// and upload them directly into slices of the GPU `Texture2DArray` (zero frame hitches!).
+    /// Drain up to `SAT_MAX_UPLOADS_PER_FRAME` decoded satellite tiles from the async queue,
+    /// refresh LRU recency for resident viewport tiles, and upload all generated mipmap levels
+    /// directly into slices of the GPU `Texture2DArray` (zero frame hitches!).
     pub fn upload_satellite_tiles(
         &mut self,
         queue: &wgpu::Queue,
         sat_q: &mut SatelliteTileQueue,
     ) {
+        // Refresh LRU recency for currently visible resident tiles so they never evict while on-screen
+        for key in sat_q.visible_touches.drain(..) {
+            self.sat_atlas.touch(key);
+        }
+
         let mut uploaded = 0usize;
         while uploaded < SAT_MAX_UPLOADS_PER_FRAME {
             let Some(tile) = sat_q.ready_uploads.pop_front() else {
@@ -1302,29 +1317,76 @@ impl PlanetRenderer {
             if let Some(old_k) = evicted {
                 sat_q.resident.remove(&old_k);
             }
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.sat_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer as u32,
+
+            let generated_mips;
+            let mip_chain: &[Vec<u8>] = if SAT_GPU_MIP_LEVELS > 1 {
+                if tile.mips.len() >= SAT_GPU_MIP_LEVELS as usize {
+                    &tile.mips
+                } else {
+                    generated_mips = generate_tile_mipmaps(&tile.rgba, SAT_TILE_PX);
+                    &generated_mips
+                }
+            } else {
+                &[]
+            };
+
+            if SAT_GPU_MIP_LEVELS > 1 && mip_chain.len() >= SAT_GPU_MIP_LEVELS as usize {
+                for mip_level in 0..SAT_GPU_MIP_LEVELS {
+                    let dim = (SAT_TILE_PX >> mip_level).max(1);
+                    let data = &mip_chain[mip_level as usize];
+                    if data.len() != (dim * dim * 4) as usize {
+                        continue;
+                    }
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.sat_texture,
+                            mip_level,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: layer as u32,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        data,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(dim * 4),
+                            rows_per_image: Some(dim),
+                        },
+                        wgpu::Extent3d {
+                            width: dim,
+                            height: dim,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            } else {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.sat_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer as u32,
+                        },
+                        aspect: wgpu::TextureAspect::All,
                     },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &tile.rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(SAT_TILE_PX * 4),
-                    rows_per_image: Some(SAT_TILE_PX),
-                },
-                wgpu::Extent3d {
-                    width: SAT_TILE_PX,
-                    height: SAT_TILE_PX,
-                    depth_or_array_layers: 1,
-                },
-            );
+                    &tile.rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(SAT_TILE_PX * 4),
+                        rows_per_image: Some(SAT_TILE_PX),
+                    },
+                    wgpu::Extent3d {
+                        width: SAT_TILE_PX,
+                        height: SAT_TILE_PX,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+
             sat_q.resident.insert(tile.key);
             if !tile.attribution.is_empty() {
                 sat_q.active_attribution = tile.attribution.to_string();
@@ -1546,9 +1608,14 @@ impl PlanetRenderer {
             0.0_f32
         };
         let is_hybrid = config.map_style == MapStyle::Hybrid;
+        let signed_max_z = if self.sat_atlas.global_z2_complete {
+            self.sat_atlas.max_zoom_loaded as f32
+        } else {
+            -(self.sat_atlas.max_zoom_loaded as f32)
+        };
         let sat_params = [
             sat_blend,
-            self.sat_atlas.max_zoom_loaded as f32,
+            signed_max_z,
             if is_hybrid { 1.0 } else { 0.0 },
             if is_flight_view { 1.0 } else { 0.0 },
         ];
@@ -1692,15 +1759,29 @@ impl PlanetRenderer {
         };
         let zoom_wx = ((15_000.0_f32 / (alt_km_wx.max(200.0) as f32)).ln() / 75.0_f32.ln())
             .clamp(0.0, 1.0);
-        self.draw_weather_shell = alt_km_wx >= 9.0 && !camera.view_mode.is_flight_view();
-        let street_cloud_fade = ((alt_km_wx - 12.0) / 35.0).clamp(0.0, 1.0) as f32;
-        let street_radar_fade = ((alt_km_wx - 9.0) / 16.0).clamp(0.0, 1.0) as f32;
+        let flight_clouds = is_flight_view && config.layers.weather_clouds;
+        self.draw_weather_shell = alt_km_wx >= 9.0 || flight_clouds;
+        let street_cloud_fade = if is_flight_view {
+            0.52
+        } else {
+            ((alt_km_wx - 12.0) / 35.0).clamp(0.0, 1.0) as f32
+        };
+        let street_radar_fade = if is_flight_view {
+            0.0
+        } else {
+            ((alt_km_wx - 9.0) / 16.0).clamp(0.0, 1.0) as f32
+        };
+        let street_fog_fade = if is_flight_view {
+            0.0
+        } else {
+            street_cloud_fade
+        };
         let wx_uniforms = WeatherUniforms {
             flags: [
                 if config.layers.weather_radar { street_radar_fade } else { 0.0 },
                 if config.layers.weather_clouds { street_cloud_fade } else { 0.0 },
-                if config.layers.weather_fog { street_cloud_fade } else { 0.0 },
-                if alt_km_wx > 9.0 {
+                if config.layers.weather_fog { street_fog_fade } else { 0.0 },
+                if !is_flight_view && alt_km_wx > 9.0 {
                     (config.weather_heatmap as u32) as f32
                 } else {
                     0.0
@@ -3150,10 +3231,10 @@ impl PlanetRenderer {
             rpass.set_index_buffer(self.ocean_ib.slice(..), wgpu::IndexFormat::Uint32);
             rpass.draw_indexed(0..self.ocean_index_count, 0, 0..1);
 
-            // In Satellite / Hybrid mode once global tiles are resident, the seamless continuous WGS-84
+            // In Satellite / Hybrid mode once ALL 16 global z=2 tiles are resident, the seamless continuous WGS-84
             // sphere carries photorealistic coastlines/terrain at exact runway datum with zero 110m land steps!
             let skip_land_for_sat =
-                config.map_style.uses_satellite() && self.sat_atlas.max_zoom_loaded >= 2;
+                config.map_style.uses_satellite() && self.sat_atlas.global_z2_complete;
             if config.layers.continents && self.land_index_count > 0 && !skip_land_for_sat {
                 rpass.set_vertex_buffer(0, self.land_vb.slice(..));
                 rpass.set_index_buffer(self.land_ib.slice(..), wgpu::IndexFormat::Uint32);

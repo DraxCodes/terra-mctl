@@ -177,13 +177,18 @@ fn stylize_radar_dbz(sample: vec4<f32>) -> vec4<f32> {
 
     // Crisp glacial icy-cyan tint for snow / wintry mix
     if (snow > 0.15) {
-        let c_snow = hex_rgb(164.0, 234.0, 255.0) * 0.86;
-        col = mix(col, c_snow, smoothstep(0.15, 0.75, snow) * 0.85);
+        let c_snow = hex_rgb(164.0, 234.0, 255.0) * 0.82;
+        col = mix(col, c_snow, smoothstep(0.15, 0.75, snow) * 0.82);
     }
 
-    // Softly ramp alpha from delicate mist at trace drizzle up to crisp high-contrast cores
-    let intensity_a = smoothstep(0.02, 0.22, dbz) * 0.42 + smoothstep(0.20, 0.80, dbz) * 0.36;
-    let alpha = clamp(cov * (0.34 + intensity_a), 0.0, 0.84);
+    // Gently temper peak saturation (~15%) & edge alpha so coastlines, cities, and labels remain legible underneath
+    let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+    col = mix(vec3<f32>(luma), col, 0.85) * 0.92;
+
+    // Softly ramp alpha from delicate mist at trace drizzle up to readable storm cores (capped at 0.68)
+    let edge_cov = smoothstep(0.025, 0.28, cov) * cov;
+    let intensity_a = smoothstep(0.03, 0.26, dbz) * 0.28 + smoothstep(0.24, 0.84, dbz) * 0.24;
+    let alpha = clamp(edge_cov * (0.22 + intensity_a), 0.0, 0.68);
     return vec4<f32>(col, alpha);
 }
 
@@ -206,14 +211,21 @@ fn vs_weather(in: SurfaceIn) -> WeatherOut {
 
 @fragment
 fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
-    let radar_on = wx.flags.x > 0.5;
-    let clouds_on = wx.flags.y > 0.5;
-    let fog_on = wx.flags.z > 0.5;
+    let radar_weight = clamp(wx.flags.x, 0.0, 1.0);
+    let cloud_weight = clamp(wx.flags.y, 0.0, 1.0);
+    let fog_weight = clamp(wx.flags.z, 0.0, 1.0);
+    let radar_on = radar_weight > 0.01;
+    let clouds_on = cloud_weight > 0.01;
+    let fog_on = fog_weight > 0.01;
     let heatmap_mode = i32(wx.flags.w + 0.5);
 
     if (!radar_on && !clouds_on && !fog_on && heatmap_mode == 0) {
         discard;
     }
+
+    // Softly dissolve weather shell right around the aircraft when flying through the cloud deck
+    let cam_dist_km = length(u.camera_pos.xyz - in.world_pos) * 6378.137;
+    let near_fade = select(1.0, smoothstep(1.5, 14.0, cam_dist_km), u.camera_right.w < 0.2);
 
     let theme = i32(u.viewport.z + 0.5);
     let time = u.camera_up.w;
@@ -270,7 +282,7 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
         let dense_boost = smoothstep(0.55, 0.95, max(max(clow, chigh * 0.85), sat.g)) * 0.08;
         let zoom_atten = mix(1.0, 0.54, smoothstep(0.35, 0.85, zoom_01));
         let radar_atten = select(1.0, 0.86, radar_on);
-        let c_alpha = clamp((cloud_mask * 0.30 + dense_boost * cloud_mask) * zoom_atten * radar_atten, 0.0, 0.36);
+        let c_alpha = clamp((cloud_mask * 0.30 + dense_boost * cloud_mask) * zoom_atten * radar_atten, 0.0, 0.36) * cloud_weight * near_fade;
 
         var c_tint = hex_rgb(108.0, 186.0, 158.0) * 0.62; // MCTL Green crisp satellite mist
         if (theme == 1) { c_tint = hex_rgb(196.0, 146.0, 88.0) * 0.58; } // MCTL Amber
@@ -292,7 +304,7 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
     if (grid_ok && fog_on) {
         let fog = atmos.g;
         let mist = fbm3(vec2<f32>(lon * 0.42, lat * 0.42) + vec2<f32>(time * 0.004, -time * 0.003));
-        let fog_a = smoothstep(0.24, 0.90, fog * (0.62 + 0.52 * mist)) * 0.19;
+        let fog_a = smoothstep(0.24, 0.90, fog * (0.62 + 0.52 * mist)) * 0.19 * fog_weight * near_fade;
         if (fog_a > 0.01) {
             let fog_col = hex_rgb(176.0, 158.0, 128.0) * (0.44 + 0.22 * mist);
             let a_new = out_a + fog_a * (1.0 - out_a);
@@ -356,6 +368,7 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
             }
         }
 
+        rad.a *= radar_weight * near_fade;
         if (rad.a > 0.01) {
             let a_new = out_a + rad.a * (1.0 - out_a);
             out_col = (out_col * out_a + rad.rgb * rad.a * (1.0 - out_a * 0.35)) / max(a_new, 0.001);

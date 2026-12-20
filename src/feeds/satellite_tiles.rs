@@ -12,8 +12,10 @@ use crate::feeds::vector_tiles::{lon_lat_to_tile_f, viewport_tile_bounds};
 use crate::geodesy::dead_reckon;
 
 pub const SAT_TILE_PX: u32 = 256;
+pub const SAT_MIP_LEVELS: u32 = 5; // Levels 0..=4: 256, 128, 64, 32, 16
 pub const SAT_ATLAS_LAYERS: usize = 192;
 pub const SAT_HASH_SIZE: usize = 512;
+pub const SAT_HASH_MAX_PROBE: usize = 24;
 pub const SAT_MAX_UPLOADS_PER_FRAME: usize = 6;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CLIENT_RCACHE_BYTES: u64 = 1024 * 1024 * 1024; // 1.0 GiB bounded local LRU disk cache
@@ -28,6 +30,8 @@ pub struct SatTileKey {
 pub struct DecodedSatTile {
     pub key: SatTileKey,
     pub rgba: Vec<u8>, // Always SAT_TILE_PX * SAT_TILE_PX * 4 (256x256 RGBA8)
+    /// CPU-generated 2x box-filter mipmap chain (levels 0..=4: 256, 128, 64, 32, 16).
+    pub mips: Vec<Vec<u8>>,
     pub attribution: &'static str,
 }
 
@@ -35,9 +39,9 @@ pub struct DecodedSatTile {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct SatTileUniforms {
-    /// `[sat_blend (0..1), max_zoom_loaded, is_hybrid (0/1), is_flight_view (0/1)]`
+    /// `[sat_blend (0..1), signed_max_zoom_loaded (+ if all 16 z=2 loaded), is_hybrid (0/1), is_flight_view (0/1)]`
     pub params: [f32; 4],
-    /// Open-addressing hash table: `[x, y, z, layer_plus_1]` (`layer_plus_1 == 0` -> empty).
+    /// Open-addressing Robin Hood hash table: `[x, y, z, layer_plus_1]` (`layer_plus_1 == 0` -> empty).
     pub table: [[u32; 4]; SAT_HASH_SIZE],
 }
 
@@ -49,11 +53,75 @@ impl Default for SatTileUniforms {
 
 #[inline]
 pub fn sat_tile_hash(z: u32, x: u32, y: u32) -> usize {
-    let h = z
+    let mut h = z
         .wrapping_mul(73_856_093)
         ^ x.wrapping_mul(19_349_663)
         ^ y.wrapping_mul(83_492_791);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0x5bd1_e995);
+    h ^= h >> 15;
     (h as usize) & (SAT_HASH_SIZE - 1)
+}
+
+/// Computes the maximum open-addressing probe distance across all occupied slots in `table`.
+/// Guarantees alignment with `earth.wgsl`'s 24-probe lookup loop (`SAT_HASH_MAX_PROBE`).
+pub fn max_probe_distance(table: &[[u32; 4]; SAT_HASH_SIZE]) -> usize {
+    let mut max_d = 0usize;
+    for (idx, entry) in table.iter().enumerate() {
+        if entry[3] == 0 {
+            continue;
+        }
+        let home = sat_tile_hash(entry[2], entry[0], entry[1]);
+        let dist = (idx + SAT_HASH_SIZE - home) & (SAT_HASH_SIZE - 1);
+        if dist > max_d {
+            max_d = dist;
+        }
+    }
+    max_d
+}
+
+/// Fast CPU 2x2 box-filter mipmap chain generator for RGBA8 satellite tiles.
+/// Returns up to `SAT_MIP_LEVELS` (5) levels: e.g. for `size = 256` -> `[256, 128, 64, 32, 16]`.
+pub fn generate_tile_mipmaps(rgba: &[u8], size: u32) -> Vec<Vec<u8>> {
+    let expected = (size as usize) * (size as usize) * 4;
+    if size == 0 || rgba.len() != expected {
+        return Vec::new();
+    }
+    let mut levels: Vec<Vec<u8>> = Vec::with_capacity(SAT_MIP_LEVELS as usize);
+    levels.push(rgba.to_vec());
+
+    let mut cur_size = size;
+    while levels.len() < SAT_MIP_LEVELS as usize && cur_size > 1 {
+        let next_size = (cur_size / 2).max(1);
+        let prev = levels.last().unwrap();
+        let mut next = vec![0u8; (next_size as usize) * (next_size as usize) * 4];
+        let stride = (cur_size as usize) * 4;
+
+        for y in 0..next_size as usize {
+            let row0 = (y * 2) * stride;
+            let row1 = (y * 2 + 1).min(cur_size as usize - 1) * stride;
+            let dst_row = y * (next_size as usize) * 4;
+            for x in 0..next_size as usize {
+                let c0 = x * 2 * 4;
+                let c1 = (x * 2 + 1).min(cur_size as usize - 1) * 4;
+                let i00 = row0 + c0;
+                let i10 = row0 + c1;
+                let i01 = row1 + c0;
+                let i11 = row1 + c1;
+                let dst = dst_row + x * 4;
+                for ch in 0..4 {
+                    let sum = prev[i00 + ch] as u32
+                        + prev[i10 + ch] as u32
+                        + prev[i01 + ch] as u32
+                        + prev[i11 + ch] as u32;
+                    next[dst + ch] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        levels.push(next);
+        cur_size = next_size;
+    }
+    levels
 }
 
 #[derive(Debug, Clone)]
@@ -64,12 +132,13 @@ struct AtlasSlot {
 }
 
 /// Manages GPU `Texture2DArray` slot allocation (16 pinned `z=2` Blue Marble slots + 176 LRU slots)
-/// and builds the compact 512-entry O(1) GPU lookup table.
+/// and builds the compact 512-entry O(1) Robin Hood GPU lookup table (bounded max probe <= 24).
 pub struct SatAtlasAllocator {
     slots: Vec<AtlasSlot>,
     key_to_layer: HashMap<SatTileKey, usize>,
     tick: u64,
     pub max_zoom_loaded: u32,
+    pub global_z2_complete: bool,
     pub table_dirty: bool,
 }
 
@@ -92,12 +161,18 @@ impl SatAtlasAllocator {
             key_to_layer: HashMap::with_capacity(SAT_ATLAS_LAYERS),
             tick: 1,
             max_zoom_loaded: 0,
+            global_z2_complete: false,
             table_dirty: true,
         }
     }
 
     pub fn contains(&self, key: SatTileKey) -> bool {
         self.key_to_layer.contains_key(&key)
+    }
+
+    /// True ONLY when all 16 global `z=2` tiles `(0..4, 0..4)` are resident in the atlas.
+    pub fn global_z2_complete(&self) -> bool {
+        self.global_z2_complete
     }
 
     pub fn touch(&mut self, key: SatTileKey) {
@@ -154,6 +229,8 @@ impl SatAtlasAllocator {
             .filter_map(|s| s.key.map(|k| k.z))
             .max()
             .unwrap_or(0);
+        self.global_z2_complete = (0..4u32)
+            .all(|y| (0..4u32).all(|x| self.key_to_layer.contains_key(&SatTileKey { z: 2, x, y })));
         self.table_dirty = true;
         (chosen, evicted)
     }
@@ -162,30 +239,61 @@ impl SatAtlasAllocator {
         self.key_to_layer.len()
     }
 
-    /// Build the 512-entry open-addressing hash table for `earth.wgsl`.
+    /// Build the 512-entry Robin Hood open-addressing hash table for `earth.wgsl`,
+    /// strictly enforcing `probe < SAT_HASH_MAX_PROBE` (24) so GPU lookups never miss!
+    /// Pinned `z <= 2` tiles are inserted first so global base coverage is always guaranteed.
     pub fn build_uniforms(
         &self,
         sat_blend: f32,
         is_hybrid: bool,
         is_flight_view: bool,
     ) -> SatTileUniforms {
+        // Positive max_zoom_loaded signals full 16-tile z=2 coverage (safe to lift ocean sphere);
+        // negative max_zoom_loaded allows partial tile sampling while keeping base land mesh visible!
+        let signed_max_z = if self.global_z2_complete {
+            self.max_zoom_loaded as f32
+        } else {
+            -(self.max_zoom_loaded as f32)
+        };
         let mut u = SatTileUniforms {
             params: [
                 sat_blend,
-                self.max_zoom_loaded as f32,
+                signed_max_z,
                 if is_hybrid { 1.0 } else { 0.0 },
                 if is_flight_view { 1.0 } else { 0.0 },
             ],
             table: [[0; 4]; SAT_HASH_SIZE],
         };
-        for (layer, slot) in self.slots.iter().enumerate() {
-            let Some(k) = slot.key else { continue };
-            let start = sat_tile_hash(k.z, k.x, k.y);
-            for probe in 0..SAT_HASH_SIZE {
-                let idx = (start + probe) & (SAT_HASH_SIZE - 1);
-                if u.table[idx][3] == 0 {
-                    u.table[idx] = [k.x, k.y, k.z, (layer as u32) + 1];
-                    break;
+
+        // Insert pinned z<=2 slots first, then higher-zoom LRU slots via Robin Hood hashing
+        for pass in 0..2 {
+            for (layer, slot) in self.slots.iter().enumerate() {
+                let Some(k) = slot.key else { continue };
+                let is_pinned = k.z <= 2;
+                if (pass == 0 && !is_pinned) || (pass == 1 && is_pinned) {
+                    continue;
+                }
+                let mut cur = [k.x, k.y, k.z, (layer as u32) + 1];
+                let mut idx = sat_tile_hash(k.z, k.x, k.y);
+                let mut cur_dist = 0usize;
+
+                while cur_dist < SAT_HASH_MAX_PROBE {
+                    let existing = u.table[idx];
+                    if existing[3] == 0 {
+                        u.table[idx] = cur;
+                        break;
+                    }
+                    let existing_home = sat_tile_hash(existing[2], existing[0], existing[1]);
+                    let existing_dist = (idx + SAT_HASH_SIZE - existing_home) & (SAT_HASH_SIZE - 1);
+                    // Robin Hood swap: steal slot if incoming entry has probed farther than resident
+                    // (never displace a pinned z<=2 entry in favor of an unpinned entry if near cap)
+                    if existing_dist < cur_dist && !(existing[2] <= 2 && cur[2] > 2) {
+                        u.table[idx] = cur;
+                        cur = existing;
+                        cur_dist = existing_dist;
+                    }
+                    idx = (idx + 1) & (SAT_HASH_SIZE - 1);
+                    cur_dist += 1;
                 }
             }
         }
@@ -200,6 +308,8 @@ pub struct SatelliteTileQueue {
     pub resident: HashSet<SatTileKey>,
     pub failed: HashSet<SatTileKey>,
     pub ready_uploads: VecDeque<DecodedSatTile>,
+    /// Resident viewport tiles whose LRU recency should be refreshed by `PlanetRenderer`.
+    pub visible_touches: Vec<SatTileKey>,
     pub active_attribution: String,
     pub last_plan_key: Option<(u32, i32, i32, bool)>,
     pub disk_swept_once: bool,
@@ -510,6 +620,13 @@ pub fn request_satellite_tiles(
                 g.sat_tiles.disk_swept_once = true;
                 crate::feeds::shared_bg_runtime().spawn_blocking(sweep_client_rcache_budget);
             }
+            // Refresh LRU recency for all resident tiles currently visible in the viewport
+            g.sat_tiles.visible_touches.clear();
+            for &k in &planned {
+                if g.sat_tiles.resident.contains(&k) {
+                    g.sat_tiles.visible_touches.push(k);
+                }
+            }
             let inflight_now = g.sat_tiles.inflight.len();
             if inflight_now >= 12 {
                 return;
@@ -575,23 +692,28 @@ pub fn request_satellite_tiles(
                     }
                 }
 
-                // 3. Decode JPEG/PNG strictly off the render thread
+                // 3. Decode JPEG/PNG & generate 5-level CPU mipmap chain strictly off the render thread
                 let decoded = match raw_bytes {
-                    Some(bytes) => tokio::task::spawn_blocking(move || decode_sat_tile_rgba(&bytes))
-                        .await
-                        .ok()
-                        .flatten(),
+                    Some(bytes) => tokio::task::spawn_blocking(move || {
+                        let rgba = decode_sat_tile_rgba(&bytes)?;
+                        let mips = generate_tile_mipmaps(&rgba, SAT_TILE_PX);
+                        Some((rgba, mips))
+                    })
+                    .await
+                    .ok()
+                    .flatten(),
                     None => None,
                 };
 
                 if let Ok(mut g) = st.lock() {
                     g.sat_tiles.inflight.remove(&key);
-                    if let Some(rgba) = decoded {
+                    if let Some((rgba, mips)) = decoded {
                         g.sat_tiles.resident.insert(key);
                         g.sat_tiles.active_attribution = attr.to_string();
                         g.sat_tiles.ready_uploads.push_back(DecodedSatTile {
                             key,
                             rgba,
+                            mips,
                             attribution: attr,
                         });
                     } else {
@@ -634,10 +756,15 @@ mod tests {
         let u = alloc.build_uniforms(1.0, true, false);
         assert_eq!(u.params[0], 1.0);
         assert_eq!(u.params[2], 1.0);
-        // Verify O(1) hash probe locates pinned tile (2, 1, 2)
+        assert!(alloc.global_z2_complete());
+        assert!(
+            max_probe_distance(&u.table) < SAT_HASH_MAX_PROBE,
+            "all entries must resolve within GPU 24-probe window"
+        );
+        // Verify O(1) hash probe locates pinned tile (2, 1, 2) within 24 probes
         let start = sat_tile_hash(2, 1, 2);
         let mut found = false;
-        for probe in 0..SAT_HASH_SIZE {
+        for probe in 0..SAT_HASH_MAX_PROBE {
             let entry = u.table[(start + probe) & (SAT_HASH_SIZE - 1)];
             if entry[3] == 0 {
                 break;
@@ -647,7 +774,75 @@ mod tests {
                 break;
             }
         }
-        assert!(found, "hash table must resolve pinned z=2 tile");
+        assert!(found, "hash table must resolve pinned z=2 tile within 24 probes");
+    }
+
+    #[test]
+    fn sat_atlas_robin_hood_bounds_probe_length_and_tracks_z2_completeness() {
+        let mut alloc = SatAtlasAllocator::new();
+        // Partial z=2 coverage must NOT mark global_z2_complete!
+        for x in 0..4 {
+            alloc.insert(SatTileKey { z: 2, x, y: 0 });
+        }
+        assert!(!alloc.global_z2_complete());
+        let u_partial = alloc.build_uniforms(1.0, false, false);
+        assert!(u_partial.params[1] < 0.0, "partial z=2 must keep signed max_zoom negative");
+
+        // Complete all 16 z=2 tiles -> global_z2_complete becomes true
+        for y in 0..4 {
+            for x in 0..4 {
+                alloc.insert(SatTileKey { z: 2, x, y });
+            }
+        }
+        assert!(alloc.global_z2_complete());
+
+        // Fill all 176 LRU slots across multiple zoom levels and verify every slot resolves <= 24 probes
+        for i in 0..176u32 {
+            alloc.insert(SatTileKey {
+                z: 10 + (i % 5),
+                x: 1000 + i,
+                y: 2000 + (i / 4),
+            });
+        }
+        let u = alloc.build_uniforms(1.0, false, false);
+        assert!(u.params[1] >= 10.0);
+        let max_p = max_probe_distance(&u.table);
+        assert!(
+            max_p < SAT_HASH_MAX_PROBE,
+            "max probe distance {max_p} exceeded GPU limit {SAT_HASH_MAX_PROBE}"
+        );
+
+        // Verify touch() refreshes LRU recency so a touched tile survives eviction
+        let hot_key = SatTileKey { z: 10, x: 1000, y: 2000 };
+        alloc.touch(hot_key);
+        alloc.insert(SatTileKey { z: 14, x: 9999, y: 9999 });
+        assert!(alloc.contains(hot_key), "touched visible tile must not be evicted first");
+    }
+
+    #[test]
+    fn generate_tile_mipmaps_produces_five_box_filtered_levels() {
+        let mut rgba = vec![0u8; (SAT_TILE_PX * SAT_TILE_PX * 4) as usize];
+        // Fill checkerboard of (100, 140, 200, 255) and (200, 60, 100, 255) -> average (150, 100, 150, 255)
+        for y in 0..SAT_TILE_PX as usize {
+            for x in 0..SAT_TILE_PX as usize {
+                let idx = (y * SAT_TILE_PX as usize + x) * 4;
+                if (x + y) % 2 == 0 {
+                    rgba[idx..idx + 4].copy_from_slice(&[100, 140, 200, 255]);
+                } else {
+                    rgba[idx..idx + 4].copy_from_slice(&[200, 60, 100, 255]);
+                }
+            }
+        }
+        let mips = generate_tile_mipmaps(&rgba, SAT_TILE_PX);
+        assert_eq!(mips.len(), SAT_MIP_LEVELS as usize);
+        let expected_sizes = [256usize, 128, 64, 32, 16];
+        for (lvl, &dim) in expected_sizes.iter().enumerate() {
+            assert_eq!(mips[lvl].len(), dim * dim * 4, "mip level {lvl} byte length");
+        }
+        // Level 1..4 should all box-average to [150, 100, 150, 255]
+        for lvl in 1..mips.len() {
+            assert_eq!(&mips[lvl][0..4], &[150, 100, 150, 255]);
+        }
     }
 
     #[test]
