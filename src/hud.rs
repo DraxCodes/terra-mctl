@@ -1979,7 +1979,7 @@ fn draw_left_layer_browser(
                             );
                             layer_feed_row_meta(
                                 ui,
-                                "Live Trains (6 Feeds)",
+                                "Live Trains (Global)",
                                 &mut config.layers.trains,
                                 &format_commas_u64(telemetry.trains.len() as u64),
                                 &telemetry.trains_meta,
@@ -3983,33 +3983,42 @@ fn draw_target_details(
                             );
                         }
                         if *norad_id == ISS_NORAD_ID && !telemetry.wave2.astronauts.is_empty() {
-                            let names: Vec<&str> = telemetry
-                                .wave2
-                                .astronauts
-                                .iter()
-                                .take(5)
-                                .map(|a| a.name.as_str())
-                                .collect();
                             kv_row(
                                 ui,
                                 "CREW IN SPACE",
-                                &format!("{} active ({})", telemetry.wave2.astronauts.len(), names.join(", ")),
+                                &format!("{} active in orbit", telemetry.wave2.astronauts.len()),
                                 pal.ok,
                                 pal,
                             );
                         }
                         if *norad_id == ISS_NORAD_ID && !telemetry.wave2.dockings.is_empty() {
                             if let Some(dk) = telemetry.wave2.dockings.iter().find(|d| !d.departed) {
+                                let short_sc = dk.spacecraft.split('(').next().unwrap_or(&dk.spacecraft).trim();
                                 kv_row(
                                     ui,
                                     "DOCKED PORT",
-                                    &format!("{} @ {}", dk.spacecraft, dk.port),
+                                    &format!("{short_sc} @ {}", dk.port),
                                     pal.info,
                                     pal,
                                 );
                             }
                         }
                     });
+                    if *norad_id == ISS_NORAD_ID && !telemetry.wave2.astronauts.is_empty() {
+                        let names: Vec<&str> = telemetry
+                            .wave2
+                            .astronauts
+                            .iter()
+                            .take(8)
+                            .map(|a| a.name.as_str())
+                            .collect();
+                        draw_summary_box(
+                            ui,
+                            "ACTIVE CREW IN ORBIT",
+                            &names.join(" · "),
+                            pal,
+                        );
+                    }
                     true
                 } else {
                     false
@@ -5532,13 +5541,15 @@ fn draw_inspector_title(
 }
 
 fn draw_kv_box(ui: &mut Ui, pal: &HudPalette, add_contents: impl FnOnce(&mut Ui)) {
+    let w = ui.available_width();
     Frame::new()
         .fill(pal.bg_deep)
         .stroke(Stroke::new(1.0_f32, pal.border_dim))
         .corner_radius(CornerRadius::same(1))
         .inner_margin(Margin::symmetric(6, 5))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_min_width((w - 12.0).max(80.0));
+            ui.set_max_width((w - 12.0).max(80.0));
             ui.spacing_mut().item_spacing.y = 3.0_f32;
             add_contents(ui);
         });
@@ -5552,11 +5563,17 @@ fn kv_row(ui: &mut Ui, key: &str, val: &str, val_col: Color32, pal: &HudPalette)
                 .color(pal.text_dim),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(val)
-                    .font(FontId::monospace(10.6_f32))
-                    .color(val_col),
+            let resp = ui.add(
+                egui::Label::new(
+                    RichText::new(val)
+                        .font(FontId::monospace(10.6_f32))
+                        .color(val_col),
+                )
+                .truncate(),
             );
+            if val.len() > 20 {
+                resp.on_hover_text(val);
+            }
         });
     });
 }
