@@ -3,7 +3,7 @@
   const HLS_JS = "https://cdn.jsdelivr.net/npm/hls.js@1.6.19/dist/hls.min.js";
   const HLS_JS_SRI = "sha384-eIepVstlIv9sSqP0mAsB37yZCJzcs0Y9qhxne7qDj9mO6EneOgR3uvZy28Xn6XqH";
   const HLS_URL =
-    /^https:\/\/wzmedia\.dot\.ca\.gov\/D\d{1,2}\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.stream\/playlist\.m3u8$/;
+    /^https:\/\/wzmedia\.dot\.ca\.gov\/D\d{1,2}\/(?:[\w&-][\w.&-]*\/)*[\w&-][\w.&-]*\.stream\/playlist\.m3u8$/;
   const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/;
 
   let session = null; // { key, root, video, frame, hls }
@@ -79,6 +79,7 @@
     close.onclick = () => stop(key);
 
     const stage = element("div", "position:relative;width:100%;aspect-ratio:16/9;background:#000", root);
+    if (!useHls) stage.style.minHeight = "200px";
     const current = (session = { key, root, video: null, frame: null, hls: null });
     const fail = () => {
       if (session !== current) return;
@@ -143,6 +144,12 @@
     start,
     stop,
     isActive: (key) => session?.key === key,
+    theme(accent, background) {
+      if (!session) return;
+      const style = session.root.style;
+      style.color = style.borderColor = accent;
+      style.backgroundColor = background;
+    },
     block() {
       blocked = true;
       stop();

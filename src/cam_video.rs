@@ -85,7 +85,7 @@ fn allowed_hls(url: &str) -> bool {
         !s.is_empty()
             && !s.starts_with('.')
             && s.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                .all(|c| c.is_ascii_alphanumeric() || b"._-&".contains(&c))
     };
     district
         .strip_prefix('D')
@@ -389,11 +389,14 @@ mod web {
         fn js_is_active(key: &str) -> Result<bool, JsValue>;
         #[wasm_bindgen(catch, js_namespace = terraCamVideo, js_name = stop)]
         fn js_stop(key: &str) -> Result<(), JsValue>;
+        #[wasm_bindgen(catch, js_namespace = terraCamVideo, js_name = theme)]
+        fn js_theme(fg: &str, bg: &str) -> Result<(), JsValue>;
     }
 
     /// One DOM overlay. Dropping it removes the overlay and its media.
     pub(super) struct Session {
         key: String,
+        palette: Option<(egui::Color32, egui::Color32)>,
     }
 
     impl Drop for Session {
@@ -416,7 +419,7 @@ mod web {
             };
             let key = format!("{}|{}|{}", cam.id, hls, youtube);
             match js_start(&key, &cam.name, hls, youtube) {
-                Ok(true) => Ok(Self { key }),
+                Ok(true) => Ok(Self { key, palette: None }),
                 _ => Err("In-browser video is unavailable here".into()),
             }
         }
@@ -424,6 +427,15 @@ mod web {
         pub(super) fn draw(&mut self, ui: &mut egui::Ui, pal: &HudPalette) -> Status {
             if !js_is_active(&self.key).unwrap_or(false) {
                 return Status::Closed;
+            }
+            let pair = (pal.accent_bright, pal.bg_deep);
+            if self.palette != Some(pair) {
+                let hex = |color: egui::Color32| {
+                    let [r, g, b, _] = color.to_srgba_unmultiplied();
+                    format!("#{r:02x}{g:02x}{b:02x}")
+                };
+                let _ = js_theme(&hex(pair.0), &hex(pair.1));
+                self.palette = Some(pair);
             }
             ui.label(
                 egui::RichText::new("LIVE VIDEO IN OVERLAY")
@@ -447,6 +459,9 @@ mod tests {
     #[test]
     fn allows_only_caltrans_playlists() {
         assert!(allowed_hls(URL));
+        assert!(allowed_hls(
+            "https://wzmedia.dot.ca.gov/D12/SB5SO57&22.stream/playlist.m3u8"
+        ));
         assert!(allowed_hls(
             "https://video.iowadot.gov/hls/ankeny/dmtv100lb/playlist.m3u8"
         ));
