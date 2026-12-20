@@ -217,7 +217,7 @@ pub fn draw_history_drawer(
                     let body_h = (modal_h - 155.0).max(210.0);
                     let left_w = 215.0_f32;
                     let chart_w = ((modal_w - 28.0) - left_w - 38.0).max(260.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         // Left metric series selector
                         Frame::new()
                             .fill(pal.bg_deep)
@@ -225,46 +225,48 @@ pub fn draw_history_drawer(
                             .corner_radius(CornerRadius::same(2))
                             .inner_margin(Margin::same(6))
                             .show(ui, |ui| {
-                                ui.set_min_width(left_w);
-                                ui.set_max_width(left_w);
-                                ui.set_min_height(body_h);
-                                ui.set_max_height(body_h);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "RECORDED SERIES ({})",
-                                        telemetry.wave2.history.available_keys.len()
-                                    ))
-                                    .font(FontId::monospace(8.2))
-                                    .color(pal.accent_bright)
-                                    .strong(),
-                                );
-                                ui.separator();
-                                ScrollArea::vertical().show(ui, |ui| {
-                                    if telemetry.wave2.history.available_keys.is_empty() {
-                                        ui.label(
-                                            RichText::new("Collecting initial samples...\nFirst metrics arrive within 60s of relay boot.")
-                                                .font(FontId::monospace(8.0))
-                                                .color(pal.text_dim),
-                                        );
-                                    } else {
-                                        let keys_clone = telemetry.wave2.history.available_keys.clone();
-                                        for k in &keys_clone {
-                                            let selected = telemetry.wave2.history.selected_key == k.key;
-                                            let row_txt = format!("{}  ({:.1} {})", k.key, k.latest, k.unit);
-                                            if ui
-                                                .selectable_label(
-                                                    selected,
-                                                    RichText::new(row_txt)
-                                                        .font(FontId::monospace(7.8))
-                                                        .color(if selected { pal.accent_bright } else { pal.text }),
-                                                )
-                                                .clicked()
-                                            {
-                                                telemetry.wave2.history.selected_key = k.key.clone();
-                                                trigger_fetch = true;
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(left_w);
+                                    ui.set_max_width(left_w);
+                                    ui.set_min_height(body_h);
+                                    ui.set_max_height(body_h);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "RECORDED SERIES ({})",
+                                            telemetry.wave2.history.available_keys.len()
+                                        ))
+                                        .font(FontId::monospace(8.2))
+                                        .color(pal.accent_bright)
+                                        .strong(),
+                                    );
+                                    ui.separator();
+                                    ScrollArea::vertical().id_salt("hist_keys_scroll").show(ui, |ui| {
+                                        if telemetry.wave2.history.available_keys.is_empty() {
+                                            ui.label(
+                                                RichText::new("Collecting initial samples...\nFirst metrics arrive within 60s of relay boot.")
+                                                    .font(FontId::monospace(8.0))
+                                                    .color(pal.text_dim),
+                                            );
+                                        } else {
+                                            let keys_clone = telemetry.wave2.history.available_keys.clone();
+                                            for k in &keys_clone {
+                                                let selected = telemetry.wave2.history.selected_key == k.key;
+                                                let row_txt = format!("{} ({:.1} {})", k.key, k.latest, k.unit);
+                                                if ui
+                                                    .selectable_label(
+                                                        selected,
+                                                        RichText::new(row_txt)
+                                                            .font(FontId::monospace(7.6))
+                                                            .color(if selected { pal.accent_bright } else { pal.text }),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    telemetry.wave2.history.selected_key = k.key.clone();
+                                                    trigger_fetch = true;
+                                                }
                                             }
                                         }
-                                    }
+                                    });
                                 });
                             });
 
@@ -277,72 +279,74 @@ pub fn draw_history_drawer(
                             .corner_radius(CornerRadius::same(2))
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
-                                ui.set_min_width(chart_w);
-                                ui.set_max_width(chart_w);
-                                ui.set_min_height(body_h);
-                                ui.set_max_height(body_h);
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(chart_w);
+                                    ui.set_max_width(chart_w);
+                                    ui.set_min_height(body_h);
+                                    ui.set_max_height(body_h);
 
-                                let hist = &telemetry.wave2.history;
-                                let unit = hist
-                                    .available_keys
-                                    .iter()
-                                    .find(|k| k.key == hist.selected_key)
-                                    .map(|k| k.unit.as_str())
-                                    .unwrap_or("");
+                                    let hist = &telemetry.wave2.history;
+                                    let unit = hist
+                                        .available_keys
+                                        .iter()
+                                        .find(|k| k.key == hist.selected_key)
+                                        .map(|k| k.unit.as_str())
+                                        .unwrap_or("");
 
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("SERIES: {}", hist.selected_key))
-                                            .font(FontId::monospace(9.2))
-                                            .color(pal.accent_bright)
-                                            .strong(),
-                                    );
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} pts · {} res",
-                                                hist.points.len(),
-                                                hist.resolution
-                                            ))
-                                            .font(FontId::monospace(8.0))
-                                            .color(pal.text_dim),
-                                        );
-                                    });
-                                });
-
-                                if let Some(ref err) = hist.last_error {
-                                    ui.label(
-                                        RichText::new(err)
-                                            .font(FontId::monospace(8.0))
-                                            .color(pal.err),
-                                    );
-                                }
-
-                                let plot_h = (body_h - 68.0).max(150.0);
-                                let (rect, plot_resp) = ui.allocate_exact_size(
-                                    Vec2::new(chart_w - 16.0, plot_h),
-                                    Sense::hover(),
-                                );
-                                draw_time_series_plot(ui, rect, &hist.points, unit, pal, plot_resp.hover_pos());
-
-                                // Stats footer
-                                if !hist.points.is_empty() {
-                                    let min_v = hist.points.iter().map(|p| p.2).fold(f64::INFINITY, f64::min);
-                                    let max_v = hist.points.iter().map(|p| p.3).fold(f64::NEG_INFINITY, f64::max);
-                                    let first_v = hist.points.first().map(|p| p.1).unwrap_or(0.0);
-                                    let last_v = hist.points.last().map(|p| p.1).unwrap_or(0.0);
-                                    let delta = last_v - first_v;
-                                    ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "LATEST: {last_v:.2} {unit}   ·   MIN: {min_v:.2}   ·   MAX: {max_v:.2}   ·   Δ: {delta:+.2}"
-                                            ))
-                                            .font(FontId::monospace(8.4))
-                                            .color(pal.text),
+                                            RichText::new(format!("SERIES: {}", hist.selected_key))
+                                                .font(FontId::monospace(9.2))
+                                                .color(pal.accent_bright)
+                                                .strong(),
                                         );
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} pts · {} res",
+                                                    hist.points.len(),
+                                                    hist.resolution
+                                                ))
+                                                .font(FontId::monospace(8.0))
+                                                .color(pal.text_dim),
+                                            );
+                                        });
                                     });
-                                }
+
+                                    if let Some(ref err) = hist.last_error {
+                                        ui.label(
+                                            RichText::new(err)
+                                                .font(FontId::monospace(8.0))
+                                                .color(pal.err),
+                                        );
+                                    }
+
+                                    let plot_h = (body_h - 68.0).max(150.0);
+                                    let (rect, plot_resp) = ui.allocate_exact_size(
+                                        Vec2::new(chart_w - 16.0, plot_h),
+                                        Sense::hover(),
+                                    );
+                                    draw_time_series_plot(ui, rect, &hist.points, unit, pal, plot_resp.hover_pos());
+
+                                    // Stats footer
+                                    if !hist.points.is_empty() {
+                                        let min_v = hist.points.iter().map(|p| p.2).fold(f64::INFINITY, f64::min);
+                                        let max_v = hist.points.iter().map(|p| p.3).fold(f64::NEG_INFINITY, f64::max);
+                                        let first_v = hist.points.first().map(|p| p.1).unwrap_or(0.0);
+                                        let last_v = hist.points.last().map(|p| p.1).unwrap_or(0.0);
+                                        let delta = last_v - first_v;
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "LATEST: {last_v:.2} {unit}   ·   MIN: {min_v:.2}   ·   MAX: {max_v:.2}   ·   Δ: {delta:+.2}"
+                                                ))
+                                                .font(FontId::monospace(8.4))
+                                                .color(pal.text),
+                                            );
+                                        });
+                                    }
+                                });
                             });
                     });
                 });
