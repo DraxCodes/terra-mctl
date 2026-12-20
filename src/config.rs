@@ -373,6 +373,25 @@ pub struct LayerConfig {
     pub ground_mobility: bool,
     #[serde(default)]
     pub biodiversity: bool,
+    // Wave 2 Layers (Phases 11–16: RF/Ionosphere, Frontier Space, Deep Earth, Population & Cyber OSINT)
+    #[serde(default = "default_true")]
+    pub wspr_rf: bool,
+    #[serde(default = "default_true")]
+    pub orbital_decay: bool,
+    #[serde(default = "default_true")]
+    pub meteor_streaks: bool,
+    #[serde(default = "default_true")]
+    pub neutrinos_grb: bool,
+    #[serde(default = "default_true")]
+    pub geomag_geothermal: bool,
+    #[serde(default = "default_true")]
+    pub icebergs_floods: bool,
+    #[serde(default)]
+    pub population_density: bool,
+    #[serde(default = "default_true")]
+    pub cyber_osint: bool,
+    #[serde(default = "default_true")]
+    pub sigmets_tfr: bool,
     // Optional post-FX
     pub crt_fx: bool,
 }
@@ -450,6 +469,15 @@ impl Default for LayerConfig {
             humanitarian_events: true,
             ground_mobility: false,
             biodiversity: false,
+            wspr_rf: true,
+            orbital_decay: true,
+            meteor_streaks: true,
+            neutrinos_grb: true,
+            geomag_geothermal: true,
+            icebergs_floods: true,
+            population_density: false,
+            cyber_osint: true,
+            sigmets_tfr: true,
             crt_fx: false,
         }
     }
@@ -527,6 +555,15 @@ impl LayerConfig {
             humanitarian_events: false,
             ground_mobility: false,
             biodiversity: false,
+            wspr_rf: false,
+            orbital_decay: false,
+            meteor_streaks: false,
+            neutrinos_grb: false,
+            geomag_geothermal: false,
+            icebergs_floods: false,
+            population_density: false,
+            cyber_osint: false,
+            sigmets_tfr: false,
         };
         match preset {
             LayerPreset::AllLive => {
@@ -571,6 +608,7 @@ impl LayerConfig {
                 self.military_aircraft = true;
                 self.weather_balloons = true;
                 self.airport_delays = true;
+                self.sigmets_tfr = true;
                 self.weather_stations = true;
                 self.weather_radar = true;
                 self.weather_wind = true;
@@ -610,6 +648,8 @@ impl LayerConfig {
                 self.sat_gnss = false;
                 self.sat_earth_obs = false;
                 self.gps_jamming = true;
+                self.sigmets_tfr = true;
+                self.cyber_osint = true;
                 self.news_events = true;
                 self.conflicts = true;
                 self.internet_outages = true;
@@ -625,6 +665,11 @@ impl LayerConfig {
                 self.near_earth_objects = true;
                 self.deep_space_events = true;
                 self.weather_balloons = true;
+                self.wspr_rf = true;
+                self.orbital_decay = true;
+                self.meteor_streaks = true;
+                self.neutrinos_grb = true;
+                self.geomag_geothermal = true;
             }
             LayerPreset::Energy => {
                 self.nuclear_reactors = true;
@@ -661,6 +706,8 @@ impl LayerConfig {
                 self.dart_tsunami = true;
                 self.tide_gauges = true;
                 self.river_floods = true;
+                self.geomag_geothermal = true;
+                self.icebergs_floods = true;
                 self.thermal_firms = true;
                 self.radiation_monitors = true;
                 self.map_labels = true;
@@ -668,6 +715,8 @@ impl LayerConfig {
             LayerPreset::Biosphere => {
                 self.biodiversity = true;
                 self.river_floods = true;
+                self.icebergs_floods = true;
+                self.population_density = true;
                 self.tide_gauges = true;
                 self.air_quality_stations = true;
                 self.humanitarian_events = true;

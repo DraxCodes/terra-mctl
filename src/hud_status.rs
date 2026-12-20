@@ -757,6 +757,63 @@ impl HealthViewData {
                 7200,
                 false,
             ),
+            // WAVE 2: ENRICHMENT, RF/IONOSPHERE, FRONTIER SPACE, DEEP EARTH & CYBER OSINT
+            make_row(
+                "wave2.aviation_enrichment",
+                "Aviation SIGMETs, TFRs & Special",
+                EndpointDomain::AviationSea,
+                &telemetry.wave2.enrichment_meta,
+                telemetry.wave2.sigmets.len()
+                    + telemetry.wave2.faa_tfrs.len()
+                    + telemetry.wave2.special_aircraft.len(),
+                1800,
+                false,
+            ),
+            make_row(
+                "wave2.wspr_ionosphere",
+                "WSPR HF Arcs, Ionosonde & D-RAP",
+                EndpointDomain::Space,
+                &telemetry.wave2.rf_meta,
+                telemetry.wave2.wspr_arcs.len() + telemetry.wave2.ionosondes.len(),
+                1800,
+                false,
+            ),
+            make_row(
+                "wave2.frontier_space",
+                "GMN Meteors, IceCube Neutrinos & GRBs",
+                EndpointDomain::Space,
+                &telemetry.wave2.frontier_space_meta,
+                telemetry.wave2.meteor_streaks.len()
+                    + telemetry.wave2.neutrino_alerts.len()
+                    + telemetry.wave2.grb_catalog.len(),
+                14400,
+                false,
+            ),
+            make_row(
+                "wave2.deep_earth",
+                "Geomag, Vedur, Icebergs, Floods & Pop",
+                EndpointDomain::HazardsNews,
+                &telemetry.wave2.deep_earth_meta,
+                telemetry.wave2.geomag_obs.len()
+                    + telemetry.wave2.vedur_quakes.len()
+                    + telemetry.wave2.icebergs.len()
+                    + telemetry.wave2.uk_floods.len()
+                    + telemetry.wave2.river_gauges.len(),
+                3600,
+                false,
+            ),
+            make_row(
+                "wave2.osint_cyber",
+                "GDELT, Tor, Bitnodes, Ransomware & IXPs",
+                EndpointDomain::HazardsNews,
+                &telemetry.wave2.osint_meta,
+                telemetry.wave2.gdelt_events.len()
+                    + telemetry.wave2.cyber_nodes.len()
+                    + telemetry.wave2.bitnodes_clusters.len()
+                    + telemetry.wave2.lightning_hubs.len(),
+                3600,
+                false,
+            ),
         ];
 
         if config.world_cams {

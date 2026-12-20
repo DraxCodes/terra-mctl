@@ -9,6 +9,7 @@ pub mod feeds;
 pub mod geo_data;
 pub mod geodesy;
 pub mod hud;
+pub mod hud_history;
 pub mod nadir_view;
 pub mod quality;
 pub mod renderer;
@@ -1815,6 +1816,9 @@ impl TerraApp {
         if let Some(news_id) = hud_action.fetch_news_detail {
             request_news_article_body(self.telemetry.clone(), news_id);
         }
+        if hud_action.fetch_history {
+            crate::feeds::request_history_series(self.telemetry.clone());
+        }
     }
 }
 
@@ -3288,6 +3292,25 @@ pub fn render_headless_video(
                     if frame_i == total_frames / 2 {
                         config.layers.apply_preset(config::LayerPreset::Biosphere);
                         config.active_preset = Some(config::LayerPreset::Biosphere);
+                    }
+                }
+                "wave2-history" => {
+                    // Showcase Wave 2 WSPR HF arcs + 3D GMN meteors + neutrinos, then [F8] live TimescaleDB stats, then [F9] live graphs!
+                    camera.update(dt_target as f32, true, 5.0);
+                    let show_health = t >= 4.0 && t < 8.2;
+                    let show_hist = t >= 8.6;
+                    egui_ctx.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("terra_health_drawer_open"), show_health);
+                    });
+                    if let Ok(mut tele) = telemetry.lock() {
+                        let was_open = tele.wave2.history.open;
+                        tele.wave2.history.open = show_hist;
+                        if show_hist && !was_open {
+                            tele.wave2.history.dirty = true;
+                        }
+                    }
+                    if show_hist && frame_i == (8.6 * fps as f32) as u32 {
+                        crate::feeds::request_history_series(telemetry.clone());
                     }
                 }
                 _ => {

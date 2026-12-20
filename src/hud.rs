@@ -48,6 +48,7 @@ pub struct HudAction {
     pub paste_key_field: Option<ApiKeyField>,
     pub query_weather: Option<(String, f64, f64)>,
     pub fetch_news_detail: Option<String>,
+    pub fetch_history: bool,
     pub set_camera_view: Option<CameraViewMode>,
     pub set_chase_angle: Option<ChaseCameraAngle>,
     pub nadir_fetch: Option<crate::nadir_view::NadirFetchRequest>,
@@ -574,6 +575,14 @@ pub fn draw_hud(
 
     // Handle F8 hotkey for System & Endpoint Health Monitor drawer
     hud_status::handle_health_drawer_hotkeys(ctx);
+    // Handle F9 hotkey for TimescaleDB Historical Analytics & Graphs drawer
+    if ctx.input(|i| i.key_pressed(egui::Key::F9)) {
+        telemetry.wave2.history.open = !telemetry.wave2.history.open;
+        if telemetry.wave2.history.open {
+            telemetry.wave2.history.dirty = true;
+            action.fetch_history = true;
+        }
+    }
     let cams = config.world_cams.then(|| crate::cam_ui::load_index(ctx, config));
     let health_view = hud_status::HealthViewData::from_telemetry(ctx, telemetry, config, now, fps);
     let cams_open = crate::cam_ui::sync_explorer(ctx, config, &telemetry.selected)
@@ -614,7 +623,7 @@ pub fn draw_hud(
         );
     }
 
-    // 3. Top Mission-Control Header Bar (with [SYS] health pill & [GFX] settings popover trigger)
+    // 3. Top Mission-Control Header Bar (with [SYS] health pill, [HIST] F9 & [GFX] settings popover trigger)
     draw_top_bar(
         ctx,
         config,
@@ -751,6 +760,11 @@ pub fn draw_hud(
 
     // 10c. System & Endpoint Health Monitor Drawer (toggled via [SYS] pill or [F8])
     hud_status::draw_health_monitor_drawer(ctx, config, &health_view, &pal, hud_w, hud_h);
+
+    // 10d. Phase 17 TimescaleDB Historical Analytics & Multi-Year Graphs Drawer (toggled via [HIST] or [F9])
+    if crate::hud_history::draw_history_drawer(ctx, telemetry, config, &pal, hud_w, hud_h) {
+        action.fetch_history = true;
+    }
 
     // 11. Native Styled Full-Article Reader & Engineering Technical Dossier Modal (when opened via CTA)
     if telemetry.dossier_open {
@@ -1006,7 +1020,7 @@ fn draw_top_bar(
     ctx: &Context,
     config: &mut AppConfig,
     camera: &PlanetCamera,
-    telemetry: &TelemetryState,
+    telemetry: &mut TelemetryState,
     health: &hud_status::HealthViewData,
     pal: &HudPalette,
     now: DateTime<Utc>,
@@ -1047,6 +1061,37 @@ fn draw_top_bar(
 
                     // System & Endpoint Health Monitor status pill ([SYS OK n/n | SYS N WARN | SYS N DOWN], F8)
                     hud_status::draw_top_bar_health_pill(ctx, ui, health, pal);
+
+                    // Phase 17 Historical Analytics & Graphs toggle ([HIST], F9)
+                    let hist_open = telemetry.wave2.history.open;
+                    let hist_pill = Button::new(
+                        RichText::new("[HIST]")
+                            .font(FontId::monospace(9.8_f32))
+                            .color(if hist_open {
+                                pal.accent_bright
+                            } else {
+                                pal.text
+                            })
+                            .strong(),
+                    )
+                    .fill(if hist_open { pal.bg_active } else { pal.bg_deep })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if hist_open { pal.accent } else { pal.border },
+                    ))
+                    .corner_radius(CornerRadius::same(1))
+                    .min_size(Vec2::new(0.0_f32, 18.0_f32));
+                    if ui
+                        .add(hist_pill)
+                        .on_hover_text("TimescaleDB Historical Graphs & Multi-Year Trends [F9]")
+                        .clicked()
+                    {
+                        telemetry.wave2.history.open = !telemetry.wave2.history.open;
+                        if telemetry.wave2.history.open {
+                            telemetry.wave2.history.dirty = true;
+                            action.fetch_history = true;
+                        }
+                    }
 
                     // Graphics & Quality Settings Popover toggle ([GFX])
                     let gfx_open_id = Id::new("terra_gfx_popover_open");
@@ -2607,6 +2652,120 @@ fn draw_left_layer_browser(
                                 now,
                                 pal,
                             );
+                            ui.separator();
+                            layer_feed_row_meta(
+                                ui,
+                                "WSPR HF Arcs · Ionosonde",
+                                &mut config.layers.wspr_rf,
+                                &format_commas_u64((telemetry.wave2.wspr_arcs.len() + telemetry.wave2.ionosondes.len()) as u64),
+                                &telemetry.wave2.rf_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "GMN Shooting Stars (3D)",
+                                &mut config.layers.meteor_streaks,
+                                &format_commas_u64(telemetry.wave2.meteor_streaks.len() as u64),
+                                &telemetry.wave2.frontier_space_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "IceCube Neutrinos & GRBs",
+                                &mut config.layers.neutrinos_grb,
+                                &format_commas_u64((telemetry.wave2.neutrino_alerts.len() + telemetry.wave2.grb_catalog.len()) as u64),
+                                &telemetry.wave2.frontier_space_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Orbital Decay & SatNOGS",
+                                &mut config.layers.orbital_decay,
+                                &format_commas_u64((telemetry.wave2.decay_watchlist.len() + telemetry.wave2.satnogs_stations.len()) as u64),
+                                &telemetry.wave2.frontier_space_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Geomag & Iceland Swarms",
+                                &mut config.layers.geomag_geothermal,
+                                &format_commas_u64((telemetry.wave2.geomag_obs.len() + telemetry.wave2.vedur_quakes.len()) as u64),
+                                &telemetry.wave2.deep_earth_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Icebergs, UK Floods & Rivers",
+                                &mut config.layers.icebergs_floods,
+                                &format_commas_u64((telemetry.wave2.icebergs.len() + telemetry.wave2.uk_floods.len() + telemetry.wave2.river_gauges.len()) as u64),
+                                &telemetry.wave2.deep_earth_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "Population Density Anchors",
+                                &mut config.layers.population_density,
+                                &format_commas_u64(telemetry.wave2.pop_anchors.len() as u64),
+                                &telemetry.wave2.deep_earth_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "SIGMETs & FAA TFRs",
+                                &mut config.layers.sigmets_tfr,
+                                &format_commas_u64((telemetry.wave2.sigmets.len() + telemetry.wave2.faa_tfrs.len()) as u64),
+                                &telemetry.wave2.enrichment_meta,
+                                now,
+                                pal,
+                            );
+                            layer_feed_row_meta(
+                                ui,
+                                "GDELT, Tor, Bitnodes & Cyber",
+                                &mut config.layers.cyber_osint,
+                                &format_commas_u64((telemetry.wave2.gdelt_events.len() + telemetry.wave2.cyber_nodes.len() + telemetry.wave2.bitnodes_clusters.len()) as u64),
+                                &telemetry.wave2.osint_meta,
+                                now,
+                                pal,
+                            );
+
+                            // Compact live Wave 2 frontier science telemetry strip
+                            let hp30 = telemetry
+                                .wave2
+                                .latest_hp30()
+                                .map(|v| format!("Hp30 {v:.1}"))
+                                .unwrap_or_else(|| "Hp30 --".into());
+                            let f107 = if telemetry.wave2.swpc_particles.f107_sfu > 0.0 {
+                                format!("F10.7 {:.0}", telemetry.wave2.swpc_particles.f107_sfu)
+                            } else {
+                                "F10.7 --".into()
+                            };
+                            let crew = telemetry.wave2.astronauts.len();
+                            let fr_co2 = telemetry
+                                .wave2
+                                .france_grid
+                                .as_ref()
+                                .map(|g| format!("FR {:.0}gCO₂", g.co2_rate_gkwh))
+                                .unwrap_or_else(|| "FR --".into());
+                            Frame::new()
+                                .fill(pal.bg_deep)
+                                .stroke(Stroke::new(1.0_f32, pal.border_dim))
+                                .corner_radius(CornerRadius::same(1))
+                                .inner_margin(Margin::symmetric(5, 3))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(format!("{hp30} · {f107} · CREW {crew} · {fr_co2}"))
+                                            .font(FontId::monospace(7.4_f32))
+                                            .color(pal.accent_bright),
+                                    );
+                                });
 
                             let cb = &telemetry.climate_baseline;
                             if cb.co2_ppm.is_some()
@@ -3809,6 +3968,47 @@ fn draw_target_details(
                         kv_row(ui, "VELOCITY", &format!("{:.2} km/s", sat.speed_kms), pal.text, pal);
                         kv_row(ui, "INCLINATION", &format!("{:.2}°", sat.inclination_deg), pal.text, pal);
                         kv_row(ui, "PERIOD", &format!("{:.1} min", sat.period_min), pal.text, pal);
+                        if let Some(dec) = telemetry.wave2.lookup_decay(*norad_id) {
+                            let dcol = if dec.risk_level == "IMMINENT" { pal.err } else { pal.warn };
+                            let days_txt = dec
+                                .est_days_remaining
+                                .map(|d| format!(" (~{d:.0}d)"))
+                                .unwrap_or_default();
+                            kv_row(
+                                ui,
+                                "DECAY WATCH",
+                                &format!("{} · Perigee {:.0} km{days_txt}", dec.risk_level, dec.perigee_km),
+                                dcol,
+                                pal,
+                            );
+                        }
+                        if *norad_id == ISS_NORAD_ID && !telemetry.wave2.astronauts.is_empty() {
+                            let names: Vec<&str> = telemetry
+                                .wave2
+                                .astronauts
+                                .iter()
+                                .take(5)
+                                .map(|a| a.name.as_str())
+                                .collect();
+                            kv_row(
+                                ui,
+                                "CREW IN SPACE",
+                                &format!("{} active ({})", telemetry.wave2.astronauts.len(), names.join(", ")),
+                                pal.ok,
+                                pal,
+                            );
+                        }
+                        if *norad_id == ISS_NORAD_ID && !telemetry.wave2.dockings.is_empty() {
+                            if let Some(dk) = telemetry.wave2.dockings.iter().find(|d| !d.departed) {
+                                kv_row(
+                                    ui,
+                                    "DOCKED PORT",
+                                    &format!("{} @ {}", dk.spacecraft, dk.port),
+                                    pal.info,
+                                    pal,
+                                );
+                            }
+                        }
                     });
                     true
                 } else {
@@ -3856,6 +4056,18 @@ fn draw_target_details(
             };
             let badge_col = if ac.is_military { pal.err } else { pal.air_col };
             draw_inspector_title(ui, callsign, badge, badge_col, pal);
+
+            if let Some(pa) = telemetry.wave2.lookup_plane_alert(&ac.icao24) {
+                draw_kv_box(ui, pal, |ui| {
+                    kv_row(ui, "ALERT DB", &format!("{} · {}", pa.category, pa.operator), pal.warn, pal);
+                });
+            }
+            if let Some(sp) = telemetry.wave2.lookup_special_aircraft(&ac.icao24) {
+                let scol = if sp.tag_kind == "SQK7700" { pal.err } else { pal.warn };
+                draw_kv_box(ui, pal, |ui| {
+                    kv_row(ui, "TACTICAL TAG", &format!("{} (SQK {})", sp.tag_kind, sp.squawk), scol, pal);
+                });
+            }
 
             let icao_type = enr
                 .as_ref()
@@ -4368,6 +4580,21 @@ fn draw_target_details(
                     if q.tsunami { pal.err } else { pal.ok },
                     pal,
                 );
+                let pop50 = telemetry.wave2.estimate_pop_50km(q.lat_deg, q.lon_deg);
+                if pop50 > 0 {
+                    kv_row(
+                        ui,
+                        "POP <= 50 KM",
+                        &format!("~{} residents (GeoNames)", format_commas_u64(pop50)),
+                        if pop50 >= 250_000 { pal.err } else { pal.warn },
+                        pal,
+                    );
+                }
+                if let Some(fm) = telemetry.wave2.focal_mechanisms.iter().find(|f| f.quake_id == q.id) {
+                    if let Some(mmi) = fm.mmi {
+                        kv_row(ui, "FOCAL / MMI", &format!("MMI {:.1} · {:.0} km depth", mmi, fm.depth_km), pal.warn, pal);
+                    }
+                }
                 if !q.alert_level.is_empty() {
                     kv_row(
                         ui,

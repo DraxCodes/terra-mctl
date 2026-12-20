@@ -26,6 +26,7 @@ pub mod vector_tiles;
 pub mod wave2_enrichment;
 pub mod wave2_osint_transit;
 pub mod wave2_science;
+pub mod wave2_state;
 pub mod weather;
 
 use chrono::{DateTime, Utc};
@@ -322,6 +323,8 @@ pub struct TelemetryState {
     pub neo_meta: FeedMeta,
     pub air_quality_stations: Vec<AirQualityStation>,
     pub openaq_meta: FeedMeta,
+    /// Wave 2 live feeds (Phases 11–16) & TimescaleDB historical graphs state (Phase 17)
+    pub wave2: wave2_state::Wave2State,
     pub street_labels: Vec<StreetLabel>,
     pub last_street_tile: Option<(i32, i32)>,
     pub street_patch: streets::StreetMapPatch,
@@ -609,6 +612,7 @@ impl TelemetryState {
             neo_meta: FeedMeta::default(),
             air_quality_stations: Vec::new(),
             openaq_meta: FeedMeta::default(),
+            wave2: wave2_state::Wave2State::default(),
             street_labels: Vec::new(),
             last_street_tile: None,
             street_patch: streets::StreetMapPatch::empty(),
@@ -3980,6 +3984,7 @@ async fn native_feed_supervisor(
                                         g.ticker_dirty = true;
                                     }
                                     health::record_ok_shared(&health_reg, "trains.global", t_cnt, health::TransportKind::Relay, Some(lat), Some(200), &tag);
+                                    let mut gtfs_total = 0usize;
                                     for (prov, pcnt) in &bundle.provider_counts {
                                         let eid = match prov.as_str() {
                                             "FI" | "digitraffic" => Some("trains.digitraffic"),
@@ -3990,11 +3995,19 @@ async fn native_feed_supervisor(
                                             "UK" | "TFL-LIVE" | "tfl-arrivals" => Some("trains.tfl_live"),
                                             "DE" | "VBB" | "vbb-radar" => Some("trains.vbb"),
                                             "SEPTA" | "septa" => Some("trains.septa"),
+                                            "nl-ovapi" | "us-mta" | "au-translink" | "ca-ttc"
+                                            | "us-kcm" | "us-rtd" | "us-mn" | "ca-calgary" => {
+                                                gtfs_total += *pcnt;
+                                                None
+                                            }
                                             _ => None,
                                         };
                                         if let Some(id) = eid {
                                             health::record_ok_shared(&health_reg, id, *pcnt, health::TransportKind::Relay, Some(lat), Some(200), &tag);
                                         }
+                                    }
+                                    if gtfs_total > 0 {
+                                        health::record_ok_shared(&health_reg, "trains.global_gtfs", gtfs_total, health::TransportKind::Relay, Some(lat), Some(200), &tag);
                                     }
                                     if s_cnt > 0 {
                                         health::record_ok_shared(&health_reg, "trains.tfl", s_cnt, health::TransportKind::Relay, Some(lat), Some(200), &tag);
@@ -5283,6 +5296,497 @@ async fn native_feed_supervisor(
         });
     }
 
+    // 17. Wave 2 Live Feeds (Phases 11–16: Aviation Enrichment, WSPR/Ionosphere, Frontier Space, Deep Earth, Population & Cyber OSINT)
+    {
+        let client = client.clone();
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let health_reg = Arc::clone(&health_reg);
+        let gen_arc = gen_arc.clone();
+        tokio::spawn(async move {
+            let mut cycle: u64 = 0;
+            let trp = transport_for_relay(&relay);
+            while is_active_gen(&gen_arc, my_gen) {
+                let rb = relay.as_deref().map(|r| r.trim_end_matches('/'));
+
+                // --- Phase 11a: Aviation Enrichment (SIGMETs, FAA TFRs, adsb.lol mil/sqk7700, plane-alert-db) ---
+                {
+                    let mut special = Vec::new();
+                    let mut tfrs = Vec::new();
+                    let mut sigmets = Vec::new();
+                    let mut focal = Vec::new();
+                    let t0 = std::time::Instant::now();
+
+                    let sig_url = rb.map(|b| format!("{b}/api/aviation/isigmet"))
+                        .unwrap_or_else(|| "https://aviationweather.gov/api/data/isigmet?format=json".into());
+                    if let Ok(r) = client.get(&sig_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                sigmets = wave2_enrichment::parse_isigmet_json(&txt);
+                            }
+                        }
+                    }
+                    let tfr_url = rb.map(|b| format!("{b}/api/aviation/tfr"))
+                        .unwrap_or_else(|| "https://tfr.faa.gov/tfrapi/exportTfrList".into());
+                    if let Ok(r) = client.get(&tfr_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                tfrs = wave2_enrichment::parse_faa_tfr_json(&txt);
+                            }
+                        }
+                    }
+                    for (route, direct, tag) in [
+                        ("/api/aviation/mil", "https://api.adsb.lol/v2/mil", "MIL"),
+                        ("/api/aviation/squawk7700", "https://api.adsb.lol/v2/sqk/7700", "SQK7700"),
+                    ] {
+                        let u = rb.map(|b| format!("{b}{route}")).unwrap_or_else(|| direct.into());
+                        if let Ok(r) = client.get(&u).send().await {
+                            if r.status().is_success() {
+                                if let Ok(txt) = r.text().await {
+                                    special.extend(wave2_enrichment::parse_adsblol_special_json(&txt, tag));
+                                }
+                            }
+                        }
+                    }
+                    if cycle % 4 == 0 {
+                        let padb_url = rb.map(|b| format!("{b}/api/aviation/plane-alert-db"))
+                            .unwrap_or_else(|| "https://raw.githubusercontent.com/sdr-enthusiasts/plane-alert-db/main/plane-alert-db.csv".into());
+                        if let Ok(r) = client.get(&padb_url).send().await {
+                            if r.status().is_success() {
+                                if let Ok(txt) = r.text().await {
+                                    let map = wave2_enrichment::parse_plane_alert_db_csv(&txt);
+                                    if !map.is_empty() {
+                                        if let Ok(mut g) = state.lock() {
+                                            g.wave2.plane_alert_db = map;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let fm_url = rb.map(|b| format!("{b}/api/hazards/usgs-focal"))
+                        .unwrap_or_else(|| "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&limit=30&producttype=focal-mechanism".into());
+                    if let Ok(r) = client.get(&fm_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                focal = wave2_enrichment::parse_usgs_focal_mechanisms_json(&txt);
+                            }
+                        }
+                    }
+
+                    let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let cnt = sigmets.len() + tfrs.len() + special.len() + focal.len();
+                    if cnt > 0 {
+                        if let Ok(mut g) = state.lock() {
+                            if !sigmets.is_empty() { g.wave2.sigmets = sigmets; }
+                            if !tfrs.is_empty() { g.wave2.faa_tfrs = tfrs; }
+                            if !special.is_empty() { g.wave2.special_aircraft = special; }
+                            if !focal.is_empty() { g.wave2.focal_mechanisms = focal; }
+                            g.wave2.enrichment_meta.mark_live("SIGMET+TFR+ADSB");
+                        }
+                        health::record_ok_shared(&health_reg, "wave2.aviation_enrichment", cnt, trp, Some(lat), Some(200), "OK");
+                    }
+                }
+
+                // --- Phase 11b: SatNOGS Ground Stations & LL2 Astronauts / Dockings ---
+                if cycle % 3 == 0 {
+                    let t0 = std::time::Instant::now();
+                    let mut stns = Vec::new();
+                    let mut astros = Vec::new();
+                    let mut docks = Vec::new();
+                    let s_url = rb.map(|b| format!("{b}/api/space/satnogs-stations"))
+                        .unwrap_or_else(|| "https://network.satnogs.org/api/stations/?status=online&format=json&page_size=100".into());
+                    if let Ok(r) = client.get(&s_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                stns = wave2_enrichment::parse_satnogs_stations_json(&txt);
+                            }
+                        }
+                    }
+                    let a_url = rb.map(|b| format!("{b}/api/space/astronauts"))
+                        .unwrap_or_else(|| "https://ll.thespacedevs.com/2.2.0/astronaut/?in_space=true&limit=25".into());
+                    if let Ok(r) = client.get(&a_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                astros = wave2_enrichment::parse_ll2_astronauts_json(&txt);
+                            }
+                        }
+                    }
+                    let d_url = rb.map(|b| format!("{b}/api/space/dockings"))
+                        .unwrap_or_else(|| "https://ll.thespacedevs.com/2.2.0/docking_event/?limit=15&ordering=-docking".into());
+                    if let Ok(r) = client.get(&d_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                docks = wave2_enrichment::parse_ll2_dockings_json(&txt);
+                            }
+                        }
+                    }
+                    let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let cnt = stns.len() + astros.len() + docks.len();
+                    if cnt > 0 {
+                        if let Ok(mut g) = state.lock() {
+                            if !stns.is_empty() { g.wave2.satnogs_stations = stns; }
+                            if !astros.is_empty() { g.wave2.astronauts = astros; }
+                            if !docks.is_empty() { g.wave2.dockings = docks; }
+                        }
+                        health::record_ok_shared(&health_reg, "wave2.satnogs_crew", cnt, trp, Some(lat), Some(200), "OK");
+                    }
+                }
+
+                // --- Phase 12: WSPR.live Global HF Arcs, KC2G Ionosonde, NOAA D-RAP & GOES Particles ---
+                {
+                    let t0 = std::time::Instant::now();
+                    let mut arcs = Vec::new();
+                    let mut iono = Vec::new();
+                    let mut drap = Vec::new();
+                    let mut p_txt = String::new();
+                    let mut e_txt = String::new();
+                    let mut f_txt = String::new();
+
+                    let w_url = rb.map(|b| format!("{b}/api/space/wspr"))
+                        .unwrap_or_else(|| "https://db1.wspr.live/?query=SELECT+tx_sign,rx_sign,tx_lat,tx_lon,rx_lat,rx_lon,band,snr,distance,frequency+FROM+wspr.rx+WHERE+time+%3E+now()-INTERVAL+15+MINUTE+AND+distance+%3E+1500+ORDER+BY+distance+DESC+LIMIT+800+FORMAT+JSON".into());
+                    if let Ok(r) = client.get(&w_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                arcs = wave2_enrichment::parse_wspr_live_json(&txt);
+                            }
+                        }
+                    }
+                    let i_url = rb.map(|b| format!("{b}/api/space/ionosonde"))
+                        .unwrap_or_else(|| "https://prop.kc2g.com/api/stations.json".into());
+                    if let Ok(r) = client.get(&i_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                iono = wave2_enrichment::parse_kc2g_ionosonde_json(&txt);
+                            }
+                        }
+                    }
+                    let dr_url = rb.map(|b| format!("{b}/api/space/drap"))
+                        .unwrap_or_else(|| "https://services.swpc.noaa.gov/text/drap_global_frequencies.txt".into());
+                    if let Ok(r) = client.get(&dr_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                drap = wave2_enrichment::parse_swpc_drap_text(&txt);
+                            }
+                        }
+                    }
+                    for (route, direct, dst) in [
+                        ("/api/space/goes-protons", "https://services.swpc.noaa.gov/json/goes/primary/integral-protons-1-day.json", &mut p_txt),
+                        ("/api/space/goes-electrons", "https://services.swpc.noaa.gov/json/goes/primary/integral-electrons-1-day.json", &mut e_txt),
+                        ("/api/space/f107", "https://services.swpc.noaa.gov/json/f107_cm_flux.json", &mut f_txt),
+                    ] {
+                        let u = rb.map(|b| format!("{b}{route}")).unwrap_or_else(|| direct.into());
+                        if let Ok(r) = client.get(&u).send().await {
+                            if r.status().is_success() {
+                                if let Ok(txt) = r.text().await {
+                                    *dst = txt;
+                                }
+                            }
+                        }
+                    }
+                    let particles = wave2_enrichment::parse_swpc_particles(&p_txt, &e_txt, &f_txt);
+                    let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let cnt = arcs.len() + iono.len() + drap.len();
+                    if cnt > 0 || particles.f107_sfu > 0.0 {
+                        if let Ok(mut g) = state.lock() {
+                            if !arcs.is_empty() { g.wave2.wspr_arcs = arcs; }
+                            if !iono.is_empty() { g.wave2.ionosondes = iono; }
+                            g.wave2.drap_points = drap;
+                            g.wave2.swpc_particles = particles;
+                            g.wave2.rf_meta.mark_live("WSPR+KC2G+DRAP");
+                        }
+                        health::record_ok_shared(&health_reg, "wave2.wspr_ionosphere", cnt, trp, Some(lat), Some(200), "OK");
+                    }
+                }
+
+                // --- Phase 13: Frontier Space (Orbital Decay Watchlist, GMN 3D Meteors, IceCube Neutrinos, GRBweb) ---
+                if cycle % 2 == 0 {
+                    let t0 = std::time::Instant::now();
+                    let mut meteors = Vec::new();
+                    let mut neutrinos = Vec::new();
+                    let mut grbs = Vec::new();
+                    let mut decay = Vec::new();
+
+                    // Compute keyless orbital decay watchlist from cached GP JSON on relay
+                    if let Some(b) = rb {
+                        if let Ok(r) = client.get(format!("{b}/api/satellites/gp")).send().await {
+                            if r.status().is_success() {
+                                if let Ok(txt) = r.text().await {
+                                    decay = wave2_science::compute_decay_watchlist_from_gp_json(&txt, 310.0);
+                                }
+                            }
+                        }
+                    }
+                    let gmn_url = rb.map(|b| format!("{b}/api/space/gmn-meteors"))
+                        .unwrap_or_else(|| "https://globalmeteornetwork.org/data/traj_summary_data/daily/traj_summary_yesterday.txt".into());
+                    if let Ok(r) = client.get(&gmn_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                meteors = wave2_science::parse_gmn_meteors_txt(&txt, 260);
+                            }
+                        }
+                    }
+                    let ic_url = rb.map(|b| format!("{b}/api/space/icecube-neutrinos"))
+                        .unwrap_or_else(|| "https://gcn.gsfc.nasa.gov/amon_icecube_gold_bronze_events.html".into());
+                    if let Ok(r) = client.get(&ic_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                neutrinos = wave2_science::parse_icecube_neutrinos_html(&txt, 80);
+                            }
+                        }
+                    }
+                    let grb_url = rb.map(|b| format!("{b}/api/space/grbweb"))
+                        .unwrap_or_else(|| "https://user-web.icecube.wisc.edu/~grbweb_public/Summary_table.txt".into());
+                    if let Ok(r) = client.get(&grb_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                grbs = wave2_science::parse_grbweb_summary_txt(&txt, 100);
+                            }
+                        }
+                    }
+                    let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let cnt = meteors.len() + neutrinos.len() + grbs.len() + decay.len();
+                    if cnt > 0 {
+                        if let Ok(mut g) = state.lock() {
+                            if !decay.is_empty() { g.wave2.decay_watchlist = decay; }
+                            if !meteors.is_empty() { g.wave2.meteor_streaks = meteors; }
+                            if !neutrinos.is_empty() { g.wave2.neutrino_alerts = neutrinos; }
+                            if !grbs.is_empty() { g.wave2.grb_catalog = grbs; }
+                            g.wave2.frontier_space_meta.mark_live("GMN+ICECUBE+GRB");
+                        }
+                        health::record_ok_shared(&health_reg, "wave2.frontier_space", cnt, trp, Some(lat), Some(200), "OK");
+                    }
+                }
+
+                // --- Phase 14: Deep Earth (GFZ Hp30, USGS Geomag, Iceland Vedur, USNIC Icebergs, UK EA Floods, USGS Water, France Eco2mix, GeoNames Pop) ---
+                if cycle % 2 == 0 {
+                    let t0 = std::time::Instant::now();
+                    let mut hp30 = Vec::new();
+                    let mut geomag = Vec::new();
+                    let mut vedur = Vec::new();
+                    let mut bergs = Vec::new();
+                    let mut ukf = Vec::new();
+                    let mut water = Vec::new();
+                    let mut fr_grid = None;
+                    let mut pop = Vec::new();
+
+                    let hp_url = rb.map(|b| format!("{b}/api/earth/gfz-hp30"))
+                        .unwrap_or_else(|| {
+                            let now = Utc::now();
+                            let s = (now - chrono::Duration::hours(24)).format("%Y-%m-%dT%H:%M:%SZ");
+                            let e = now.format("%Y-%m-%dT%H:%M:%SZ");
+                            format!("https://kp.gfz.de/app/json/?start={s}&end={e}&index=Hp30")
+                        });
+                    if let Ok(r) = client.get(&hp_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                hp30 = wave2_science::parse_gfz_hp30_json(&txt);
+                            }
+                        }
+                    }
+                    let gm_url = rb.map(|b| format!("{b}/api/earth/geomag-obs"))
+                        .unwrap_or_else(|| "https://geomag.usgs.gov/ws/observatories/".into());
+                    if let Ok(r) = client.get(&gm_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                geomag = wave2_science::parse_usgs_geomag_observatories_json(&txt);
+                            }
+                        }
+                    }
+                    let vd_url = rb.map(|b| format!("{b}/api/earth/vedur-quakes"))
+                        .unwrap_or_else(|| {
+                            let now = Utc::now();
+                            let s = (now - chrono::Duration::hours(48)).format("%Y-%m-%dT%H:%M:%SZ");
+                            let e = now.format("%Y-%m-%dT%H:%M:%SZ");
+                            format!("https://api.vedur.is/quakes/events?start_time={s}&end_time={e}&size_min=1.5")
+                        });
+                    if let Ok(r) = client.get(&vd_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                vedur = wave2_science::parse_vedur_quakes_json(&txt);
+                            }
+                        }
+                    }
+                    let ib_url = rb.map(|b| format!("{b}/api/earth/icebergs"))
+                        .unwrap_or_else(|| "https://usicecenter.gov/pub/Iceberg_Tabular.csv".into());
+                    if let Ok(r) = client.get(&ib_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                bergs = wave2_science::parse_usnic_icebergs_csv(&txt);
+                            }
+                        }
+                    }
+                    let ukf_url = rb.map(|b| format!("{b}/api/earth/uk-floods"))
+                        .unwrap_or_else(|| "https://environment.data.gov.uk/flood-monitoring/id/floods".into());
+                    if let Ok(r) = client.get(&ukf_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                ukf = wave2_science::parse_uk_ea_floods_json(&txt);
+                            }
+                        }
+                    }
+                    let uw_url = rb.map(|b| format!("{b}/api/earth/usgs-water"))
+                        .unwrap_or_else(|| "https://api.waterdata.usgs.gov/ogcapi/v0/collections/latest-continuous/items?parameter_code=00060&limit=120&f=json".into());
+                    if let Ok(r) = client.get(&uw_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                water = wave2_science::parse_usgs_water_ogc_json(&txt);
+                            }
+                        }
+                    }
+                    let fr_url = rb.map(|b| format!("{b}/api/energy/france-eco2mix"))
+                        .unwrap_or_else(|| "https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/eco2mix-national-tr/records?limit=5&order_by=date_heure%20desc".into());
+                    if let Ok(r) = client.get(&fr_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                fr_grid = wave2_science::parse_france_odre_eco2mix_json(&txt);
+                            }
+                        }
+                    }
+                    if cycle % 8 == 0 {
+                        if let Some(b) = rb {
+                            if let Ok(r) = client.get(format!("{b}/api/earth/geonames-cities")).send().await {
+                                if r.status().is_success() {
+                                    if let Ok(txt) = r.text().await {
+                                        pop = wave2_science::parse_geonames_cities_tsv(&txt, 25_000, 3_500);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let cnt = geomag.len() + vedur.len() + bergs.len() + ukf.len() + water.len() + pop.len();
+                    if cnt > 0 || !hp30.is_empty() {
+                        if let Ok(mut g) = state.lock() {
+                            if !hp30.is_empty() { g.wave2.hp30_samples = hp30; }
+                            if !geomag.is_empty() { g.wave2.geomag_obs = geomag; }
+                            if !vedur.is_empty() { g.wave2.vedur_quakes = vedur; }
+                            if !bergs.is_empty() { g.wave2.icebergs = bergs; }
+                            if !ukf.is_empty() { g.wave2.uk_floods = ukf; }
+                            if !water.is_empty() { g.wave2.river_gauges = water; }
+                            if fr_grid.is_some() { g.wave2.france_grid = fr_grid; }
+                            if !pop.is_empty() { g.wave2.pop_anchors = pop; }
+                            g.wave2.deep_earth_meta.mark_live("GEOMAG+ICE+FLOOD+POP");
+                        }
+                        health::record_ok_shared(&health_reg, "wave2.deep_earth", cnt, trp, Some(lat), Some(200), "OK");
+                    }
+                }
+
+                // --- Phase 15 & 16b: OSINT, Cyber, Decentralized Infra & BC Ferries ---
+                if cycle % 2 == 0 {
+                    let t0 = std::time::Instant::now();
+                    let mut gdelt = Vec::new();
+                    let mut cyber = Vec::new();
+                    let mut bn_total = 0u64;
+                    let mut bn_clusters = Vec::new();
+                    let mut ln_hubs = Vec::new();
+                    let mut ferries = Vec::new();
+
+                    if let Some(b) = rb {
+                        if let Ok(r) = client.get(format!("{b}/api/osint/gdelt")).send().await {
+                            if r.status().is_success() {
+                                if let Ok(txt) = r.text().await {
+                                    gdelt = wave2_osint_transit::parse_gdelt_export_tsv(&txt, 160);
+                                }
+                            }
+                        }
+                    }
+                    let tor_url = rb.map(|b| format!("{b}/api/osint/tor-exits"))
+                        .unwrap_or_else(|| "https://onionoo.torproject.org/details?running=true&flag=Exit&fields=nickname,country,as,latitude,longitude,observed_bandwidth&limit=300".into());
+                    if let Ok(r) = client.get(&tor_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                cyber.extend(wave2_osint_transit::parse_tor_onionoo_exits_json(&txt, 140));
+                            }
+                        }
+                    }
+                    let ripe_url = rb.map(|b| format!("{b}/api/osint/ripe-atlas"))
+                        .unwrap_or_else(|| "https://atlas.ripe.net/api/v2/probes/?status=1&page_size=200".into());
+                    if let Ok(r) = client.get(&ripe_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                cyber.extend(wave2_osint_transit::parse_ripe_atlas_probes_json(&txt, 140));
+                            }
+                        }
+                    }
+                    let ix_url = rb.map(|b| format!("{b}/api/osint/peeringdb-ix"))
+                        .unwrap_or_else(|| "https://www.peeringdb.com/api/ix?limit=250".into());
+                    if let Ok(r) = client.get(&ix_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                cyber.extend(wave2_osint_transit::parse_peeringdb_ix_json(&txt, 120));
+                            }
+                        }
+                    }
+                    let rw_url = rb.map(|b| format!("{b}/api/osint/ransomware"))
+                        .unwrap_or_else(|| "https://api.ransomware.live/v2/recentvictims".into());
+                    if let Ok(r) = client.get(&rw_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                cyber.extend(wave2_osint_transit::parse_ransomware_live_json(&txt, 80));
+                            }
+                        }
+                    }
+                    let feo_url = rb.map(|b| format!("{b}/api/osint/feodo"))
+                        .unwrap_or_else(|| "https://feodotracker.abuse.ch/downloads/ipblocklist.json".into());
+                    if let Ok(r) = client.get(&feo_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                cyber.extend(wave2_osint_transit::parse_feodo_botnet_json(&txt, 60));
+                            }
+                        }
+                    }
+                    let bn_url = rb.map(|b| format!("{b}/api/osint/bitnodes"))
+                        .unwrap_or_else(|| "https://bitnodes.io/api/v1/snapshots/latest/".into());
+                    if let Ok(r) = client.get(&bn_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                let (tot, cls) = wave2_osint_transit::parse_bitnodes_snapshot_json(&txt);
+                                bn_total = tot;
+                                bn_clusters = cls;
+                            }
+                        }
+                    }
+                    let ln_url = rb.map(|b| format!("{b}/api/osint/lightning-hubs"))
+                        .unwrap_or_else(|| "https://mempool.space/api/v1/lightning/nodes/rankings/connectivity".into());
+                    if let Ok(r) = client.get(&ln_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                ln_hubs = wave2_osint_transit::parse_mempool_lightning_json(&txt, 80);
+                            }
+                        }
+                    }
+                    let bc_url = rb.map(|b| format!("{b}/api/transit/bc-ferries"))
+                        .unwrap_or_else(|| "https://www.bcferriesapi.ca/v2/capacity/".into());
+                    if let Ok(r) = client.get(&bc_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                ferries = wave2_osint_transit::parse_bc_ferries_capacity_json(&txt);
+                            }
+                        }
+                    }
+                    let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let cnt = gdelt.len() + cyber.len() + bn_clusters.len() + ln_hubs.len() + ferries.len();
+                    if cnt > 0 {
+                        if let Ok(mut g) = state.lock() {
+                            if !gdelt.is_empty() { g.wave2.gdelt_events = gdelt; }
+                            if !cyber.is_empty() { g.wave2.cyber_nodes = cyber; }
+                            if bn_total > 0 { g.wave2.bitnodes_total = bn_total; }
+                            if !bn_clusters.is_empty() { g.wave2.bitnodes_clusters = bn_clusters; }
+                            if !ln_hubs.is_empty() { g.wave2.lightning_hubs = ln_hubs; }
+                            if !ferries.is_empty() { g.wave2.bc_ferries = ferries; }
+                            g.wave2.osint_meta.mark_live("GDELT+TOR+BTC+CYBER");
+                        }
+                        health::record_ok_shared(&health_reg, "wave2.osint_cyber", cnt, trp, Some(lat), Some(200), "OK");
+                    }
+                }
+
+                cycle = cycle.wrapping_add(1);
+                tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+            }
+        });
+    }
+
     // Keep tokio runtime alive until superseded by a newer feed generation
     while is_active_gen(&gen_arc, my_gen) {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -6070,6 +6574,51 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
                 }
                 cycle = cycle.wrapping_add(1);
                 gloo_timers::future::TimeoutFuture::new(300_000).await;
+            }
+        });
+    }
+
+    // 5e. WASM Wave 2 Feeds (via terra-relay when configured)
+    {
+        let state = state.clone();
+        let relay = relay_url.clone();
+        let gen_arc = gen_arc.clone();
+        spawn_local(async move {
+            while is_active_gen(&gen_arc, my_gen) {
+                if let Some(ref rbase) = relay {
+                    let rb = rbase.trim_end_matches('/');
+                    if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/space/wspr"), &[]).await {
+                        let arcs = wave2_enrichment::parse_wspr_live_json(&txt);
+                        if !arcs.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                g.wave2.wspr_arcs = arcs;
+                                g.wave2.rf_meta.mark_live("WSPR-RELAY");
+                            }
+                        }
+                    }
+                    if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/space/gmn-meteors"), &[]).await {
+                        let m = wave2_science::parse_gmn_meteors_txt(&txt, 220);
+                        if !m.is_empty() {
+                            if let Ok(mut g) = state.lock() {
+                                g.wave2.meteor_streaks = m;
+                                g.wave2.frontier_space_meta.mark_live("GMN-RELAY");
+                            }
+                        }
+                    }
+                    if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/space/icecube-neutrinos"), &[]).await {
+                        let n = wave2_science::parse_icecube_neutrinos_html(&txt, 80);
+                        if !n.is_empty() {
+                            if let Ok(mut g) = state.lock() { g.wave2.neutrino_alerts = n; }
+                        }
+                    }
+                    if let Ok(txt) = wasm_fetch_text(&format!("{rb}/api/earth/icebergs"), &[]).await {
+                        let ib = wave2_science::parse_usnic_icebergs_csv(&txt);
+                        if !ib.is_empty() {
+                            if let Ok(mut g) = state.lock() { g.wave2.icebergs = ib; }
+                        }
+                    }
+                }
+                gloo_timers::future::TimeoutFuture::new(240_000).await;
             }
         });
     }
@@ -8742,6 +9291,143 @@ pub fn request_news_street_geocode(state: SharedTelemetry, news_id: String) {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (query, bias_lat, bias_lon, active_relay);
+    }
+}
+
+/// Fetches TimescaleDB recorded keys + selected series from `terra-relay` `/api/history/*`
+/// to power the `[F9]` Historical Analytics & Graphs drawer on both Desktop & WASM.
+pub fn request_history_series(state: SharedTelemetry) {
+    let (relay_base, selected_key, range_hours) = {
+        let Ok(mut g) = state.lock() else { return };
+        let Some(rb) = g.active_relay_url.clone() else {
+            g.wave2.history.dirty = false;
+            g.wave2.history.last_error = Some("No terra-relay URL configured".into());
+            return;
+        };
+        if g.wave2.history.loading {
+            return;
+        }
+        g.wave2.history.loading = true;
+        g.wave2.history.dirty = false;
+        g.wave2.history.last_error = None;
+        (
+            rb.trim_end_matches('/').to_string(),
+            g.wave2.history.selected_key.clone(),
+            g.wave2.history.range_hours,
+        )
+    };
+
+    let keys_url = format!("{relay_base}/api/history/keys");
+    let series_url = format!(
+        "{relay_base}/api/history/series?key={}&hours={range_hours}",
+        percent_encode_param(&selected_key)
+    );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        shared_bg_runtime().spawn(async move {
+            let client = shared_http_client();
+            let mut avail: Vec<wave2_state::HistoryKeyInfo> = Vec::new();
+            if let Ok(r) = client.get(&keys_url).timeout(std::time::Duration::from_secs(8)).send().await {
+                if r.status().is_success() {
+                    if let Ok(val) = r.json::<serde_json::Value>().await {
+                        if let Some(arr) = val.get("keys").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Ok(k) = serde_json::from_value::<wave2_state::HistoryKeyInfo>(item.clone()) {
+                                    avail.push(k);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut pts: Vec<(i64, f64, f64, f64)> = Vec::new();
+            let mut res_str = "raw".to_string();
+            let mut err_msg: Option<String> = None;
+            match client.get(&series_url).timeout(std::time::Duration::from_secs(8)).send().await {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(val) = r.json::<serde_json::Value>().await {
+                        if let Some(rs) = val.get("resolution").and_then(|v| v.as_str()) {
+                            res_str = rs.to_string();
+                        }
+                        if let Some(arr) = val.get("points").and_then(|v| v.as_array()) {
+                            for p in arr {
+                                if let Some(a) = p.as_array() {
+                                    if a.len() >= 4 {
+                                        if let (Some(ts), Some(avg), Some(mn), Some(mx)) = (
+                                            a[0].as_i64(),
+                                            a[1].as_f64(),
+                                            a[2].as_f64(),
+                                            a[3].as_f64(),
+                                        ) {
+                                            pts.push((ts, avg, mn, mx));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(r) => err_msg = Some(format!("History API HTTP {}", r.status().as_u16())),
+                Err(e) => err_msg = Some(format!("History fetch error: {e}")),
+            }
+            if let Ok(mut g) = state.lock() {
+                if !avail.is_empty() {
+                    if !avail.iter().any(|k| k.key == g.wave2.history.selected_key) {
+                        g.wave2.history.selected_key = avail[0].key.clone();
+                        g.wave2.history.dirty = true;
+                    }
+                    g.wave2.history.available_keys = avail;
+                }
+                g.wave2.history.points = pts;
+                g.wave2.history.resolution = res_str;
+                g.wave2.history.last_error = err_msg;
+                g.wave2.history.loading = false;
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut avail = Vec::new();
+            if let Ok(txt) = wasm_fetch_text(&keys_url, &[]).await {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    if let Some(arr) = val.get("keys").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Ok(k) = serde_json::from_value::<wave2_state::HistoryKeyInfo>(item.clone()) {
+                                avail.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut pts = Vec::new();
+            if let Ok(txt) = wasm_fetch_text(&series_url, &[]).await {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    if let Some(arr) = val.get("points").and_then(|v| v.as_array()) {
+                        for p in arr {
+                            if let Some(a) = p.as_array() {
+                                if a.len() >= 4 {
+                                    if let (Some(ts), Some(avg), Some(mn), Some(mx)) =
+                                        (a[0].as_i64(), a[1].as_f64(), a[2].as_f64(), a[3].as_f64())
+                                    {
+                                        pts.push((ts, avg, mn, mx));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut g) = state.lock() {
+                if !avail.is_empty() {
+                    g.wave2.history.available_keys = avail;
+                }
+                g.wave2.history.points = pts;
+                g.wave2.history.loading = false;
+            }
+        });
     }
 }
 

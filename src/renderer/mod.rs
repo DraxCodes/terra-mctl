@@ -2151,6 +2151,125 @@ impl PlanetRenderer {
                 }
             }
 
+            // Wave 2 Phase 12: WSPR.live Global Great-Circle HF Radio Propagation Arcs
+            if config.layers.wspr_rf {
+                for (idx, arc) in telemetry.wave2.wspr_arcs.iter().take(220).enumerate() {
+                    let segs = 10usize;
+                    let seed = (idx as f32 * 0.193) % 1.0;
+                    let kind = if arc.band_m >= 40 { 8u32 } else { 11u32 };
+                    let p_a = geodetic_to_world_dvec3(arc.tx_lat, arc.tx_lon, 0.0).normalize();
+                    let p_b = geodetic_to_world_dvec3(arc.rx_lat, arc.rx_lon, 0.0).normalize();
+                    let dot = p_a.dot(p_b).clamp(-1.0, 1.0);
+                    let omega = dot.acos();
+                    if omega < 1e-4 || omega > 3.12 {
+                        continue;
+                    }
+                    let sin_o = omega.sin();
+                    let peak_alt_m = (arc.dist_km as f64 * 45.0).clamp(120_000.0, 520_000.0);
+                    for s in 0..segs {
+                        if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
+                            break;
+                        }
+                        let t0 = s as f64 / segs as f64;
+                        let t1 = (s + 1) as f64 / segs as f64;
+                        let interp = |t: f64| {
+                            let w0 = ((1.0 - t) * omega).sin() / sin_o;
+                            let w1 = (t * omega).sin() / sin_o;
+                            let u = (p_a * w0 + p_b * w1).normalize();
+                            let h = 15_000.0 + peak_alt_m * (t * std::f64::consts::PI).sin();
+                            let lat = u.y.asin().to_degrees();
+                            let lon = u.x.atan2(u.z).to_degrees();
+                            (geodetic_to_world_vec3(lat, lon, h), geodetic_to_flat_vec2(lat, lon), lon)
+                        };
+                        let (g0, f0, lo0) = interp(t0);
+                        let (g1, f1, lo1) = interp(t1);
+                        if (lo1 - lo0).abs() < 160.0 {
+                            self.line_scratch.push(LineVertex {
+                                pos_globe: g0.to_array(),
+                                pos_flat: f0.to_array(),
+                                phase: t0 as f32,
+                                kind,
+                                seed,
+                            });
+                            self.line_scratch.push(LineVertex {
+                                pos_globe: g1.to_array(),
+                                pos_flat: f1.to_array(),
+                                phase: t1 as f32,
+                                kind,
+                                seed,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Wave 2 Phase 13: Global Meteor Network 3D Upper-Atmosphere Shooting Star Streaks (70-110 km)
+            if config.layers.meteor_streaks {
+                for (idx, m) in telemetry.wave2.meteor_streaks.iter().take(260).enumerate() {
+                    if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
+                        break;
+                    }
+                    let h0 = (m.ht_beg_km as f64 * 1_600.0).clamp(80_000.0, 260_000.0);
+                    let h1 = (m.ht_end_km as f64 * 1_600.0).clamp(55_000.0, 220_000.0);
+                    let g0 = geodetic_to_world_vec3(m.lat_beg, m.lon_beg, h0);
+                    let g1 = geodetic_to_world_vec3(m.lat_end, m.lon_end, h1);
+                    let f0 = geodetic_to_flat_vec2(m.lat_beg, m.lon_beg);
+                    let f1 = geodetic_to_flat_vec2(m.lat_end, m.lon_end);
+                    let kind = if m.peak_mag <= -2.0 { 12u32 } else { 7u32 };
+                    let seed = (idx as f32 * 0.317) % 1.0;
+                    self.line_scratch.push(LineVertex {
+                        pos_globe: g0.to_array(),
+                        pos_flat: f0.to_array(),
+                        phase: 0.0,
+                        kind,
+                        seed,
+                    });
+                    self.line_scratch.push(LineVertex {
+                        pos_globe: g1.to_array(),
+                        pos_flat: f1.to_array(),
+                        phase: 1.0,
+                        kind,
+                        seed,
+                    });
+                }
+            }
+
+            // Wave 2 Phase 11: AviationWeather International SIGMET Hazard Polygons
+            if config.layers.sigmets_tfr {
+                for (idx, sig) in telemetry.wave2.sigmets.iter().take(60).enumerate() {
+                    if sig.polygon.len() < 3 {
+                        continue;
+                    }
+                    let seed = (idx as f32 * 0.23) % 1.0;
+                    for w in sig.polygon.windows(2) {
+                        if self.line_scratch.len() + 2 > MAX_DYNAMIC_LINE_VERTS {
+                            break;
+                        }
+                        if (w[1].1 - w[0].1).abs() > 160.0 {
+                            continue;
+                        }
+                        let g0 = geodetic_to_world_vec3(w[0].0, w[0].1, 14_000.0);
+                        let g1 = geodetic_to_world_vec3(w[1].0, w[1].1, 14_000.0);
+                        let f0 = geodetic_to_flat_vec2(w[0].0, w[0].1);
+                        let f1 = geodetic_to_flat_vec2(w[1].0, w[1].1);
+                        self.line_scratch.push(LineVertex {
+                            pos_globe: g0.to_array(),
+                            pos_flat: f0.to_array(),
+                            phase: 0.2,
+                            kind: 12,
+                            seed,
+                        });
+                        self.line_scratch.push(LineVertex {
+                            pos_globe: g1.to_array(),
+                            pos_flat: f1.to_array(),
+                            phase: 0.8,
+                            kind: 12,
+                            seed,
+                        });
+                    }
+                }
+            }
+
             // NOAA NWS Active Severe / Tornado Warning Polygons (#FF49B2 perimeter)
             if config.layers.severe_weather {
                 for (idx, warn) in telemetry.weather_warnings.iter().enumerate() {
@@ -3490,6 +3609,249 @@ impl PlanetRenderer {
                     size_px: sz,
                     kind: 44,
                     param1: 3.0,
+                });
+            }
+        }
+
+        // 2l-d. Wave 2 Layers (Phases 11–16): SatNOGS, Ionosondes, D-RAP, Neutrinos/GRBs, Geomag, Icebergs, Floods, Population & Cyber OSINT
+        if config.layers.orbital_decay {
+            for st in &telemetry.wave2.satnogs_stations {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(st.lat_deg, st.lon_deg, 4_600.0);
+                let pf = geodetic_to_flat_vec2(st.lat_deg, st.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 5.8,
+                    kind: 41,
+                    param1: 2.0,
+                });
+            }
+        }
+        if config.layers.wspr_rf {
+            for io in &telemetry.wave2.ionosondes {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(io.lat_deg, io.lon_deg, 5_000.0);
+                let pf = geodetic_to_flat_vec2(io.lat_deg, io.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 6.2,
+                    kind: 42,
+                    param1: 1.0,
+                });
+            }
+            for dr in telemetry.wave2.drap_points.iter().take(120) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(dr.lat_deg, dr.lon_deg, 6_000.0);
+                let pf = geodetic_to_flat_vec2(dr.lat_deg, dr.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: (5.5 + (dr.max_freq_mhz * 0.15)).clamp(5.5, 9.5),
+                    kind: 41,
+                    param1: 1.0,
+                });
+            }
+        }
+        if config.layers.neutrinos_grb {
+            if self.entity_scratch.len() < entity_reserve && !telemetry.wave2.neutrino_alerts.is_empty() {
+                let pg = geodetic_to_world_vec3(-89.99, 0.0, 8_000.0);
+                let pf = geodetic_to_flat_vec2(-89.99, 0.0);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 10.5,
+                    kind: 42,
+                    param1: 2.0,
+                });
+            }
+            for n in telemetry.wave2.neutrino_alerts.iter().take(40) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let lon = ((n.ra_deg + 180.0).rem_euclid(360.0)) - 180.0;
+                let lat = n.dec_deg.clamp(-84.0, 84.0);
+                let pg = geodetic_to_world_vec3(lat, lon, 16_000.0);
+                let pf = geodetic_to_flat_vec2(lat, lon);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: if n.tier == "GOLD" { 8.4 } else { 6.2 },
+                    kind: 42,
+                    param1: if n.tier == "GOLD" { 0.0 } else { 2.0 },
+                });
+            }
+        }
+        if config.layers.geomag_geothermal {
+            for ob in &telemetry.wave2.geomag_obs {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(ob.lat_deg, ob.lon_deg, 4_500.0);
+                let pf = geodetic_to_flat_vec2(ob.lat_deg, ob.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 6.2,
+                    kind: 41,
+                    param1: 0.0,
+                });
+            }
+            for vq in telemetry.wave2.vedur_quakes.iter().take(120) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(vq.lat_deg, vq.lon_deg, 4_400.0);
+                let pf = geodetic_to_flat_vec2(vq.lat_deg, vq.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: (4.8 + vq.mag * 1.1).clamp(4.8, 9.5),
+                    kind: 43,
+                    param1: 0.0,
+                });
+            }
+        }
+        if config.layers.icebergs_floods {
+            for ib in &telemetry.wave2.icebergs {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(ib.lat_deg, ib.lon_deg, 4_800.0);
+                let pf = geodetic_to_flat_vec2(ib.lat_deg, ib.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: (6.5 + (ib.length_nm * 0.12)).clamp(6.5, 11.5),
+                    kind: 38,
+                    param1: 0.0,
+                });
+            }
+            for fl in telemetry.wave2.uk_floods.iter().take(120) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(fl.lat_deg, fl.lon_deg, 4_450.0);
+                let pf = geodetic_to_flat_vec2(fl.lat_deg, fl.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: if fl.severity_level <= 2 { 8.4 } else { 6.2 },
+                    kind: 40,
+                    param1: if fl.severity_level <= 2 { 1.0 } else { 0.0 },
+                });
+            }
+            for rg in telemetry.wave2.river_gauges.iter().take(120) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(rg.lat_deg, rg.lon_deg, 4_250.0);
+                let pf = geodetic_to_flat_vec2(rg.lat_deg, rg.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 5.0,
+                    kind: 38,
+                    param1: 0.0,
+                });
+            }
+        }
+        if config.layers.population_density {
+            for pop in telemetry.wave2.pop_anchors.iter().take(800) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(pop.lat_deg, pop.lon_deg, 3_900.0);
+                let pf = geodetic_to_flat_vec2(pop.lat_deg, pop.lon_deg);
+                let sz = (3.4 + (pop.population as f32).log10().max(4.0) - 4.0).clamp(3.6, 8.2);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: sz,
+                    kind: 44,
+                    param1: 1.0,
+                });
+            }
+        }
+        if config.layers.sigmets_tfr {
+            for tfr in telemetry.wave2.faa_tfrs.iter().take(80) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(tfr.lat_deg, tfr.lon_deg, 5_100.0);
+                let pf = geodetic_to_flat_vec2(tfr.lat_deg, tfr.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 7.4,
+                    kind: 37,
+                    param1: 1.0,
+                });
+            }
+        }
+        if config.layers.cyber_osint {
+            for ev in telemetry.wave2.gdelt_events.iter().take(120) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(ev.lat_deg, ev.lon_deg, 4_550.0);
+                let pf = geodetic_to_flat_vec2(ev.lat_deg, ev.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: if ev.quad_class == 4 { 7.6 } else { 5.8 },
+                    kind: 43,
+                    param1: if ev.quad_class == 4 { 1.0 } else { 0.0 },
+                });
+            }
+            for cn in telemetry.wave2.cyber_nodes.iter().take(240) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(cn.lat_deg, cn.lon_deg, 4_300.0);
+                let pf = geodetic_to_flat_vec2(cn.lat_deg, cn.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: 5.4,
+                    kind: 41,
+                    param1: if cn.kind == "ransomware" || cn.kind == "feodo" { 1.0 } else { 3.0 },
+                });
+            }
+            for bc in telemetry.wave2.bitnodes_clusters.iter().take(120) {
+                if self.entity_scratch.len() >= entity_reserve {
+                    break;
+                }
+                let pg = geodetic_to_world_vec3(bc.lat_deg, bc.lon_deg, 4_150.0);
+                let pf = geodetic_to_flat_vec2(bc.lat_deg, bc.lon_deg);
+                self.entity_scratch.push(EntityInstance {
+                    pos_globe: pg.to_array(),
+                    pos_flat: pf.to_array(),
+                    param0: 0.0,
+                    size_px: (4.6 + (bc.node_count as f32).ln().max(0.0) * 0.6).clamp(4.6, 8.8),
+                    kind: 44,
+                    param1: 2.0,
                 });
             }
         }

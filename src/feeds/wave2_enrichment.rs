@@ -1537,7 +1537,7 @@ pub fn parse_swpc_drap_text(txt: &str) -> Vec<DrapBlackoutPoint> {
 }
 
 /// Summary of latest NOAA SWPC energetic particle fluxes and F10.7 solar radio flux.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SwpcParticleSummary {
     pub proton_10mev_pfu: f64,
     pub electron_2mev_flux: f64,
