@@ -59,8 +59,20 @@ fn state(ctx: &egui::Context) -> Arc<Mutex<State>> {
     })
 }
 
-/// Only `https://wzmedia.dot.ca.gov/D<n>/.../<name>.stream/playlist.m3u8`.
+/// Accept only documented DOT playlist paths, including their exact origin.
 fn allowed_hls(url: &str) -> bool {
+    if let Some(path) = url.strip_prefix("https://video.iowadot.gov/hls/") {
+        let Some(stem) = path.strip_suffix("/playlist.m3u8") else {
+            return false;
+        };
+        return stem.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        });
+    }
     let Some(path) = url.strip_prefix(HLS_ORIGIN) else {
         return false;
     };
@@ -435,6 +447,12 @@ mod tests {
     #[test]
     fn allows_only_caltrans_playlists() {
         assert!(allowed_hls(URL));
+        assert!(allowed_hls(
+            "https://video.iowadot.gov/hls/ankeny/dmtv100lb/playlist.m3u8"
+        ));
+        assert!(!allowed_hls(
+            "https://video.iowadot.gov/hls/../secret/playlist.m3u8"
+        ));
         assert!(allowed_hls(
             "https://wzmedia.dot.ca.gov/D12/a_b/C.1.stream/playlist.m3u8"
         ));

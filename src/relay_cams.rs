@@ -259,16 +259,28 @@ fn snapshot_url(value: &str) -> Option<Url> {
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
-        || !url.path().ends_with(".jpg")
     {
         return None;
     }
     let prefix = match url.host_str()? {
+        "www.vegagerdin.is" => "/vgdata/vefmyndavelar/",
+        "webcams.transport.nsw.gov.au" => "/livetraffic-webcams/cameras/",
+        "www.trafikoa.eus" => "/static/files/tr/camaras/",
+        "www.bilbao.eus" => "/camarastrafico/",
+        "www.vitoria-gasteiz.org"
+            if url.path() == "/c11-01w/cameras" && url.query()?.starts_with("action=get&id=") =>
+        {
+            return Some(url)
+        }
+        "cctv.austinmobility.io" => "/image/",
+        "atmsqf.iowadot.gov" => "/SNAPSHOTS/PUBLIC/",
         "images.geonet.org.nz" => "/volcano/cameras/latest/",
         "images.data.gov.sg" => "/api/traffic-images/",
         _ => return None,
     };
-    url.path().starts_with(prefix).then_some(url)
+    (url.path().starts_with(prefix)
+        && (url.path().ends_with(".jpg") || url.path().ends_with(".jpeg")))
+    .then_some(url)
 }
 
 pub(super) fn image_id(query: &str) -> Option<String> {

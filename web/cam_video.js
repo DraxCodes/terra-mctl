@@ -51,7 +51,8 @@
 
   function start(key, title, hlsUrl, youtube) {
     stop();
-    const useHls = HLS_URL.test(hlsUrl);
+    const useHls = HLS_URL.test(hlsUrl) ||
+      /^https:\/\/video\.iowadot\.gov\/hls\/(?:[\w-][\w.-]*\/)+playlist\.m3u8$/.test(hlsUrl);
     if (blocked || document.hidden || (!useHls && !YOUTUBE_ID.test(youtube))) return false;
 
     const root = element(
