@@ -68,6 +68,49 @@ impl Default for NadirUiState {
 
 const ZOOM_STEPS: [f64; 6] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
 const ZOOM_LABELS: [&str; 6] = ["0.5×", "1×", "2×", "4×", "8×", "16×"];
+const MAX_NADIR_GPU_TEXTURES: usize = 84;
+
+/// Per-egui-context LRU cache of nadir tile GPU textures.
+///
+/// Tracks `last_pass` (`Context::cumulative_pass_nr`) so eviction NEVER drops a texture that was
+/// already painted in the current egui pass (even when both Inspector and Dossier draw nadir views
+/// in the same frame), avoiding mid-frame texture churn and same-frame destroy-while-in-use bugs.
+#[derive(Clone, Default)]
+struct NadirTextureCache {
+    entries: HashMap<NadirTileKey, (u64, u64, TextureHandle)>,
+    seq: u64,
+}
+
+impl NadirTextureCache {
+    fn touch(&mut self, key: NadirTileKey, pass_nr: u64) -> Option<TextureHandle> {
+        let ent = self.entries.get_mut(&key)?;
+        self.seq = self.seq.wrapping_add(1);
+        ent.0 = pass_nr;
+        ent.1 = self.seq;
+        Some(ent.2.clone())
+    }
+
+    fn insert(&mut self, key: NadirTileKey, handle: TextureHandle, pass_nr: u64) {
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(key, (pass_nr, self.seq, handle));
+    }
+
+    /// Evicts least-recently-used textures from strictly earlier passes until at or below capacity.
+    fn evict_stale(&mut self, current_pass: u64, max_entries: usize) {
+        while self.entries.len() > max_entries {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, (last_pass, _, _))| *last_pass < current_pass)
+                .min_by_key(|(_, (last_pass, last_seq, _))| (*last_pass, *last_seq))
+                .map(|(&k, _)| k);
+            let Some(k) = victim else {
+                break;
+            };
+            self.entries.remove(&k);
+        }
+    }
+}
 
 /// Resolves nadir ground coordinates, heading, and natural optical swath width for EVERY target type.
 pub fn resolve_nadir_target(
@@ -530,10 +573,11 @@ pub fn draw_nadir_viewport(
     };
 
     // Per-egui-context GPU TextureHandle LRU cache (completely isolated from 3D globe atlas)
+    let pass_nr = ui.ctx().cumulative_pass_nr();
     let tex_cache_id = Id::new("terra_nadir_egui_textures");
-    let mut tex_map: HashMap<NadirTileKey, TextureHandle> = ui
+    let mut tex_cache: NadirTextureCache = ui
         .ctx()
-        .data_mut(|d| d.get_temp::<HashMap<NadirTileKey, TextureHandle>>(tex_cache_id))
+        .data_mut(|d| d.remove_temp::<NadirTextureCache>(tex_cache_id))
         .unwrap_or_default();
 
     let mut active_attr = telemetry.nadir_tiles.last_attribution.clone();
@@ -552,14 +596,14 @@ pub fn draw_nadir_viewport(
             };
 
             // Touch LRU & obtain/upload egui TextureHandle
-            let handle = if let Some(h) = tex_map.get(&found_key) {
+            let handle = if let Some(h) = tex_cache.touch(found_key, pass_nr) {
                 if let Some(ent) = telemetry.nadir_tiles.touch_and_get(found_key) {
                     if found_key == want_key {
                         active_attr = ent.attribution.clone();
                         active_tag = ent.short_tag.clone();
                     }
                 }
-                h.clone()
+                h
             } else if let Some(ent) = telemetry.nadir_tiles.touch_and_get(found_key) {
                 if found_key == want_key {
                     active_attr = ent.attribution.clone();
@@ -578,10 +622,7 @@ pub fn draw_nadir_viewport(
                         img,
                         TextureOptions::LINEAR,
                     );
-                    if tex_map.len() > 84 {
-                        tex_map.clear();
-                    }
-                    tex_map.insert(found_key, h.clone());
+                    tex_cache.insert(found_key, h.clone(), pass_nr);
                     h
                 } else {
                     continue;
@@ -611,7 +652,8 @@ pub fn draw_nadir_viewport(
         }
     }
 
-    ui.ctx().data_mut(|d| d.insert_temp(tex_cache_id, tex_map));
+    tex_cache.evict_stale(pass_nr, MAX_NADIR_GPU_TEXTURES);
+    ui.ctx().data_mut(|d| d.insert_temp(tex_cache_id, tex_cache));
 
     // Subtle radar grid placeholder while initial tiles stream in
     if !any_tile_drawn {
@@ -897,5 +939,64 @@ mod tests {
         assert_eq!(format_swath_km(0.32), "0.3 KM");
         assert_eq!(format_swath_km(4.78), "4.8 KM");
         assert_eq!(format_swath_km(284.4), "284 KM");
+    }
+
+    #[test]
+    fn nadir_texture_cache_lru_never_evicts_current_pass_textures() {
+        let ctx = egui::Context::default();
+        let mut cache = NadirTextureCache::default();
+
+        // Populate 90 textures across early passes (0..10), then evict at pass 10 -> capped at 84.
+        for i in 0..90u32 {
+            let key = NadirTileKey { bucket: 0, z: 16, x: i, y: 0 };
+            let pass_nr = (i / 9) as u64;
+            let h = ctx.load_texture(
+                format!("test_nadir_{i}"),
+                ColorImage::example(),
+                TextureOptions::LINEAR,
+            );
+            cache.insert(key, h, pass_nr);
+        }
+        cache.evict_stale(10, MAX_NADIR_GPU_TEXTURES);
+        assert_eq!(cache.entries.len(), MAX_NADIR_GPU_TEXTURES);
+        // Oldest 6 keys (0..6, from pass 0) must have been evicted first.
+        for i in 0..6u32 {
+            assert!(!cache.entries.contains_key(&NadirTileKey { bucket: 0, z: 16, x: i, y: 0 }));
+        }
+
+        // Now simulate zooming in on pass 11: touch 4 existing tiles + insert 5 new tiles (exceeding 84).
+        let current_pass = 11;
+        let mut used_this_pass = Vec::new();
+        for i in 6..10u32 {
+            let key = NadirTileKey { bucket: 0, z: 16, x: i, y: 0 };
+            let h = cache.touch(key, current_pass).expect("existing tile retained");
+            used_this_pass.push((key, h.id()));
+        }
+        for i in 100..105u32 {
+            let key = NadirTileKey { bucket: 0, z: 17, x: i, y: 0 };
+            let h = ctx.load_texture(
+                format!("test_nadir_zoom_{i}"),
+                ColorImage::example(),
+                TextureOptions::LINEAR,
+            );
+            used_this_pass.push((key, h.id()));
+            cache.insert(key, h, current_pass);
+        }
+        cache.evict_stale(current_pass, MAX_NADIR_GPU_TEXTURES);
+
+        assert_eq!(cache.entries.len(), MAX_NADIR_GPU_TEXTURES);
+        // Every single tile touched or inserted on pass 11 must still be alive in the cache.
+        for (key, _) in &used_this_pass {
+            assert!(cache.entries.contains_key(key), "current-pass tile {key:?} was evicted!");
+        }
+
+        // Verify none of the current-pass TextureIds appear in egui's textures_delta.free.
+        let out = ctx.run(egui::RawInput::default(), |_| {});
+        for (_, tex_id) in &used_this_pass {
+            assert!(
+                !out.textures_delta.free.contains(tex_id),
+                "current-pass texture {tex_id:?} was freed!"
+            );
+        }
     }
 }

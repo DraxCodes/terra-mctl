@@ -1472,11 +1472,15 @@ impl TerraApp {
                 .render(&mut rpass.forget_lifetime(), &tris, &screen_descriptor);
         }
 
+        gpu.queue.submit(Some(encoder.finish()));
+
+        // Free textures marked for destruction **after** queue submit since they may still be
+        // referenced by the command buffer just encoded (`free_texture` calls `wgpu::Texture::destroy`,
+        // which would invalidate any unsubmitted command buffer referencing the texture).
         for id in &full_output.textures_delta.free {
             gpu.egui_renderer.free_texture(id);
         }
 
-        gpu.queue.submit(Some(encoder.finish()));
         frame.present();
 
         // Process HUD actions
@@ -2487,6 +2491,7 @@ pub fn render_headless_screenshot(
         });
         renderer.render(&mut encoder, &target_view, &config);
 
+        let mut headless_egui_cleanup: Option<(egui_wgpu::Renderer, Vec<egui::TextureId>)> = None;
         if config.render_hud_in_screenshot && config.show_hud {
             // Disable fade-in animations in static headless screenshots so Area panels render at full opacity
             egui_ctx.style_mut(|s| s.animation_time = 0.0);
@@ -2505,6 +2510,7 @@ pub fn render_headless_screenshot(
                 egui::Vec2::new(width as f32, height as f32),
             );
             let mut full_output = egui::FullOutput::default();
+            let mut pending_free: Vec<egui::TextureId> = Vec::new();
             // Run two passes so egui lays out panels, collapsers, and text galleys cleanly
             for pass_i in 0..2 {
                 let raw_input = egui::RawInput {
@@ -2531,6 +2537,7 @@ pub fn render_headless_screenshot(
                 for (id, image_delta) in &full_output.textures_delta.set {
                     egui_renderer.update_texture(&device, &queue, *id, image_delta);
                 }
+                pending_free.extend(full_output.textures_delta.free.iter().copied());
             }
             let tris = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
             let screen_descriptor = egui_wgpu::ScreenDescriptor {
@@ -2555,9 +2562,7 @@ pub fn render_headless_screenshot(
                 });
                 egui_renderer.render(&mut rpass.forget_lifetime(), &tris, &screen_descriptor);
             }
-            for id in &full_output.textures_delta.free {
-                egui_renderer.free_texture(id);
-            }
+            headless_egui_cleanup = Some((egui_renderer, pending_free));
         }
 
         encoder.copy_texture_to_buffer(
@@ -2582,6 +2587,12 @@ pub fn render_headless_screenshot(
             },
         );
         queue.submit(Some(encoder.finish()));
+
+        if let Some((mut egui_renderer, pending_free)) = headless_egui_cleanup {
+            for id in &pending_free {
+                egui_renderer.free_texture(id);
+            }
+        }
 
         let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
