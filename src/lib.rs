@@ -1993,16 +1993,37 @@ pub fn render_headless_screenshot(
         if let Some(ref kind) = config.screenshot_select_target {
             match kind.to_ascii_lowercase().as_str() {
                 "nuclear" | "npp" => {
+                    // Pick the nuclear plant closest to the requested --lat/--lon (so Sizewell B,
+                    // Gravelines, Heysham, Chooz B etc. can all be inspected directly by coordinates!)
                     if let Some(p) = tele
                         .power_plants
                         .iter()
-                        .find(|p| p.name.contains("Gravelines"))
-                        .or_else(|| {
-                            tele.power_plants.iter().find(|p| {
-                                p.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear
-                            })
+                        .filter(|p| p.kind == crate::feeds::global_intel::PowerPlantKind::Nuclear)
+                        .min_by(|a, b| {
+                            let da = crate::geodesy::haversine_km(
+                                config.initial_lat_deg,
+                                config.initial_lon_deg,
+                                a.lat_deg,
+                                a.lon_deg,
+                            );
+                            let db = crate::geodesy::haversine_km(
+                                config.initial_lat_deg,
+                                config.initial_lon_deg,
+                                b.lat_deg,
+                                b.lon_deg,
+                            );
+                            da.total_cmp(&db)
                         })
                     {
+                        tele.selected = Some(SelectedTarget::PowerPlant(p.id.clone()));
+                    }
+                }
+                other if other.starts_with("plant:") || other.starts_with("npp_") => {
+                    let needle = other.trim_start_matches("plant:");
+                    if let Some(p) = tele.power_plants.iter().find(|p| {
+                        p.id.eq_ignore_ascii_case(needle)
+                            || p.name.to_ascii_lowercase().contains(needle)
+                    }) {
                         tele.selected = Some(SelectedTarget::PowerPlant(p.id.clone()));
                     }
                 }

@@ -991,6 +991,9 @@ pub fn draw_wireframe_viewport(
                 StyleTheme::NostromoBlueprint => 210u8,
                 _ => 205u8,
             };
+            let mut mesh = egui::Mesh::default();
+            mesh.vertices.reserve(draw_tris.len() * 3);
+            mesh.indices.reserve(draw_tris.len() * 3);
             for &(_, ti, ndotl) in &draw_tris {
                 let [ia, ib, ic] = geo.triangles[ti];
                 let p0 = Pos2::new(center.x + rotated[ia as usize].x * scale, center.y - rotated[ia as usize].y * scale);
@@ -1015,11 +1018,15 @@ pub fn draw_wireframe_viewport(
                         fill_alpha,
                     )
                 };
-                painter.add(egui::Shape::convex_polygon(
-                    vec![p0, p1, p2],
-                    tint,
-                    Stroke::NONE,
-                ));
+                // Raw egui::Mesh triangles avoid epaint convex_polygon AA feathering spikes on sharp nose cones!
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(p0, tint);
+                mesh.colored_vertex(p1, tint);
+                mesh.colored_vertex(p2, tint);
+                mesh.add_triangle(base, base + 1, base + 2);
+            }
+            if !mesh.indices.is_empty() {
+                painter.add(egui::Shape::mesh(mesh));
             }
 
             // Compute exact face-adjacency silhouette vs visible vs hidden flags per technical edge

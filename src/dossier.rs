@@ -913,10 +913,12 @@ fn draw_flightaware_card(
                 );
             }
 
-            // Full ADS-B Telemetry Grid
+            // Full ADS-B Telemetry Grid (full-width columns to prevent awkward value wraps)
+            let col_w = ((ui.available_width() - 48.0) / 4.0).max(120.0);
             Grid::new("flightaware_adsb_grid")
                 .num_columns(4)
-                .spacing(Vec2::new(14.0, 4.0))
+                .min_col_width(col_w)
+                .spacing(Vec2::new(14.0, 5.0))
                 .striped(true)
                 .show(ui, |ui| {
                     let hdg_txt = ac.true_heading_deg.map(|h| format!("{h:03.0}°")).unwrap_or_else(|| "--".into());
