@@ -15,6 +15,8 @@
 //! - Optional Cloudflare Radar (live Internet outage annotations)
 //! - Optional FRED (live Brent/WTI oil & 10Y Treasury yields)
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde_json::Value;
 
@@ -133,6 +135,20 @@ pub struct PowerPlant {
     pub cooling_body: String,
     /// Optional live regional grid renewable share (%) enriched from Energy-Charts (Europe)
     pub live_renewable_pct: Option<f32>,
+    /// Live national/unit generation output in MW when available
+    pub live_output_mw: Option<f32>,
+    /// Live unit power level (%) (e.g., US NRC 0–100% daily reactor status)
+    pub live_power_pct: Option<f32>,
+    /// Live regional grid carbon intensity (gCO2/kWh) (e.g., UK NESO / EU)
+    pub live_grid_carbon_gco2: Option<f32>,
+    /// Live site 100m hub-height wind speed (m/s) (e.g., Open-Meteo for wind farms)
+    pub live_site_wind_mps: Option<f32>,
+    /// Live site shortwave solar irradiance (W/m²) (e.g., Open-Meteo for solar parks)
+    pub live_site_irradiance_wm2: Option<f32>,
+    /// Attribution tag for the live telemetry source (e.g. `"US NRC"`, `"Energy-Charts"`, `"UK Elexon"`)
+    pub live_source_tag: Option<String>,
+    /// Cached Wikimedia REST facility summary extract for dossier display
+    pub wiki_summary: Option<String>,
 }
 
 /// Authoritative global catalog of major active IAEA PRIS nuclear power plants (75 flagship stations
@@ -327,6 +343,13 @@ pub fn load_global_power_plants() -> Vec<PowerPlant> {
             commissioned_year: year,
             cooling_body: body.to_string(),
             live_renewable_pct: None,
+            live_output_mw: None,
+            live_power_pct: None,
+            live_grid_carbon_gco2: None,
+            live_site_wind_mps: None,
+            live_site_irradiance_wm2: None,
+            live_source_tag: None,
+            wiki_summary: None,
         });
     }
 
@@ -403,6 +426,13 @@ pub fn load_global_power_plants() -> Vec<PowerPlant> {
             commissioned_year: year,
             cooling_body: body.to_string(),
             live_renewable_pct: None,
+            live_output_mw: None,
+            live_power_pct: None,
+            live_grid_carbon_gco2: None,
+            live_site_wind_mps: None,
+            live_site_irradiance_wm2: None,
+            live_source_tag: None,
+            wiki_summary: None,
         });
     }
 
@@ -430,6 +460,745 @@ pub fn parse_energy_charts_signal(json: &str) -> Option<(f32, i32)> {
         }
     }
     None
+}
+
+/// Snapshot of live regional/national electricity generation mix across major continents.
+#[derive(Debug, Clone, Default)]
+pub struct CountryPowerMix {
+    pub source: String,
+    pub timestamp: String,
+    pub nuclear_mw: Option<f32>,
+    pub hydro_mw: Option<f32>,
+    pub wind_mw: Option<f32>,
+    pub solar_mw: Option<f32>,
+    pub total_mw: Option<f32>,
+    pub renewable_pct: Option<f32>,
+    pub carbon_gco2_kwh: Option<f32>,
+}
+
+pub fn us_nrc_reactor_status_url() -> &'static str {
+    "https://www.nrc.gov/reading-rm/doc-collections/event-status/reactor-status/PowerReactorStatusForLast365Days.txt"
+}
+
+pub fn energy_charts_public_power_url(country_code: &str) -> String {
+    format!("https://api.energy-charts.info/public_power?country={country_code}")
+}
+
+pub fn ieso_fuel_hourly_xml_url() -> &'static str {
+    "https://reports-public.ieso.ca/public/GenOutputbyFuelHourly/PUB_GenOutputbyFuelHourly.xml"
+}
+
+pub fn uk_elexon_outturn_url() -> &'static str {
+    "https://data.elexon.co.uk/bmrs/api/v1/generation/outturn/summary"
+}
+
+pub fn uk_carbon_intensity_url() -> &'static str {
+    "https://api.carbonintensity.org.uk/intensity"
+}
+
+pub fn uk_carbon_generation_url() -> &'static str {
+    "https://api.carbonintensity.org.uk/generation"
+}
+
+pub fn opennem_au_summary_url() -> &'static str {
+    "https://api.opennem.org.au/stats/power/NEM/7d"
+}
+
+pub fn wikimedia_summary_url(title: &str) -> String {
+    let encoded: String = title
+        .trim()
+        .replace(' ', "_")
+        .bytes()
+        .flat_map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                vec![b as char]
+            }
+            other => format!("%{other:02X}").chars().collect(),
+        })
+        .collect();
+    format!("https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}")
+}
+
+fn parse_nrc_report_date(raw: &str) -> Option<(i32, u32, u32)> {
+    let date_tok = raw.split_whitespace().next()?;
+    if date_tok.contains('/') {
+        let mut parts = date_tok.split('/');
+        let m: u32 = parts.next()?.parse().ok()?;
+        let d: u32 = parts.next()?.parse().ok()?;
+        let y: i32 = parts.next()?.parse().ok()?;
+        if (1..=12).contains(&m) && (1..=31).contains(&d) && y >= 1990 {
+            return Some((y, m, d));
+        }
+    } else if date_tok.contains('-') {
+        let mut parts = date_tok.split('-');
+        let y: i32 = parts.next()?.parse().ok()?;
+        let m: u32 = parts.next()?.parse().ok()?;
+        let d: u32 = parts.next()?.parse().ok()?;
+        if (1..=12).contains(&m) && (1..=31).contains(&d) && y >= 1990 {
+            return Some((y, m, d));
+        }
+    }
+    None
+}
+
+/// Parse US NRC pipe-delimited `PowerReactorStatusForLast365Days.txt`, keeping only the
+/// latest report date and returning `unit_name -> power_pct` (`0.0..=100.0`).
+pub fn parse_us_nrc_reactor_status(txt: &str) -> HashMap<String, f32> {
+    let mut latest_date: Option<(i32, u32, u32)> = None;
+    let mut rows: Vec<((i32, u32, u32), &str, f32)> = Vec::new();
+
+    for line in txt.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut cols = trimmed.split('|');
+        let Some(date_col) = cols.next() else { continue };
+        let Some(unit_col) = cols.next() else { continue };
+        let Some(power_col) = cols.next() else { continue };
+        let Some(date_key) = parse_nrc_report_date(date_col.trim()) else {
+            continue; // skips header row
+        };
+        let unit = unit_col.trim();
+        if unit.is_empty() {
+            continue;
+        }
+        let Ok(pwr) = power_col.trim().parse::<f32>() else {
+            continue;
+        };
+        if !pwr.is_finite() {
+            continue;
+        }
+        let pct = pwr.clamp(0.0, 100.0);
+        if latest_date.is_none_or(|d| date_key > d) {
+            latest_date = Some(date_key);
+        }
+        rows.push((date_key, unit, pct));
+    }
+
+    let Some(max_date) = latest_date else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (date_key, unit, pct) in rows {
+        if date_key == max_date {
+            out.insert(unit.to_string(), pct);
+        }
+    }
+    out
+}
+
+fn normalize_us_plant_key(name: &str) -> String {
+    let mut s = name.trim().to_ascii_lowercase();
+    for suffix in [
+        " generating station",
+        " nuclear station",
+        " nuclear plant",
+        " power plant",
+        " project",
+        " nuclear",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+        }
+    }
+    s
+}
+
+fn normalize_us_nrc_unit_base(unit: &str) -> String {
+    let mut s = unit.trim().to_ascii_lowercase();
+    while let Some(c) = s.chars().last() {
+        if c.is_ascii_digit() || c.is_whitespace() || c == '-' {
+            s.pop();
+        } else {
+            break;
+        }
+    }
+    if let Some(stripped) = s.strip_suffix(" unit") {
+        s = stripped.trim().to_string();
+    }
+    normalize_us_plant_key(&s)
+}
+
+/// Match US NRC unit power percentages onto catalog US nuclear stations and populate
+/// `live_power_pct`, `live_output_mw` (capacity-scaled estimate), and `live_source_tag`.
+/// Returns the number of plants updated.
+pub fn apply_us_nrc_status(plants: &mut [PowerPlant], status: &HashMap<String, f32>) -> usize {
+    if status.is_empty() {
+        return 0;
+    }
+    let mut agg: HashMap<String, (f32, u32)> = HashMap::new();
+    for (unit_name, &pct) in status {
+        if !pct.is_finite() {
+            continue;
+        }
+        let base = normalize_us_nrc_unit_base(unit_name);
+        if base.is_empty() {
+            continue;
+        }
+        let entry = agg.entry(base).or_insert((0.0, 0));
+        entry.0 += pct.clamp(0.0, 100.0);
+        entry.1 += 1;
+    }
+
+    let mut updated = 0usize;
+    for p in plants.iter_mut() {
+        if p.kind != PowerPlantKind::Nuclear || !p.country.eq_ignore_ascii_case("USA") {
+            continue;
+        }
+        let key = normalize_us_plant_key(&p.name);
+        if let Some(&(sum, count)) = agg.get(&key) {
+            if count > 0 {
+                let avg_pct = (sum / count as f32).clamp(0.0, 100.0);
+                p.live_power_pct = Some(avg_pct);
+                p.live_output_mw = Some(p.capacity_mw as f32 * (avg_pct / 100.0));
+                p.live_source_tag = Some("US NRC".to_string());
+                updated += 1;
+            }
+        }
+    }
+    updated
+}
+
+fn latest_non_null_f32(arr: &[Value]) -> Option<f32> {
+    for v in arr.iter().rev() {
+        if let Some(x) = v.as_f64() {
+            if x.is_finite() {
+                return Some(x as f32);
+            }
+        }
+    }
+    None
+}
+
+/// Parse Fraunhofer Energy-Charts `/public_power?country={cc}` JSON into a `CountryPowerMix`.
+pub fn parse_energy_charts_public_power(json: &str) -> Option<CountryPowerMix> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let prod = root.get("production_types")?.as_array()?;
+
+    let mut nuclear_mw = 0.0_f32;
+    let mut has_nuclear = false;
+    let mut hydro_mw = 0.0_f32;
+    let mut has_hydro = false;
+    let mut wind_mw = 0.0_f32;
+    let mut has_wind = false;
+    let mut solar_mw = 0.0_f32;
+    let mut has_solar = false;
+    let mut renewable_mw = 0.0_f32;
+    let mut total_mw = 0.0_f32;
+    let mut explicit_ren_pct: Option<f32> = None;
+    let mut any_gen = false;
+
+    for series in prod {
+        let Some(name) = series.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(data) = series.get("data").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let Some(val) = latest_non_null_f32(data) else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+
+        if lower.contains("renewable share") {
+            if (0.0..=100.0).contains(&val) {
+                explicit_ren_pct = Some(val);
+            }
+            continue;
+        }
+        if lower.contains("load")
+            || lower.contains("consumption")
+            || lower.contains("trading")
+            || lower.contains("residual")
+            || lower.contains("share")
+            || lower.contains("deprecated")
+        {
+            continue;
+        }
+
+        let mw = val.max(0.0);
+        any_gen = true;
+        total_mw += mw;
+
+        if lower.contains("nuclear") {
+            nuclear_mw += mw;
+            has_nuclear = true;
+        } else if lower.contains("hydro") {
+            hydro_mw += mw;
+            renewable_mw += mw;
+            has_hydro = true;
+        } else if lower.contains("wind") {
+            wind_mw += mw;
+            renewable_mw += mw;
+            has_wind = true;
+        } else if lower.contains("solar") {
+            solar_mw += mw;
+            renewable_mw += mw;
+            has_solar = true;
+        } else if lower.contains("biomass")
+            || lower.contains("geothermal")
+            || lower.contains("other renewable")
+            || lower.contains("waste")
+        {
+            renewable_mw += mw;
+        }
+    }
+
+    if !any_gen {
+        return None;
+    }
+
+    let timestamp = root
+        .get("unix_seconds")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.iter().rev().find_map(|x| x.as_i64()))
+        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+        .map(|dt| dt.format("%Y-%m-%d %H:%MZ").to_string())
+        .unwrap_or_default();
+
+    let renewable_pct = explicit_ren_pct.or_else(|| {
+        if total_mw > 0.0 {
+            Some(((renewable_mw / total_mw) * 100.0).clamp(0.0, 100.0))
+        } else {
+            None
+        }
+    });
+
+    Some(CountryPowerMix {
+        source: "Energy-Charts".to_string(),
+        timestamp,
+        nuclear_mw: has_nuclear.then_some(nuclear_mw),
+        hydro_mw: has_hydro.then_some(hydro_mw),
+        wind_mw: has_wind.then_some(wind_mw),
+        solar_mw: has_solar.then_some(solar_mw),
+        total_mw: Some(total_mw),
+        renewable_pct,
+        carbon_gco2_kwh: None,
+    })
+}
+
+fn xml_all_tag_inners<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < xml.len() {
+        let Some(rel_start) = xml[cursor..].find(&open_prefix) else {
+            break;
+        };
+        let start = cursor + rel_start;
+        let after_name = start + open_prefix.len();
+        let Some(next_ch) = xml[after_name..].chars().next() else {
+            break;
+        };
+        if next_ch != '>' && next_ch != '/' && !next_ch.is_whitespace() {
+            cursor = after_name;
+            continue;
+        }
+        let Some(rel_gt) = xml[after_name..].find('>') else {
+            break;
+        };
+        let gt_pos = after_name + rel_gt;
+        if xml[after_name..gt_pos].trim_end().ends_with('/') {
+            // Self-closing tag such as `<Output/>`
+            cursor = gt_pos + 1;
+            continue;
+        }
+        let content_start = gt_pos + 1;
+        let Some(rel_close) = xml[content_start..].find(&close_tag) else {
+            break;
+        };
+        let content_end = content_start + rel_close;
+        out.push(&xml[content_start..content_end]);
+        cursor = content_end + close_tag.len();
+    }
+    out
+}
+
+fn xml_tag_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    xml_all_tag_inners(xml, tag).into_iter().next()
+}
+
+/// Parse Ontario IESO `PUB_GenOutputbyFuelHourly.xml` using zero external XML dependencies.
+/// Extracts the latest hourly nuclear/hydro/wind/solar/total generation MW for Bruce & Darlington.
+pub fn parse_ieso_fuel_hourly_xml(xml: &str) -> Option<CountryPowerMix> {
+    let daily_blocks = xml_all_tag_inners(xml, "DailyData");
+    let mut best: Option<((String, u32), CountryPowerMix)> = None;
+
+    let mut process_hourly = |day: &str, hourly: &str| {
+        let hour: u32 = xml_tag_inner(hourly, "Hour")
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let mut nuclear_mw = 0.0_f32;
+        let mut has_nuclear = false;
+        let mut hydro_mw = 0.0_f32;
+        let mut has_hydro = false;
+        let mut wind_mw = 0.0_f32;
+        let mut has_wind = false;
+        let mut solar_mw = 0.0_f32;
+        let mut has_solar = false;
+        let mut renewable_mw = 0.0_f32;
+        let mut total_mw = 0.0_f32;
+        let mut any_fuel = false;
+
+        for ft in xml_all_tag_inners(hourly, "FuelTotal") {
+            let Some(fuel_raw) = xml_tag_inner(ft, "Fuel") else {
+                continue;
+            };
+            let Some(out_raw) = xml_tag_inner(ft, "Output") else {
+                continue;
+            };
+            let Ok(mw_raw) = out_raw.trim().parse::<f32>() else {
+                continue;
+            };
+            if !mw_raw.is_finite() {
+                continue;
+            }
+            let mw = mw_raw.max(0.0);
+            any_fuel = true;
+            total_mw += mw;
+
+            match fuel_raw.trim().to_ascii_uppercase().as_str() {
+                "NUCLEAR" => {
+                    nuclear_mw += mw;
+                    has_nuclear = true;
+                }
+                "HYDRO" => {
+                    hydro_mw += mw;
+                    renewable_mw += mw;
+                    has_hydro = true;
+                }
+                "WIND" => {
+                    wind_mw += mw;
+                    renewable_mw += mw;
+                    has_wind = true;
+                }
+                "SOLAR" => {
+                    solar_mw += mw;
+                    renewable_mw += mw;
+                    has_solar = true;
+                }
+                "BIOFUEL" | "BIOMASS" => {
+                    renewable_mw += mw;
+                }
+                _ => {}
+            }
+        }
+
+        if !any_fuel {
+            return;
+        }
+        let sort_key = (day.trim().to_string(), hour);
+        let should_replace = match &best {
+            None => true,
+            Some((cur_key, _)) => sort_key >= *cur_key,
+        };
+        if should_replace {
+            let timestamp = if !day.trim().is_empty() {
+                format!("{} H{hour:02}", day.trim())
+            } else {
+                format!("H{hour:02}")
+            };
+            let renewable_pct = (total_mw > 0.0)
+                .then(|| ((renewable_mw / total_mw) * 100.0).clamp(0.0, 100.0));
+            best = Some((
+                sort_key,
+                CountryPowerMix {
+                    source: "Canada IESO".to_string(),
+                    timestamp,
+                    nuclear_mw: has_nuclear.then_some(nuclear_mw),
+                    hydro_mw: has_hydro.then_some(hydro_mw),
+                    wind_mw: has_wind.then_some(wind_mw),
+                    solar_mw: has_solar.then_some(solar_mw),
+                    total_mw: Some(total_mw),
+                    renewable_pct,
+                    carbon_gco2_kwh: None,
+                },
+            ));
+        }
+    };
+
+    if daily_blocks.is_empty() {
+        let day = xml_tag_inner(xml, "DeliveryDate").unwrap_or("");
+        for hourly in xml_all_tag_inners(xml, "HourlyData") {
+            process_hourly(day, hourly);
+        }
+    } else {
+        for daily in daily_blocks {
+            let day = xml_tag_inner(daily, "Day")
+                .or_else(|| xml_tag_inner(xml, "DeliveryDate"))
+                .unwrap_or("");
+            for hourly in xml_all_tag_inners(daily, "HourlyData") {
+                process_hourly(day, hourly);
+            }
+        }
+    }
+
+    best.map(|(_, mix)| mix)
+}
+
+/// Parse UK Elexon BMRS `/generation/outturn/summary` JSON into a `CountryPowerMix`.
+pub fn parse_uk_elexon_outturn(json: &str) -> Option<CountryPowerMix> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let periods = if let Some(arr) = root.as_array() {
+        arr.as_slice()
+    } else if let Some(arr) = root.get("data").and_then(|v| v.as_array()) {
+        arr.as_slice()
+    } else {
+        return None;
+    };
+
+    let latest = periods
+        .iter()
+        .filter(|p| p.get("data").and_then(|v| v.as_array()).is_some())
+        .max_by(|a, b| {
+            let ta = a.get("startTime").and_then(|v| v.as_str()).unwrap_or("");
+            let tb = b.get("startTime").and_then(|v| v.as_str()).unwrap_or("");
+            ta.cmp(tb)
+        })?;
+
+    let rows = latest.get("data")?.as_array()?;
+    let mut nuclear_mw = 0.0_f32;
+    let mut has_nuclear = false;
+    let mut hydro_mw = 0.0_f32;
+    let mut has_hydro = false;
+    let mut wind_mw = 0.0_f32;
+    let mut has_wind = false;
+    let mut solar_mw = 0.0_f32;
+    let mut has_solar = false;
+    let mut renewable_mw = 0.0_f32;
+    let mut total_mw = 0.0_f32;
+    let mut any_fuel = false;
+
+    for row in rows {
+        let Some(fuel) = row.get("fuelType").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(gen_raw) = row.get("generation").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if !gen_raw.is_finite() {
+            continue;
+        }
+        let upper = fuel.trim().to_ascii_uppercase();
+        // Exclude cross-border interconnectors (`INT*`) from domestic generation mix
+        if upper.starts_with("INT") {
+            continue;
+        }
+        let mw = (gen_raw as f32).max(0.0);
+        any_fuel = true;
+        total_mw += mw;
+
+        match upper.as_str() {
+            "NUCLEAR" => {
+                nuclear_mw += mw;
+                has_nuclear = true;
+            }
+            "WIND" => {
+                wind_mw += mw;
+                renewable_mw += mw;
+                has_wind = true;
+            }
+            "SOLAR" => {
+                solar_mw += mw;
+                renewable_mw += mw;
+                has_solar = true;
+            }
+            "NPSHYD" | "HYDRO" | "PS" => {
+                hydro_mw += mw;
+                if upper != "PS" {
+                    renewable_mw += mw;
+                }
+                has_hydro = true;
+            }
+            "BIOMASS" => {
+                renewable_mw += mw;
+            }
+            _ => {}
+        }
+    }
+
+    if !any_fuel {
+        return None;
+    }
+
+    let timestamp = latest
+        .get("startTime")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let renewable_pct =
+        (total_mw > 0.0).then(|| ((renewable_mw / total_mw) * 100.0).clamp(0.0, 100.0));
+
+    Some(CountryPowerMix {
+        source: "UK Elexon".to_string(),
+        timestamp,
+        nuclear_mw: has_nuclear.then_some(nuclear_mw),
+        hydro_mw: has_hydro.then_some(hydro_mw),
+        wind_mw: has_wind.then_some(wind_mw),
+        solar_mw: has_solar.then_some(solar_mw),
+        total_mw: Some(total_mw),
+        renewable_pct,
+        carbon_gco2_kwh: None,
+    })
+}
+
+/// Parse UK Carbon Intensity API JSON (`/generation`, `/intensity`, or combined object).
+/// Returns `(nuclear_pct, carbon_gco2_kwh)`.
+pub fn parse_uk_carbon_intensity(json: &str) -> Option<(f32, f32)> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let data = root.get("data")?;
+
+    let obj = if let Some(arr) = data.as_array() {
+        arr.first()?
+    } else if data.is_object() {
+        data
+    } else {
+        return None;
+    };
+
+    let carbon = obj
+        .get("intensity")
+        .and_then(|i| i.get("actual").or_else(|| i.get("forecast")))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32);
+
+    let nuclear_pct = obj.get("generationmix").and_then(|v| v.as_array()).and_then(|mix| {
+        mix.iter().find_map(|entry| {
+            let fuel = entry.get("fuel").and_then(|v| v.as_str())?;
+            if fuel.eq_ignore_ascii_case("nuclear") {
+                entry
+                    .get("perc")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32)
+            } else {
+                None
+            }
+        })
+    });
+
+    if nuclear_pct.is_none() && carbon.is_none() {
+        return None;
+    }
+    Some((nuclear_pct.unwrap_or(0.0), carbon.unwrap_or(0.0)))
+}
+
+/// Parse Australia / Oceania OpenNEM power summary JSON into a `CountryPowerMix`.
+pub fn parse_opennem_summary(json: &str) -> Option<CountryPowerMix> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let series_list = root.get("data")?.as_array()?;
+
+    let mut nuclear_mw = 0.0_f32;
+    let mut has_nuclear = false;
+    let mut hydro_mw = 0.0_f32;
+    let mut has_hydro = false;
+    let mut wind_mw = 0.0_f32;
+    let mut has_wind = false;
+    let mut solar_mw = 0.0_f32;
+    let mut has_solar = false;
+    let mut renewable_mw = 0.0_f32;
+    let mut total_mw = 0.0_f32;
+    let mut timestamp = String::new();
+    let mut any_gen = false;
+
+    for series in series_list {
+        let fuel = series
+            .get("fuel_tech")
+            .or_else(|| series.get("code"))
+            .or_else(|| series.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if fuel.is_empty()
+            || fuel.contains("exports")
+            || fuel.contains("demand")
+            || fuel.contains("price")
+            || fuel.contains("pumps")
+            || fuel.contains("charging")
+        {
+            continue;
+        }
+        let history = series.get("history");
+        let data = history
+            .and_then(|h| h.get("data"))
+            .or_else(|| series.get("data"))
+            .and_then(|v| v.as_array());
+        let Some(arr) = data else { continue };
+        let Some(val) = latest_non_null_f32(arr) else { continue };
+
+        if timestamp.is_empty() {
+            if let Some(last_ts) = history.and_then(|h| h.get("last")).and_then(|v| v.as_str()) {
+                timestamp = last_ts.to_string();
+            }
+        }
+
+        let mw = val.max(0.0);
+        any_gen = true;
+        total_mw += mw;
+
+        if fuel.contains("nuclear") {
+            nuclear_mw += mw;
+            has_nuclear = true;
+        } else if fuel.contains("hydro") {
+            hydro_mw += mw;
+            renewable_mw += mw;
+            has_hydro = true;
+        } else if fuel.contains("wind") {
+            wind_mw += mw;
+            renewable_mw += mw;
+            has_wind = true;
+        } else if fuel.contains("solar") {
+            solar_mw += mw;
+            renewable_mw += mw;
+            has_solar = true;
+        } else if fuel.contains("bioenergy") || fuel.contains("biomass") {
+            renewable_mw += mw;
+        }
+    }
+
+    if !any_gen {
+        return None;
+    }
+
+    let renewable_pct =
+        (total_mw > 0.0).then(|| ((renewable_mw / total_mw) * 100.0).clamp(0.0, 100.0));
+
+    Some(CountryPowerMix {
+        source: "Australia OpenNEM".to_string(),
+        timestamp,
+        nuclear_mw: has_nuclear.then_some(nuclear_mw),
+        hydro_mw: has_hydro.then_some(hydro_mw),
+        wind_mw: has_wind.then_some(wind_mw),
+        solar_mw: has_solar.then_some(solar_mw),
+        total_mw: Some(total_mw),
+        renewable_pct,
+        carbon_gco2_kwh: None,
+    })
+}
+
+/// Parse Wikimedia REST `/api/rest_v1/page/summary/{title}` JSON.
+/// Returns `(extract, thumbnail_url)`.
+pub fn parse_wikimedia_summary(json: &str) -> Option<(String, Option<String>)> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let extract = root
+        .get("extract")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let thumbnail = root
+        .get("thumbnail")
+        .and_then(|t| t.get("source"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((extract, thumbnail))
 }
 
 // ============================================================================
@@ -1014,5 +1783,165 @@ mod tests {
         );
         assert_eq!(neos.len(), 1);
         assert!(neos[0].hazardous);
+    }
+
+    #[test]
+    fn parses_us_nrc_and_applies_to_all_catalog_us_nuclear_plants() {
+        let txt = "\
+ReportDt|Unit|Power
+9/30/2026 12:00:00 AM|Palo Verde 1|50
+12/19/2026 12:00:00 AM|Palo Verde 1|100
+12/19/2026 12:00:00 AM|Palo Verde 2|100
+12/19/2026 12:00:00 AM|Palo Verde 3|70
+12/19/2026 12:00:00 AM|Vogtle 1|100
+12/19/2026 12:00:00 AM|Browns Ferry 1|98
+12/19/2026 12:00:00 AM|South Texas 1|100
+12/19/2026 12:00:00 AM|Oconee 1|100
+12/19/2026 12:00:00 AM|Braidwood 1|100
+12/19/2026 12:00:00 AM|Diablo Canyon 1|99
+12/19/2026 12:00:00 AM|Calvert Cliffs 1|100
+12/19/2026 12:00:00 AM|Peach Bottom 2|100
+12/19/2026 12:00:00 AM|Seabrook 1|100
+12/19/2026 12:00:00 AM|Byron 1|95
+";
+        let status = parse_us_nrc_reactor_status(txt);
+        // Must pick latest chronological date (12/19/2026), not lexicographic "9/30/2026"
+        assert_eq!(status.get("Palo Verde 1"), Some(&100.0));
+        assert_eq!(status.get("Palo Verde 3"), Some(&70.0));
+        assert_eq!(status.len(), 13);
+
+        let mut plants = load_global_power_plants();
+        let updated = apply_us_nrc_status(&mut plants, &status);
+        assert_eq!(updated, 11);
+
+        let pv = plants.iter().find(|p| p.site_slug == "npp_us_palo_verde").unwrap();
+        assert!((pv.live_power_pct.unwrap() - 90.0).abs() < 0.01);
+        assert!((pv.live_output_mw.unwrap() - (3937.0 * 0.9)).abs() < 1.0);
+        assert_eq!(pv.live_source_tag.as_deref(), Some("US NRC"));
+
+        for slug in [
+            "npp_us_palo_verde",
+            "npp_us_vogtle",
+            "npp_us_browns_ferry",
+            "npp_us_south_texas",
+            "npp_us_oconee",
+            "npp_us_braidwood",
+            "npp_us_diablo_canyon",
+            "npp_us_calvert_cliffs",
+            "npp_us_peach_bottom",
+            "npp_us_seabrook",
+            "npp_us_byron",
+        ] {
+            let p = plants.iter().find(|p| p.site_slug == slug).unwrap();
+            assert!(p.live_power_pct.is_some(), "expected NRC match for {slug}");
+        }
+    }
+
+    #[test]
+    fn parses_energy_charts_ieso_uk_opennem_and_wikimedia() {
+        // 1. Europe: Fraunhofer Energy-Charts /public_power
+        let ec_json = r#"{
+            "unix_seconds": [1766160000, 1766160900],
+            "production_types": [
+                {"name": "Nuclear", "data": [32000.0, 32500.0]},
+                {"name": "Hydro Run-of-River", "data": [3000.0, 3100.0]},
+                {"name": "Wind onshore", "data": [4000.0, 4400.0]},
+                {"name": "Wind offshore", "data": [1000.0, 1200.0]},
+                {"name": "Solar", "data": [800.0, null]},
+                {"name": "Fossil gas", "data": [8000.0, 8000.0]},
+                {"name": "Load", "data": [50000.0, 51000.0]},
+                {"name": "Cross border electricity trading", "data": [-2000.0, -1500.0]}
+            ]
+        }"#;
+        let ec = parse_energy_charts_public_power(ec_json).unwrap();
+        assert_eq!(ec.source, "Energy-Charts");
+        assert_eq!(ec.nuclear_mw, Some(32500.0));
+        assert_eq!(ec.hydro_mw, Some(3100.0));
+        assert_eq!(ec.wind_mw, Some(5600.0));
+        assert_eq!(ec.solar_mw, Some(800.0));
+        assert_eq!(ec.total_mw, Some(50000.0));
+        assert!((ec.renewable_pct.unwrap() - 19.0).abs() < 0.01);
+
+        // 2. Canada (Ontario): IESO Hourly Fuel XML
+        let ieso_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <Document><DocBody><DeliveryDate>2026-12-19</DeliveryDate>
+          <DailyData><Day>2026-12-19</Day>
+            <HourlyData><Hour>16</Hour>
+              <FuelTotal><Fuel>NUCLEAR</Fuel><EnergyValue><OutputQuality>0</OutputQuality><Output>9100</Output></EnergyValue></FuelTotal>
+              <FuelTotal><Fuel>HYDRO</Fuel><EnergyValue><Output/></EnergyValue></FuelTotal>
+            </HourlyData>
+            <HourlyData><Hour>17</Hour>
+              <FuelTotal><Fuel>NUCLEAR</Fuel><EnergyValue><OutputQuality>0</OutputQuality><Output>9500</Output></EnergyValue></FuelTotal>
+              <FuelTotal><Fuel>HYDRO</Fuel><EnergyValue><OutputQuality>0</OutputQuality><Output>4000</Output></EnergyValue></FuelTotal>
+              <FuelTotal><Fuel>WIND</Fuel><EnergyValue><OutputQuality>0</OutputQuality><Output>2500</Output></EnergyValue></FuelTotal>
+              <FuelTotal><Fuel>SOLAR</Fuel><EnergyValue><OutputQuality>0</OutputQuality><Output>200</Output></EnergyValue></FuelTotal>
+              <FuelTotal><Fuel>GAS</Fuel><EnergyValue><OutputQuality>0</OutputQuality><Output>3800</Output></EnergyValue></FuelTotal>
+            </HourlyData>
+          </DailyData>
+        </DocBody></Document>"#;
+        let ieso = parse_ieso_fuel_hourly_xml(ieso_xml).unwrap();
+        assert_eq!(ieso.source, "Canada IESO");
+        assert_eq!(ieso.timestamp, "2026-12-19 H17");
+        assert_eq!(ieso.nuclear_mw, Some(9500.0));
+        assert_eq!(ieso.hydro_mw, Some(4000.0));
+        assert_eq!(ieso.wind_mw, Some(2500.0));
+        assert_eq!(ieso.solar_mw, Some(200.0));
+        assert_eq!(ieso.total_mw, Some(20000.0));
+        assert!((ieso.renewable_pct.unwrap() - 33.5).abs() < 0.01);
+
+        // 3. United Kingdom: Elexon BMRS Outturn + Carbon Intensity API
+        let elexon_json = r#"[
+            {"startTime":"2026-12-19T16:00:00Z","data":[{"fuelType":"NUCLEAR","generation":4700}]},
+            {"startTime":"2026-12-19T16:30:00Z","data":[
+                {"fuelType":"NUCLEAR","generation":5000},
+                {"fuelType":"WIND","generation":12000},
+                {"fuelType":"NPSHYD","generation":800},
+                {"fuelType":"SOLAR","generation":200},
+                {"fuelType":"CCGT","generation":7000},
+                {"fuelType":"INTFR","generation":1500}
+            ]}
+        ]"#;
+        let uk = parse_uk_elexon_outturn(elexon_json).unwrap();
+        assert_eq!(uk.source, "UK Elexon");
+        assert_eq!(uk.nuclear_mw, Some(5000.0));
+        assert_eq!(uk.wind_mw, Some(12000.0));
+        assert_eq!(uk.hydro_mw, Some(800.0));
+        assert_eq!(uk.solar_mw, Some(200.0));
+        assert_eq!(uk.total_mw, Some(25000.0));
+        assert!((uk.renewable_pct.unwrap() - 52.0).abs() < 0.01);
+
+        let ci_gen = r#"{"data":{"from":"2026-12-19T16:30Z","intensity":{"actual":134,"forecast":140},"generationmix":[{"fuel":"nuclear","perc":16.2},{"fuel":"wind","perc":41.0}]}}"#;
+        let (nuc_pct, gco2) = parse_uk_carbon_intensity(ci_gen).unwrap();
+        assert!((nuc_pct - 16.2).abs() < 0.01);
+        assert!((gco2 - 134.0).abs() < 0.01);
+
+        let ci_only = r#"{"data":[{"from":"2026-12-19T16:30Z","intensity":{"forecast":142,"actual":138}}]}"#;
+        let (nuc0, gco2_only) = parse_uk_carbon_intensity(ci_only).unwrap();
+        assert_eq!(nuc0, 0.0);
+        assert!((gco2_only - 138.0).abs() < 0.01);
+
+        // 4. Australia / Oceania: OpenNEM Summary
+        let nem_json = r#"{"data":[
+            {"fuel_tech":"hydro","history":{"last":"2026-12-19T17:00:00+10:00","data":[1400.0,1500.0]}},
+            {"fuel_tech":"wind","history":{"data":[4500.0,4500.0]}},
+            {"fuel_tech":"solar_utility","history":{"data":[2500.0,2500.0]}},
+            {"fuel_tech":"solar_rooftop","history":{"data":[1500.0,1500.0]}},
+            {"fuel_tech":"coal_black","history":{"data":[10000.0,10000.0]}},
+            {"fuel_tech":"exports","history":{"data":[-500.0,-600.0]}}
+        ]}"#;
+        let nem = parse_opennem_summary(nem_json).unwrap();
+        assert_eq!(nem.source, "Australia OpenNEM");
+        assert_eq!(nem.hydro_mw, Some(1500.0));
+        assert_eq!(nem.wind_mw, Some(4500.0));
+        assert_eq!(nem.solar_mw, Some(4000.0));
+        assert_eq!(nem.total_mw, Some(20000.0));
+        assert!((nem.renewable_pct.unwrap() - 50.0).abs() < 0.01);
+
+        // 5. Global Wikimedia REST Summary
+        let wiki_json = r#"{"title":"Gravelines Nuclear Power Station","extract":"Gravelines is a nuclear power station in northern France.","thumbnail":{"source":"https://upload.wikimedia.org/thumb.jpg","width":320}}"#;
+        let (extract, thumb) = parse_wikimedia_summary(wiki_json).unwrap();
+        assert!(extract.contains("northern France"));
+        assert_eq!(thumb.as_deref(), Some("https://upload.wikimedia.org/thumb.jpg"));
+        assert!(parse_wikimedia_summary(r#"{"title":"Missing","extract":""}"#).is_none());
     }
 }
