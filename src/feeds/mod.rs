@@ -10,6 +10,8 @@
 
 pub mod aircraft;
 pub mod events;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gfs_grib;
 pub mod global_intel;
 pub mod health;
 pub mod news;
@@ -388,11 +390,29 @@ impl TelemetryState {
 
         #[cfg(not(target_arch = "wasm32"))]
         let (init_global_wx, init_global_wx_meta) = {
-            if let Some((wx_b, age)) = crate::config::read_cache_file("open_meteo_global_wx.json", 6 * 3600) {
+            if let Some((gfs_b, age)) =
+                crate::config::read_cache_file("noaa_gfs_global_grid.bin.gz", 6 * 3600)
+            {
+                if let Some(grid) = weather::decode_gfs_grid_wire(&gfs_b, 0) {
+                    let meta = FeedMeta {
+                        status: FeedStatus::Cached,
+                        source: format!("{} ({}m)", grid.source_tag, age / 60),
+                        last_updated: Some(Utc::now() - chrono::Duration::seconds(age as i64)),
+                        last_error: None,
+                    };
+                    (grid, meta)
+                } else {
+                    (GlobalWeatherGrid::empty(), FeedMeta::default())
+                }
+            } else if let Some((wx_b, age)) =
+                crate::config::read_cache_file("open_meteo_global_wx.json", 6 * 3600)
+            {
                 let aq_s = crate::config::read_cache_file("open_meteo_global_aq.json", 6 * 3600)
                     .and_then(|(b, _)| String::from_utf8(b).ok());
                 if let Ok(wx_s) = String::from_utf8(wx_b) {
-                    if let Some(grid) = weather::parse_open_meteo_global_grid(&wx_s, aq_s.as_deref(), 0) {
+                    if let Some(grid) =
+                        weather::parse_open_meteo_global_grid(&wx_s, aq_s.as_deref(), 0)
+                    {
                         let meta = FeedMeta {
                             status: FeedStatus::Cached,
                             source: format!("OPEN-METEO-CACHE ({}m)", age / 60),
@@ -2496,44 +2516,77 @@ async fn native_feed_supervisor(
 
                 // Global Disasters: USGS Volcanoes + NASA EONET + GDACS + NOAA NHC Cyclones + NOAA Tsunamis + Global METARs + FIRMS/ACLED (every 5 min)
                 if cycle % 5 == 0 {
-                    // Global Live Surface Weather Stations (Aviation Weather Center METARs, 5m cadence)
-                    match client
-                        .get(weather::avwx_metar_url(relay.as_deref()))
+                    // Global Live Surface Weather Stations: single-file AWC bulk cache (~5,500+ stations in 280 KB!)
+                    // + keyless Environment Canada SWOB-ML stations, falling back to JSON ID list if needed.
+                    let mut bulk_stations: Vec<WeatherStation> = Vec::new();
+                    let mut bulk_src = "AVWX-BULK";
+                    if let Ok(resp) = client
+                        .get(weather::avwx_metar_cache_url(relay.as_deref()))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(bytes) = resp.bytes().await {
+                                bulk_stations = weather::parse_avwx_metars_csv_gz(&bytes);
+                            }
+                        }
+                    }
+                    if bulk_stations.is_empty() {
+                        bulk_src = "AVWX-METAR";
+                        match client
+                            .get(weather::avwx_metar_url(relay.as_deref()))
+                            .header("Accept", "application/json")
+                            .send()
+                            .await
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                if let Ok(body) = resp.text().await {
+                                    bulk_stations = weather::parse_avwx_metars(&body);
+                                }
+                            }
+                            Ok(resp) => {
+                                if let Ok(mut g) = state.lock() {
+                                    g.weather_stations_meta
+                                        .mark_http_error(resp.status().as_u16(), "AVWX-METAR");
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(mut g) = state.lock() {
+                                    g.weather_stations_meta
+                                        .mark_net_error(format!("AVWX-METAR: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    // Also merge Environment Canada MSC GeoMet SWOB-ML realtime stations (keyless)
+                    if let Ok(resp) = client
+                        .get("https://api.weather.gc.ca/collections/swob-realtime/items?f=json&limit=250")
                         .header("Accept", "application/json")
                         .send()
                         .await
                     {
-                        Ok(resp) if resp.status().is_success() => {
-                            if let Ok(body) = resp.text().await {
-                                let stations = weather::parse_avwx_metars(&body);
-                                if !stations.is_empty() {
-                                    if let Ok(mut g) = state.lock() {
-                                        // Merge global METARs by ICAO ID so zoom-discovered bbox METARs are preserved!
-                                        let mut by_id: HashMap<String, WeatherStation> = g
-                                            .weather_stations
-                                            .drain(..)
-                                            .map(|s| (s.icao_id.clone(), s))
-                                            .collect();
-                                        for s in stations {
-                                            by_id.insert(s.icao_id.clone(), s);
-                                        }
-                                        g.weather_stations = by_id.into_values().collect();
-                                        g.weather_stations_meta.mark_live("AVWX-METAR");
-                                    }
+                        if resp.status().is_success() {
+                            if let Ok(txt) = resp.text().await {
+                                let ca_sts = weather::parse_canada_swob_geojson(&txt);
+                                if !ca_sts.is_empty() {
+                                    bulk_stations.extend(ca_sts);
+                                    bulk_src = "AVWX-BULK+SWOB";
                                 }
                             }
                         }
-                        Ok(resp) => {
-                            if let Ok(mut g) = state.lock() {
-                                g.weather_stations_meta
-                                    .mark_http_error(resp.status().as_u16(), "AVWX-METAR");
+                    }
+                    if !bulk_stations.is_empty() {
+                        if let Ok(mut g) = state.lock() {
+                            let mut by_id: HashMap<String, WeatherStation> = g
+                                .weather_stations
+                                .drain(..)
+                                .map(|s| (s.icao_id.clone(), s))
+                                .collect();
+                            for s in bulk_stations {
+                                by_id.insert(s.icao_id.clone(), s);
                             }
-                        }
-                        Err(e) => {
-                            if let Ok(mut g) = state.lock() {
-                                g.weather_stations_meta
-                                    .mark_net_error(format!("AVWX-METAR: {e}"));
-                            }
+                            g.weather_stations = by_id.into_values().collect();
+                            g.weather_stations_meta.mark_live(bulk_src);
                         }
                     }
 
@@ -2919,108 +2972,171 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 9. Global Atmospheric Grid (24x12 Open-Meteo Forecast + AQI — via `terra-relay` 30m collector when set!)
+    // 9. Global Atmospheric Grid (Primary: NOAA GFS 0.25°->1.0° AWS GRIB2 via relay or direct — 0 Open-Meteo wx quota!
+    //    AQI overlay refreshed every 3h; legacy 24x12 Open-Meteo used ONLY as fallback if AWS GFS fails)
     {
         let client = client.clone();
         let state = state.clone();
         let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         tokio::spawn(async move {
-            let mut first_pass = true;
+            let mut cycle: u64 = 0;
+            let mut cached_aqi: Option<Vec<f32>> =
+                crate::config::read_cache_file("open_meteo_global_aq.json", 6 * 3600)
+                    .and_then(|(b, _)| String::from_utf8(b).ok())
+                    .and_then(|s| weather::parse_open_meteo_aqi_24x12(&s));
             while is_active_gen(&gen_arc, my_gen) {
-                // Skip burning 576 Open-Meteo weighted calls on quick restarts if disk cache is < 25 min old!
-                if first_pass {
-                    first_pass = false;
-                    if relay.is_none() {
-                        if let Some((_b, age)) =
-                            crate::config::read_cache_file("open_meteo_global_wx.json", 1_500)
-                        {
-                            let remaining = 1_500u64.saturating_sub(age).max(60);
-                            tokio::time::sleep(std::time::Duration::from_secs(remaining)).await;
-                            continue;
+                let mut got_high_res = false;
+                let prev_v = state.lock().map(|g| g.global_weather.version).unwrap_or(0);
+
+                // A. Relay mode: fetch pre-decoded 360×180 NOAA GFS 0.25° wire bundle (~180 KiB gzipped)
+                if let Some(ref rbase) = relay {
+                    if let Ok(resp) = client
+                        .get(weather::relay_gfs_grid_url(rbase))
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(bytes) = resp.bytes().await {
+                                if let Some(grid) = weather::decode_gfs_grid_wire(&bytes, prev_v) {
+                                    crate::config::write_cache_file(
+                                        "noaa_gfs_global_grid.bin.gz",
+                                        &bytes,
+                                    );
+                                    let src_tag = grid.source_tag.clone();
+                                    if let Ok(mut g) = state.lock() {
+                                        g.global_weather = grid;
+                                        g.open_meteo_cooldown_until = None;
+                                        g.global_weather_meta.mark_live(src_tag);
+                                    }
+                                    got_high_res = true;
+                                }
+                            }
                         }
+                    }
+                } else {
+                    // B. Direct Desktop mode: fetch NOAA GFS 0.25° AWS Open Data GRIB2 directly (0 Open-Meteo calls!)
+                    // Skip re-downloading on quick restart if cached GFS file is < 45 min old
+                    let fresh_disk = cycle == 0
+                        && crate::config::read_cache_file("noaa_gfs_global_grid.bin.gz", 2_700)
+                            .is_some();
+                    if fresh_disk {
+                        got_high_res = true;
+                    } else if let Ok(mut grid) =
+                        gfs_grib::fetch_latest_gfs_global_grid(&client, prev_v).await
+                    {
+                        // Refresh global AQI only every 3 hours (CAMS updates 12-hourly)
+                        if cycle % 3 == 0 || cached_aqi.is_none() {
+                            let in_cd = state
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.open_meteo_cooldown_until)
+                                .is_some_and(|until| std::time::Instant::now() < until);
+                            if !in_cd {
+                                if let Ok(r) = client
+                                    .get(weather::open_meteo_global_aq_grid_url())
+                                    .send()
+                                    .await
+                                {
+                                    if r.status().is_success() {
+                                        if let Ok(aq_txt) = r.text().await {
+                                            crate::config::write_cache_file(
+                                                "open_meteo_global_aq.json",
+                                                aq_txt.as_bytes(),
+                                            );
+                                            cached_aqi =
+                                                weather::parse_open_meteo_aqi_24x12(&aq_txt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref aqi) = cached_aqi {
+                            grid.apply_aqi_overlay(aqi);
+                        }
+                        if let Some(wire) = weather::encode_gfs_grid_wire(&grid) {
+                            crate::config::write_cache_file(
+                                "noaa_gfs_global_grid.bin.gz",
+                                &wire,
+                            );
+                        }
+                        let src_tag = grid.source_tag.clone();
+                        if let Ok(mut g) = state.lock() {
+                            g.global_weather = grid;
+                            g.open_meteo_cooldown_until = None;
+                            g.global_weather_meta.mark_live(src_tag);
+                        }
+                        got_high_res = true;
                     }
                 }
 
-                // Respect any active global Open-Meteo cooldown (only when hitting Open-Meteo directly)
-                if relay.is_none() {
-                    let cooldown_wait = state
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.open_meteo_cooldown_until)
-                        .and_then(|t| t.checked_duration_since(std::time::Instant::now()));
+                // C. Fallback to legacy 24x12 Open-Meteo ONLY if NOAA GFS 0.25° failed (polite 4h direct cadence)
+                let mut next_sleep_secs = 3_600u64;
+                if !got_high_res {
+                    let cooldown_wait = if relay.is_none() {
+                        state
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.open_meteo_cooldown_until)
+                            .and_then(|t| t.checked_duration_since(std::time::Instant::now()))
+                    } else {
+                        None
+                    };
                     if let Some(wait) = cooldown_wait {
                         tokio::time::sleep(wait.min(std::time::Duration::from_secs(600))).await;
                         continue;
                     }
-                }
-
-                let wx_fut = client
-                    .get(weather::open_meteo_global_grid_url_with_relay(relay.as_deref()))
-                    .send();
-                let aq_fut = client
-                    .get(weather::open_meteo_global_aq_grid_url_with_relay(relay.as_deref()))
-                    .send();
-                let (wx_r, aq_r) = tokio::join!(wx_fut, aq_fut);
-                let mut next_sleep_secs = 1_500u64;
-                let wx_body = match wx_r {
-                    Ok(r) if r.status().is_success() => r.text().await.ok(),
-                    Ok(r) => {
-                        let code = r.status().as_u16();
-                        let retry_secs = r
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(if code == 429 { 300 } else { 90 })
-                            .clamp(60, 1_800);
-                        if let Ok(mut g) = state.lock() {
-                            if code == 429 {
-                                g.open_meteo_cooldown_until = Some(
-                                    std::time::Instant::now()
-                                        + std::time::Duration::from_secs(retry_secs),
-                                );
+                    let wx_r = client
+                        .get(weather::open_meteo_global_grid_url_with_relay(relay.as_deref()))
+                        .send()
+                        .await;
+                    let wx_body = match wx_r {
+                        Ok(r) if r.status().is_success() => r.text().await.ok(),
+                        Ok(r) => {
+                            let code = r.status().as_u16();
+                            let retry_secs = if code == 429 { 900 } else { 180 };
+                            if let Ok(mut g) = state.lock() {
+                                if code == 429 {
+                                    g.open_meteo_cooldown_until = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(retry_secs),
+                                    );
+                                }
+                                g.global_weather_meta.mark_http_error(code, "Open-Meteo Grid");
                             }
-                            g.global_weather_meta.mark_http_error(code, "Open-Meteo Grid");
+                            next_sleep_secs = retry_secs;
+                            None
                         }
-                        next_sleep_secs = retry_secs;
-                        None
-                    }
-                    Err(e) => {
-                        if let Ok(mut g) = state.lock() {
-                            g.global_weather_meta
-                                .mark_net_error(format!("Open-Meteo Grid: {e}"));
+                        Err(e) => {
+                            if let Ok(mut g) = state.lock() {
+                                g.global_weather_meta
+                                    .mark_net_error(format!("Global Weather: {e}"));
+                            }
+                            next_sleep_secs = 180;
+                            None
                         }
-                        next_sleep_secs = 90;
-                        None
-                    }
-                };
-                let aq_body = match aq_r {
-                    Ok(r) if r.status().is_success() => r.text().await.ok(),
-                    _ => None,
-                };
-                if let Some(wx_txt) = wx_body {
-                    let prev_v = state.lock().map(|g| g.global_weather.version).unwrap_or(0);
-                    if let Some(grid) =
-                        weather::parse_open_meteo_global_grid(&wx_txt, aq_body.as_deref(), prev_v)
-                    {
-                        crate::config::write_cache_file(
-                            "open_meteo_global_wx.json",
-                            wx_txt.as_bytes(),
-                        );
-                        if let Some(ref aq_txt) = aq_body {
+                    };
+                    if let Some(wx_txt) = wx_body {
+                        let aq_s = crate::config::read_cache_file("open_meteo_global_aq.json", 12 * 3600)
+                            .and_then(|(b, _)| String::from_utf8(b).ok());
+                        if let Some(grid) = weather::parse_open_meteo_global_grid(
+                            &wx_txt,
+                            aq_s.as_deref(),
+                            prev_v,
+                        ) {
                             crate::config::write_cache_file(
-                                "open_meteo_global_aq.json",
-                                aq_txt.as_bytes(),
+                                "open_meteo_global_wx.json",
+                                wx_txt.as_bytes(),
                             );
-                        }
-                        if let Ok(mut g) = state.lock() {
-                            g.global_weather = grid;
-                            g.open_meteo_cooldown_until = None;
-                            g.global_weather_meta.mark_live("OPEN-METEO-GLOBAL");
+                            if let Ok(mut g) = state.lock() {
+                                g.global_weather = grid;
+                                g.global_weather_meta.mark_live("OPEN-METEO-FALLBACK");
+                            }
+                            next_sleep_secs = if relay.is_some() { 1_800 } else { 14_400 };
                         }
                     }
                 }
+                cycle = cycle.wrapping_add(1);
                 tokio::time::sleep(std::time::Duration::from_secs(next_sleep_secs)).await;
             }
         });
@@ -3949,15 +4065,25 @@ async fn native_feed_supervisor(
         });
     }
 
-    // 14. Global Live Rail Collector (Digitraffic FI + Entur NO + MBTA US + Irish Rail + Amtrak + TfL London)
+    // 14. Global Live Rail Collector (Digitraffic FI + Entur NO + MBTA US + Irish Rail + Amtrak +
+    // TfL UK Live + UK National Rail RDM + VBB DE + SEPTA + Global GTFS-RT/PID/SBB)
     {
         let client = client.clone();
         let state = state.clone();
         let relay = relay_url.clone();
         let health_reg = Arc::clone(&health_reg);
         let gen_arc = gen_arc.clone();
+        let uk_rail_key = cfg
+            .uk_rail_api_key
+            .clone()
+            .or_else(|| std::env::var("UK_RAIL_API_KEY").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         tokio::spawn(async move {
             let mut cycle: u64 = 0;
+            let mut tfl_stops: HashMap<String, (f64, f64)> = HashMap::new();
+            let mut cached_uk_rdm: Vec<trains::Train> = Vec::new();
+            let mut cached_global_gtfs: Vec<trains::Train> = Vec::new();
             while is_active_gen(&gen_arc, my_gen) {
                 let now = Utc::now();
                 let mut used_relay = false;
@@ -4251,6 +4377,154 @@ async fn native_feed_supervisor(
                         Err(e) => {
                             health::record_error_shared(&health_reg, "trains.septa", None, &format!("SEPTA: {e}"), health::TransportKind::Direct, true);
                         }
+                    }
+
+                    // 6d. UK Transport for London Live Running Trains (Tube, Elizabeth Line, DLR, Overground)
+                    if tfl_stops.is_empty() {
+                        for group in [
+                            "bakerloo,central,circle,district,hammersmith-city,jubilee,metropolitan,northern,piccadilly,victoria,waterloo-city,elizabeth,dlr",
+                            "liberty,lioness,mildmay,suffragette,weaver,windrush",
+                        ] {
+                            let url = format!("https://api.tfl.gov.uk/Line/{group}/StopPoints");
+                            if let Ok(r) = client.get(&url).send().await {
+                                if r.status().is_success() {
+                                    if let Ok(txt) = r.text().await {
+                                        tfl_stops.extend(trains::parse_tfl_stop_points_json(&txt));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !tfl_stops.is_empty() {
+                        let t0 = std::time::Instant::now();
+                        let mut tfl_pts = Vec::new();
+                        for group in [
+                            "bakerloo,central,circle,district,hammersmith-city,jubilee,metropolitan,northern,piccadilly,victoria,waterloo-city,elizabeth,dlr",
+                            "liberty,lioness,mildmay,suffragette,weaver,windrush",
+                        ] {
+                            let url = format!("https://api.tfl.gov.uk/Line/{group}/Arrivals");
+                            if let Ok(r) = client.get(&url).send().await {
+                                if r.status().is_success() {
+                                    if let Ok(txt) = r.text().await {
+                                        tfl_pts.extend(trains::parse_tfl_arrivals_trains(&txt, &tfl_stops, now));
+                                    }
+                                }
+                            }
+                        }
+                        let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        if !tfl_pts.is_empty() {
+                            health::record_ok_shared(&health_reg, "trains.tfl_live", tfl_pts.len(), health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                            sources.push("UK-TFL");
+                            combined.extend(tfl_pts);
+                        }
+                    }
+
+                    // 6e. UK National Rail Great Britain Mainline (Sheffield SHF + 18 hubs via free Rail Data Marketplace key)
+                    if let Some(ref key) = uk_rail_key {
+                        if cycle % 2 == 0 {
+                            let mut uk_pts = Vec::new();
+                            let batch_start = (((cycle / 2) as usize) * 6) % trains::UK_RDM_HUB_CRS.len();
+                            for offset in 0..6 {
+                                let crs = trains::UK_RDM_HUB_CRS[(batch_start + offset) % trains::UK_RDM_HUB_CRS.len()];
+                                let url = format!(
+                                    "https://api1.raildata.org.uk/1010-live-departure-board-dep1_2/LDBWS/api/20220120/GetDepBoardWithDetails/{crs}?numRows=20"
+                                );
+                                if let Ok(r) = client
+                                    .get(&url)
+                                    .header("x-apikey", key.as_str())
+                                    .header("Accept", "application/json")
+                                    .send()
+                                    .await
+                                {
+                                    if r.status().is_success() {
+                                        if let Ok(txt) = r.text().await {
+                                            uk_pts.extend(trains::parse_uk_rdm_ldbws_trains(crs, &txt, now));
+                                        }
+                                    }
+                                }
+                            }
+                            if !uk_pts.is_empty() {
+                                cached_uk_rdm = uk_pts;
+                            }
+                        }
+                        if !cached_uk_rdm.is_empty() {
+                            sources.push("UK-NR");
+                            combined.extend(cached_uk_rdm.iter().cloned());
+                        }
+                    }
+
+                    // 6f. Global Keyless GTFS-RT + JSON Rail (NL OVapi, ES Renfe, CZ PID, CH SBB, FI HSL,
+                    // NYC MTA+LIRR+MNR, Atlanta MARTA, AU Translink, Seattle, Denver, Twin Cities, Calgary, Halifax, Toronto TTC)
+                    if cycle % 2 == 0 {
+                        let t0 = std::time::Instant::now();
+                        let mut gtfs_pts = Vec::new();
+                        let pb_feeds: &[(&str, &str, &str, &str, &str, &str, usize)] = &[
+                            ("https://gtfs.ovapi.nl/nl/vehiclePositions.pb", "NL", "OVapi Netherlands", "nl-ovapi", "OVapi NL (CC0)", "nl-ovapi", 360),
+                            ("https://gtfsrt.renfe.com/vehicle_positions.pb", "ES", "Renfe Spain", "es-renfe", "Renfe Open Data (CC BY 4.0)", "es-renfe", 320),
+                            ("https://realtime.hsl.fi/realtime/vehicle-positions/v2/hsl", "FI", "HSL Helsinki", "fi-hsl", "HSL Digitransit", "fi-hsl", 140),
+                            ("https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs", "US", "NYC MTA Subway", "us-mta", "MTA NYC Open Data", "us-mta-123456", 110),
+                            ("https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-ace", "US", "NYC MTA Subway", "us-mta", "MTA NYC Open Data", "us-mta-ace", 100),
+                            ("https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-bdfm", "US", "NYC MTA Subway", "us-mta", "MTA NYC Open Data", "us-mta-bdfm", 100),
+                            ("https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-nqrw", "US", "NYC MTA Subway", "us-mta", "MTA NYC Open Data", "us-mta-nqrw", 100),
+                            ("https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/lirr%2Fgtfs-lirr", "US", "MTA LIRR", "us-lirr", "MTA LIRR Open Data", "us-lirr", 120),
+                            ("https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/mnr%2Fgtfs-mnr", "US", "MTA Metro-North", "us-mnr", "MTA Metro-North Open Data", "us-mnr", 120),
+                            ("https://gtfs-rt.itsmarta.com/TMGTFSRealTimeWebService/vehicle/vehiclepositions.pb", "US", "MARTA Atlanta", "us-marta", "MARTA Open Data", "us-marta", 90),
+                            ("https://gtfsrt.api.translink.com.au/api/realtime/SEQ/VehiclePositions", "AU", "Translink QLD", "au-translink", "Translink Queensland (CC BY 4.0)", "au-seq", 280),
+                            ("https://s3.amazonaws.com/kcm-alerts-realtime-prod/vehiclepositions.pb", "US", "King County Metro", "us-kcm", "King County Metro", "us-kcm", 140),
+                            ("https://open-data.rtd-denver.com/files/gtfs-rt/rtd/VehiclePosition.pb", "US", "RTD Denver", "us-rtd", "RTD Denver Open Data", "us-rtd", 120),
+                            ("https://svc.metrotransit.org/mtgtfs/vehiclepositions.pb", "US", "Metro Transit MN", "us-mn", "Metro Transit Twin Cities", "us-mn", 120),
+                            ("https://data.calgary.ca/download/am7c-qe3u/application/octet-stream", "CA", "Calgary Transit", "ca-calgary", "City of Calgary Open Data", "ca-yyc", 100),
+                            ("https://gtfs.halifax.ca/realtime/Vehicle/VehiclePositions.pb", "CA", "Halifax Transit", "ca-halifax", "Halifax Open Data", "ca-yhz", 70),
+                        ];
+                        for &(url, country, op, src, attr, pfx, cap) in pb_feeds {
+                            if let Ok(r) = client.get(url).send().await {
+                                if r.status().is_success() {
+                                    if let Ok(bytes) = r.bytes().await {
+                                        gtfs_pts.extend(wave2_osint_transit::decode_gtfs_rt_vehicle_positions(
+                                            &bytes, country, op, src, attr, pfx, now, cap,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(r) = client.get("https://webservices.umoiq.com/service/publicJSONFeed?command=vehicleLocations&a=ttc&t=0").send().await {
+                            if r.status().is_success() {
+                                if let Ok(txt) = r.text().await {
+                                    gtfs_pts.extend(wave2_osint_transit::parse_ttc_umoiq_json(&txt, now, 200));
+                                }
+                            }
+                        }
+                        if let Ok(r) = client.get("https://mapa.pid.cz/getData.php").send().await {
+                            if r.status().is_success() {
+                                if let Ok(txt) = r.text().await {
+                                    gtfs_pts.extend(trains::parse_pid_cz_trains(&txt, now, 240));
+                                }
+                            }
+                        }
+                        let sbb_idx = ((cycle / 2) as usize) % trains::SWISS_SBB_HUBS.len();
+                        for offset in 0..2 {
+                            let hub = trains::SWISS_SBB_HUBS[(sbb_idx + offset) % trains::SWISS_SBB_HUBS.len()];
+                            let url = format!(
+                                "https://transport.opendata.ch/v1/stationboard?station={}&limit=20",
+                                hub.replace(' ', "+").replace('ü', "%C3%BC").replace('è', "%C3%A8")
+                            );
+                            if let Ok(r) = client.get(&url).send().await {
+                                if r.status().is_success() {
+                                    if let Ok(txt) = r.text().await {
+                                        gtfs_pts.extend(trains::parse_swiss_sbb_stationboard(&txt, now));
+                                    }
+                                }
+                            }
+                        }
+                        let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        if !gtfs_pts.is_empty() {
+                            health::record_ok_shared(&health_reg, "trains.global_gtfs", gtfs_pts.len(), health::TransportKind::Direct, Some(lat), Some(200), "DIRECT");
+                            cached_global_gtfs = gtfs_pts;
+                        }
+                    }
+                    if !cached_global_gtfs.is_empty() {
+                        sources.push("GLOBAL");
+                        combined.extend(cached_global_gtfs.iter().cloned());
                     }
 
                     if !combined.is_empty() {
@@ -5421,13 +5695,33 @@ async fn native_feed_supervisor(
                             }
                         }
                     }
+                    let mut iss_updates = Vec::new();
+                    let blog_url = rb.map(|b| format!("{b}/api/space/iss-blog"))
+                        .unwrap_or_else(|| "https://blogs.nasa.gov/spacestation/feed/".into());
+                    if let Ok(r) = client.get(&blog_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                iss_updates.extend(wave2_enrichment::parse_nasa_iss_blog_rss(&txt, 8));
+                            }
+                        }
+                    }
+                    let news_url = rb.map(|b| format!("{b}/api/space/iss-news"))
+                        .unwrap_or_else(|| "https://api.spaceflightnewsapi.net/v4/articles/?search=International%20Space%20Station&limit=10".into());
+                    if let Ok(r) = client.get(&news_url).send().await {
+                        if r.status().is_success() {
+                            if let Ok(txt) = r.text().await {
+                                iss_updates.extend(wave2_enrichment::parse_spaceflight_iss_news_json(&txt, 8));
+                            }
+                        }
+                    }
                     let lat = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                    let cnt = stns.len() + astros.len() + docks.len();
+                    let cnt = stns.len() + astros.len() + docks.len() + iss_updates.len();
                     if cnt > 0 {
                         if let Ok(mut g) = state.lock() {
                             if !stns.is_empty() { g.wave2.satnogs_stations = stns; }
                             if !astros.is_empty() { g.wave2.astronauts = astros; }
                             if !docks.is_empty() { g.wave2.dockings = docks; }
+                            if !iss_updates.is_empty() { g.wave2.iss_updates = iss_updates; }
                         }
                         health::record_ok_shared(&health_reg, "wave2.satnogs_crew", cnt, trp, Some(lat), Some(200), "OK");
                     }
@@ -6337,25 +6631,42 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
             },
         );
     }
-    // 5. WASM Global Atmospheric Grid (Open-Meteo 24x12, CORS-native, 15m cadence)
+    // 5. WASM Global Atmospheric Grid (Relay NOAA GFS 0.25°->1.0° binary first, Open-Meteo 4h fallback)
     {
         let state = state.clone();
+        let relay = relay_url.clone();
         let gen_arc = gen_arc.clone();
         spawn_local(async move {
             while is_active_gen(&gen_arc, my_gen) {
-                if let Ok(wx_txt) = wasm_fetch_text(&weather::open_meteo_global_grid_url(), &[]).await {
-                    let aq_txt = wasm_fetch_text(&weather::open_meteo_global_aq_grid_url(), &[]).await.ok();
-                    let prev_v = state.lock().map(|g| g.global_weather.version).unwrap_or(0);
-                    if let Some(grid) =
-                        weather::parse_open_meteo_global_grid(&wx_txt, aq_txt.as_deref(), prev_v)
-                    {
-                        if let Ok(mut g) = state.lock() {
-                            g.global_weather = grid;
-                            g.global_weather_meta.mark_live("OPEN-METEO-GLOBAL");
+                let mut got_gfs = false;
+                if let Some(ref rbase) = relay {
+                    if let Ok(bytes) = wasm_fetch_bytes(&weather::relay_gfs_grid_url(rbase)).await {
+                        let prev_v = state.lock().map(|g| g.global_weather.version).unwrap_or(0);
+                        if let Some(grid) = weather::decode_gfs_grid_wire(&bytes, prev_v) {
+                            let tag = grid.source_tag.clone();
+                            if let Ok(mut g) = state.lock() {
+                                g.global_weather = grid;
+                                g.global_weather_meta.mark_live(tag);
+                            }
+                            got_gfs = true;
                         }
                     }
                 }
-                gloo_timers::future::TimeoutFuture::new(900_000).await;
+                if !got_gfs {
+                    if let Ok(wx_txt) = wasm_fetch_text(&weather::open_meteo_global_grid_url_with_relay(relay.as_deref()), &[]).await {
+                        let aq_txt = wasm_fetch_text(&weather::open_meteo_global_aq_grid_url_with_relay(relay.as_deref()), &[]).await.ok();
+                        let prev_v = state.lock().map(|g| g.global_weather.version).unwrap_or(0);
+                        if let Some(grid) =
+                            weather::parse_open_meteo_global_grid(&wx_txt, aq_txt.as_deref(), prev_v)
+                        {
+                            if let Ok(mut g) = state.lock() {
+                                g.global_weather = grid;
+                                g.global_weather_meta.mark_live("OPEN-METEO-GLOBAL");
+                            }
+                        }
+                    }
+                }
+                gloo_timers::future::TimeoutFuture::new(3_600_000).await;
             }
         });
     }
@@ -7391,32 +7702,53 @@ pub fn request_aggregated_weather(
             dlat * dlat + dlon * dlon
         };
 
-        // Nearest METAR station within ~1.2 deg (~130 km)
-        if let Some(st) = g
+        // Up to 3 nearest live METAR/SWOB stations within 130 km with exact distance, age, and elevation for OI blending
+        let now_utc = Utc::now();
+        let mut nearby_sts: Vec<(f64, &WeatherStation)> = g
             .weather_stations
             .iter()
-            .filter(|s| deg_dist_sq(s.lat_deg, s.lon_deg) < 1.44)
-            .min_by(|a, b| {
-                deg_dist_sq(a.lat_deg, a.lon_deg)
-                    .partial_cmp(&deg_dist_sq(b.lat_deg, b.lon_deg))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            .filter_map(|s| {
+                let d_km = crate::geodesy::haversine_km(lat_deg, lon_deg, s.lat_deg, s.lon_deg);
+                (d_km <= 130.0).then_some((d_km, s))
             })
-        {
+            .collect();
+        nearby_sts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (d_km, st) in nearby_sts.into_iter().take(3) {
+            let age_mins = ((now_utc - st.obs_utc).num_seconds().max(0) as f32) / 60.0;
+            if age_mins > 90.0 {
+                continue;
+            }
+            let rh_opt = st
+                .temp_c
+                .zip(st.dewpoint_c)
+                .map(|(t, td)| weather::rh_from_temp_dewpoint(t, td));
+            // Only blend QNH altimeter as MSLP when low elevation (< 400m) or true SLP is present
+            let press_opt = if st.pressure_is_slp || st.elevation_m.unwrap_or(0.0) < 400.0 {
+                st.pressure_hpa
+            } else {
+                None
+            };
             local_samples.push(weather::ProviderSample {
-                provider: format!("METAR {} (Local)", st.icao_id),
+                provider: format!("METAR {} ({:.0} km)", st.icao_id, d_km),
                 is_local_obs: true,
-                weight: 1.45,
+                weight: 1.60,
+                source_group: "obs_metar".to_string(),
+                distance_km: Some(d_km as f32),
+                age_mins: Some(age_mins),
+                elevation_m: st.elevation_m,
                 temp_c: st.temp_c,
                 feels_like_c: None,
                 dewpoint_c: st.dewpoint_c,
-                humidity_pct: None,
-                pressure_hpa: st.pressure_hpa,
+                humidity_pct: rh_opt,
+                pressure_hpa: press_opt,
                 wind_speed_mps: st.wind_speed_kt.map(|kt| kt * 0.514_444),
                 wind_gust_mps: st.wind_gust_kt.map(|kt| kt * 0.514_444),
                 wind_dir_deg: st.wind_dir_deg,
-                cloud_cover_pct: None,
-                precip_mm_h: None,
+                cloud_cover_pct: st.cloud_cover_pct,
+                precip_mm_h: st.precip_mm_h,
+                precip_is_forecast: false,
                 visibility_km: st.visibility_km,
+                visibility_capped: st.visibility_capped,
                 condition: if !st.wx_string.is_empty() {
                     format!("{} ({})", st.wx_string, st.flight_cat)
                 } else {
@@ -7425,7 +7757,7 @@ pub fn request_aggregated_weather(
             });
         }
 
-        // Nearest NOAA NDBC buoy within ~1.4 deg (~150 km)
+        // Nearest NOAA NDBC buoy within ~150 km
         if let Some(b) = g
             .buoys
             .iter()
@@ -7436,11 +7768,16 @@ pub fn request_aggregated_weather(
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
         {
+            let d_km = crate::geodesy::haversine_km(lat_deg, lon_deg, b.lat_deg, b.lon_deg);
             if b.air_temp_c.is_some() || b.wind_speed_mps.is_some() || b.pressure_hpa.is_some() {
                 local_samples.push(weather::ProviderSample {
-                    provider: format!("NOAA NDBC {} (Buoy)", b.id),
+                    provider: format!("NOAA NDBC {} ({:.0} km)", b.id, d_km),
                     is_local_obs: true,
-                    weight: 1.35,
+                    weight: 1.45,
+                    source_group: "obs_buoy".to_string(),
+                    distance_km: Some(d_km as f32),
+                    age_mins: Some(20.0),
+                    elevation_m: Some(4.0),
                     temp_c: b.air_temp_c,
                     feels_like_c: None,
                     dewpoint_c: None,
@@ -7451,7 +7788,9 @@ pub fn request_aggregated_weather(
                     wind_dir_deg: b.wind_dir_deg,
                     cloud_cover_pct: None,
                     precip_mm_h: None,
+                    precip_is_forecast: false,
                     visibility_km: None,
+                    visibility_capped: false,
                     condition: String::new(),
                 });
             }
@@ -7474,6 +7813,7 @@ pub fn request_aggregated_weather(
 
             let mut samples = local_samples;
             let mut daily = Vec::new();
+            let mut extra = weather::PointExtraTelemetry::default();
             let mut aq = weather::AirQualitySnapshot::default();
             let mut marine = buoy_marine.unwrap_or_default();
 
@@ -7532,9 +7872,10 @@ pub fn request_aggregated_weather(
                     }
                 } else if r.status().is_success() {
                             if let Ok(body) = r.text().await {
-                                let (s, d) = weather::parse_open_meteo_ensemble(&body);
+                                let (s, d, ex) = weather::parse_open_meteo_ensemble_full(&body, lat_deg, lon_deg);
                                 samples.extend(s);
                                 daily = d;
+                                extra = ex;
                             }
                         }
                     }
@@ -7588,8 +7929,8 @@ pub fn request_aggregated_weather(
                         }
                     }
 
-                    let report = weather::aggregate_weather_samples(
-                        label, lat_deg, lon_deg, samples, aq, marine, daily,
+                    let report = weather::aggregate_weather_samples_with_extra(
+                        label, lat_deg, lon_deg, samples, extra, aq, marine, daily,
                     );
                     if let Ok(mut g) = state.lock() {
                         match slot {
@@ -7611,6 +7952,7 @@ pub fn request_aggregated_weather(
             let r_opt = active_relay.as_deref();
             let mut samples = local_samples;
             let mut daily = Vec::new();
+            let mut extra = weather::PointExtraTelemetry::default();
             let mut aq = weather::AirQualitySnapshot::default();
             let marine = buoy_marine.unwrap_or_default();
 
@@ -7628,9 +7970,10 @@ pub fn request_aggregated_weather(
             )
             .await
             {
-                let (s, d) = weather::parse_open_meteo_ensemble(&body);
+                let (s, d, ex) = weather::parse_open_meteo_ensemble_full(&body, lat_deg, lon_deg);
                 samples.extend(s);
                 daily = d;
+                extra = ex;
             }
             if let Ok(body) =
                 wasm_fetch_text(&weather::open_meteo_aq_url_with_relay(lat_deg, lon_deg, r_opt), &[])
@@ -7638,8 +7981,8 @@ pub fn request_aggregated_weather(
             {
                 aq = weather::parse_open_meteo_aq(&body);
             }
-            let report = weather::aggregate_weather_samples(
-                label, lat_deg, lon_deg, samples, aq, marine, daily,
+            let report = weather::aggregate_weather_samples_with_extra(
+                label, lat_deg, lon_deg, samples, extra, aq, marine, daily,
             );
             if let Ok(mut g) = state.lock() {
                 match slot {
@@ -8363,6 +8706,10 @@ pub fn request_bbox_metars(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, a
     );
     let active_relay = {
         let Ok(mut g) = state.lock() else { return };
+        // Bulk global METAR cache already contains ~5,500+ stations worldwide; skip redundant bbox calls!
+        if g.weather_stations.len() >= 1_200 {
+            return;
+        }
         if g.metar_bbox_key == Some(key) {
             return;
         }
@@ -8408,9 +8755,9 @@ pub fn request_bbox_metars(state: SharedTelemetry, lat_deg: f64, lon_deg: f64, a
                                 }
                                 let mut merged: Vec<WeatherStation> =
                                     by_id.into_values().collect();
-                                if merged.len() > 650 {
+                                if merged.len() > 6_500 {
                                     merged.sort_by(|a, b| b.obs_utc.cmp(&a.obs_utc));
-                                    merged.truncate(650);
+                                    merged.truncate(6_500);
                                 }
                                 g.weather_stations = merged;
                                 g.weather_stations_meta.mark_live("AVWX-METAR+BBOX");

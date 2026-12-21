@@ -5422,15 +5422,64 @@ fn draw_aggregated_weather_panel(
         if let Some(vis) = w.visibility_km {
             kv_row(ui, "VISIBILITY", &format!("{vis:.1} km"), pal.text, pal);
         }
+        if let Some(ref reg) = w.extra.regional_model {
+            kv_row(ui, "HD NWP MODEL", &truncate_label(reg, 22), pal.ok, pal);
+        }
+        if let Some(elev) = w.extra.elevation_m {
+            kv_row(ui, "ELEVATION", &format!("{elev:.0} m ASL"), pal.text_dim, pal);
+        }
         kv_row(ui, "COORDS", &format!("{} {}", format_lat_short(w.lat_deg), format_lon_short(w.lon_deg)), pal.text_dim, pal);
     });
+
+    // Extended Atmospheric, Convective, Upper-Air & 15-Min Nowcast Telemetry
+    let ex = &w.extra;
+    if ex.cape_jkg.is_some()
+        || ex.wet_bulb_c.is_some()
+        || ex.shortwave_wm2.is_some()
+        || ex.freezing_level_m.is_some()
+        || ex.jet_250_mps.is_some()
+        || ex.precip_next_15m_mm.is_some()
+    {
+        draw_kv_box(ui, pal, |ui| {
+            ui.label(
+                RichText::new("UPPER-AIR, CONVECTIVE & NOWCAST")
+                    .font(FontId::monospace(8.5_f32))
+                    .color(pal.text_dim),
+            );
+            if let (Some(p15), Some(p60)) = (ex.precip_next_15m_mm, ex.precip_next_60m_mm) {
+                let col = if p60 > 0.5 { pal.warn } else { pal.text };
+                kv_row(ui, "PRECIP 15m/1h", &format!("{p15:.2} / {p60:.2} mm"), col, pal);
+            }
+            if let Some(wb) = ex.wet_bulb_c {
+                let col = if wb >= 28.0 { pal.err } else if wb >= 24.0 { pal.warn } else { pal.text };
+                kv_row(ui, "WET-BULB TEMP", &format!("{wb:.1}°C"), col, pal);
+            }
+            if let Some(cape) = ex.cape_jkg {
+                let col = if cape >= 1500.0 { pal.err } else if cape >= 500.0 { pal.warn } else { pal.text };
+                kv_row(ui, "CAPE (INSTAB)", &format!("{cape:.0} J/kg"), col, pal);
+            }
+            if let Some(frz) = ex.freezing_level_m {
+                kv_row(ui, "FREEZING LVL", &format!("{frz:.0} m ({:.0} ft)", frz * 3.280_84), pal.info, pal);
+            }
+            if let Some(jet) = ex.jet_250_mps {
+                let dir = ex.jet_250_dir_deg.map(|d| format!(" @ {d:03.0}°")).unwrap_or_default();
+                kv_row(ui, "JET 250 hPa", &format!("{:.0} kt ({:.0} km/h){dir}", jet / 0.514_444, jet * 3.6), pal.accent_bright, pal);
+            }
+            if let Some(ghi) = ex.shortwave_wm2 {
+                kv_row(ui, "SOLAR GHI", &format!("{ghi:.0} W/m²"), pal.warn, pal);
+            }
+            if let Some(snow) = ex.snow_depth_m.filter(|&s| s > 0.005) {
+                kv_row(ui, "SNOW DEPTH", &format!("{:.1} cm", snow * 100.0), pal.info, pal);
+            }
+        });
+    }
 
     // Air Quality & UV Index
     let aq = &w.air_quality;
     if aq.us_aqi.is_some() || aq.pm2_5.is_some() || aq.uv_index.is_some() {
         draw_kv_box(ui, pal, |ui| {
             ui.label(
-                RichText::new("AIR QUALITY & UV (OPEN-METEO)")
+                RichText::new("AIR QUALITY & UV (CAMS / OPEN-METEO)")
                     .font(FontId::monospace(8.5_f32))
                     .color(pal.text_dim),
             );
@@ -5441,6 +5490,18 @@ fn draw_aggregated_weather_panel(
             if let Some(pm25) = aq.pm2_5 {
                 let pm10_s = aq.pm10.map(|v| format!(" · PM10 {v:.0}")).unwrap_or_default();
                 kv_row(ui, "PARTICULATES", &format!("PM2.5 {pm25:.1}{pm10_s} µg/m³"), pal.text, pal);
+            }
+            if aq.no2.is_some() || aq.o3.is_some() {
+                let no2_s = aq.no2.map(|v| format!("NO₂ {v:.0}")).unwrap_or_default();
+                let o3_s = aq.o3.map(|v| format!("O₃ {v:.0}")).unwrap_or_default();
+                let sep = if !no2_s.is_empty() && !o3_s.is_empty() { " · " } else { "" };
+                kv_row(ui, "TRACE GASES", &format!("{no2_s}{sep}{o3_s} µg/m³"), pal.text_dim, pal);
+            }
+            if aq.dust.is_some() || aq.aod.is_some() {
+                let d_s = aq.dust.map(|v| format!("Dust {v:.0} µg/m³")).unwrap_or_default();
+                let a_s = aq.aod.map(|v| format!("AOD {v:.2}")).unwrap_or_default();
+                let sep = if !d_s.is_empty() && !a_s.is_empty() { " · " } else { "" };
+                kv_row(ui, "AEROSOLS", &format!("{d_s}{sep}{a_s}"), pal.text_dim, pal);
             }
             if let Some(uv) = aq.uv_index {
                 let uv_col = if uv >= 8.0 { pal.err } else if uv >= 6.0 { pal.warn } else { pal.info };

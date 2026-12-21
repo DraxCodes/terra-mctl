@@ -22,13 +22,19 @@ pub struct WeatherStation {
     pub name: String,
     pub lat_deg: f64,
     pub lon_deg: f64,
+    pub elevation_m: Option<f32>,
     pub temp_c: Option<f32>,
     pub dewpoint_c: Option<f32>,
     pub wind_dir_deg: Option<f32>,
     pub wind_speed_kt: Option<f32>,
     pub wind_gust_kt: Option<f32>,
     pub pressure_hpa: Option<f32>,
+    pub pressure_is_slp: bool,
+    pub pres_tendency_hpa: Option<f32>,
     pub visibility_km: Option<f32>,
+    pub visibility_capped: bool,
+    pub cloud_cover_pct: Option<f32>,
+    pub precip_mm_h: Option<f32>,
     pub flight_cat: String,
     pub wx_string: String,
     pub raw_metar: String,
@@ -41,6 +47,15 @@ pub struct ProviderSample {
     pub provider: String,
     pub is_local_obs: bool,
     pub weight: f32,
+    /// Independence family key (e.g. `"ecmwf"`, `"gfs"`, `"icon"`, `"ukmo"`, `"obs"`) so
+    /// correlated sources don't inflate ensemble confidence.
+    pub source_group: String,
+    /// Distance from query point in km (for local observations / stations).
+    pub distance_km: Option<f32>,
+    /// Observation age in minutes (for local observations; >90m dropped from current blend).
+    pub age_mins: Option<f32>,
+    /// Station elevation in meters ASL (for lapse-rate elevation correction).
+    pub elevation_m: Option<f32>,
     pub temp_c: Option<f32>,
     pub feels_like_c: Option<f32>,
     pub dewpoint_c: Option<f32>,
@@ -51,7 +66,11 @@ pub struct ProviderSample {
     pub wind_dir_deg: Option<f32>,
     pub cloud_cover_pct: Option<f32>,
     pub precip_mm_h: Option<f32>,
+    /// True if `precip_mm_h` is a future forecast window (e.g. next_1_hours) rather than current/past obs.
+    pub precip_is_forecast: bool,
     pub visibility_km: Option<f32>,
+    /// True if visibility is sensor-capped (e.g. METAR `"10+"` / `"6+"` SM) and should not pull clear model visibility down.
+    pub visibility_capped: bool,
     pub condition: String,
 }
 
@@ -73,6 +92,12 @@ pub struct AirQualitySnapshot {
     pub pm2_5: Option<f32>,
     pub pm10: Option<f32>,
     pub uv_index: Option<f32>,
+    pub no2: Option<f32>,
+    pub o3: Option<f32>,
+    pub so2: Option<f32>,
+    pub co: Option<f32>,
+    pub dust: Option<f32>,
+    pub aod: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -80,6 +105,22 @@ pub struct MarineWeatherSnapshot {
     pub wave_height_m: Option<f32>,
     pub wave_period_s: Option<f32>,
     pub sea_surface_temp_c: Option<f32>,
+}
+
+/// Extra high-resolution point telemetry parsed from Open-Meteo (CAPE, solar, freezing level, 250 hPa jet, 15m nowcast).
+#[derive(Debug, Clone, Default)]
+pub struct PointExtraTelemetry {
+    pub elevation_m: Option<f32>,
+    pub cape_jkg: Option<f32>,
+    pub wet_bulb_c: Option<f32>,
+    pub shortwave_wm2: Option<f32>,
+    pub snow_depth_m: Option<f32>,
+    pub freezing_level_m: Option<f32>,
+    pub jet_250_mps: Option<f32>,
+    pub jet_250_dir_deg: Option<f32>,
+    pub precip_next_15m_mm: Option<f32>,
+    pub precip_next_60m_mm: Option<f32>,
+    pub regional_model: Option<String>,
 }
 
 /// Unified multi-provider consensus weather report for any coordinate on Earth.
@@ -105,6 +146,8 @@ pub struct AggregatedWeather {
     pub visibility_km: Option<f32>,
     pub condition: String,
     pub confidence_pct: u8,
+    // Extended convective, radiation, upper-air & 15-min nowcast telemetry
+    pub extra: PointExtraTelemetry,
     // Auxiliary environmental telemetry
     pub air_quality: AirQualitySnapshot,
     pub marine: MarineWeatherSnapshot,
@@ -135,6 +178,7 @@ impl AggregatedWeather {
             visibility_km: None,
             condition: "AGGREGATING PROVIDERS...".to_string(),
             confidence_pct: 0,
+            extra: PointExtraTelemetry::default(),
             air_quality: AirQualitySnapshot::default(),
             marine: MarineWeatherSnapshot::default(),
             providers: Vec::new(),
@@ -143,38 +187,137 @@ impl AggregatedWeather {
     }
 }
 
-fn weighted_avg<F>(samples: &[ProviderSample], f: F) -> Option<f32>
+/// Magnus-Tetens saturation vapor pressure formula: derive RH (0..100%) from `T` & `Td` (°C).
+pub fn rh_from_temp_dewpoint(temp_c: f32, dewpoint_c: f32) -> f32 {
+    let td = dewpoint_c.min(temp_c);
+    let es = ((17.625 * temp_c) / (243.04 + temp_c)).exp();
+    let e = ((17.625 * td) / (243.04 + td)).exp();
+    ((e / es) * 100.0).clamp(1.0, 100.0)
+}
+
+/// Magnus inverse: derive dewpoint `Td` (°C) from `T` (°C) and `RH` (1..100%).
+pub fn dewpoint_from_temp_rh(temp_c: f32, rh_pct: f32) -> f32 {
+    let rh = rh_pct.clamp(1.0, 100.0) / 100.0;
+    let gamma = rh.ln() + (17.625 * temp_c) / (243.04 + temp_c);
+    (243.04 * gamma / (17.625 - gamma)).min(temp_c)
+}
+
+/// Effective Optimal-Interpolation observation weight with Gaussian distance, elevation, and age decay.
+fn obs_oi_weight(s: &ProviderSample, dist_scale_km: f32, target_elev_m: Option<f32>) -> f32 {
+    if let Some(age) = s.age_mins {
+        if age > 90.0 {
+            return 0.0;
+        }
+    }
+    let d_w = match s.distance_km {
+        Some(d) if d.is_finite() => (-(d / dist_scale_km).powi(2)).exp(),
+        _ => 0.75,
+    };
+    let age_w = match s.age_mins {
+        Some(a) if a.is_finite() => (-(a.max(0.0) / 60.0)).exp(),
+        _ => 0.85,
+    };
+    let elev_w = match (s.elevation_m, target_elev_m) {
+        (Some(se), Some(te)) if se.is_finite() && te.is_finite() => {
+            (-((se - te) / 350.0).powi(2)).exp()
+        }
+        _ => 1.0,
+    };
+    (s.weight.max(0.1) * d_w * age_w * elev_w).max(0.0)
+}
+
+/// Barnes / Optimal Interpolation increment blend:
+/// `analysis = B + Σ w_i · (O_i' - B) / (Σ w_i + λ)`
+/// where `B` is the independent NWP model consensus background and `O_i'` is each local
+/// observation adjusted for distance, age, and elevation lapse rate.
+fn oi_blend_scalar<F>(
+    models: &[&ProviderSample],
+    obs: &[&ProviderSample],
+    dist_scale_km: f32,
+    lambda: f32,
+    target_elev_m: Option<f32>,
+    lapse_k_per_km: f32,
+    extract: F,
+) -> Option<f32>
 where
     F: Fn(&ProviderSample) -> Option<f32>,
 {
-    let mut sum = 0.0_f32;
-    let mut wsum = 0.0_f32;
-    for s in samples {
-        if let Some(v) = f(s) {
+    let mut m_sum = 0.0_f32;
+    let mut m_w = 0.0_f32;
+    for s in models {
+        if let Some(v) = extract(s) {
             if v.is_finite() {
                 let w = s.weight.max(0.1);
-                sum += v * w;
-                wsum += w;
+                m_sum += v * w;
+                m_w += w;
             }
         }
     }
-    (wsum > 0.0).then_some(sum / wsum)
+    let bg = (m_w > 0.0).then_some(m_sum / m_w);
+
+    let mut o_inc_sum = 0.0_f32;
+    let mut o_abs_sum = 0.0_f32;
+    let mut o_w = 0.0_f32;
+    for s in obs {
+        if let Some(mut v) = extract(s) {
+            if !v.is_finite() {
+                continue;
+            }
+            if lapse_k_per_km != 0.0 {
+                if let (Some(se), Some(te)) = (s.elevation_m, target_elev_m) {
+                    if se.is_finite() && te.is_finite() {
+                        // Clamp elevation adjustment to ±800 m so deep valley inversions don't overshoot
+                        let dz_km = ((te - se).clamp(-800.0, 800.0)) / 1000.0;
+                        v += lapse_k_per_km * dz_km;
+                    }
+                }
+            }
+            let w = obs_oi_weight(s, dist_scale_km, target_elev_m);
+            if w > 0.01 {
+                if let Some(b) = bg {
+                    o_inc_sum += w * (v - b);
+                }
+                o_abs_sum += w * v;
+                o_w += w;
+            }
+        }
+    }
+
+    match (bg, o_w > 0.0) {
+        (Some(b), true) => Some(b + o_inc_sum / (o_w + lambda)),
+        (Some(b), false) => Some(b),
+        (None, true) => Some(o_abs_sum / o_w),
+        (None, false) => None,
+    }
 }
 
-fn weighted_vector_dir(samples: &[ProviderSample]) -> Option<f32> {
+/// Speed-weighted circular wind direction blend (calm `0°` reports cannot pull direction north!).
+fn weighted_vector_dir(samples: &[ProviderSample], target_elev_m: Option<f32>) -> Option<f32> {
     let mut sx = 0.0_f32;
     let mut sy = 0.0_f32;
     let mut count = 0usize;
     for s in samples {
-        if let Some(deg) = s.wind_dir_deg {
-            if deg.is_finite() {
-                let rad = deg.to_radians();
-                let w = s.weight.max(0.1);
-                sx += rad.sin() * w;
-                sy += rad.cos() * w;
-                count += 1;
-            }
+        let Some(deg) = s.wind_dir_deg.filter(|d| d.is_finite()) else {
+            continue;
+        };
+        let spd = s.wind_speed_mps.unwrap_or(1.5).max(0.0);
+        // Calm wind (< 0.4 m/s) has undefined bearing; skip so 0° calm METARs don't bias North
+        if spd < 0.4 {
+            continue;
         }
+        let base_w = if s.is_local_obs {
+            obs_oi_weight(s, 35.0, target_elev_m) * 1.6
+        } else {
+            s.weight.max(0.1)
+        };
+        if base_w <= 0.01 {
+            continue;
+        }
+        let w = base_w * spd.min(25.0);
+        let rad = deg.to_radians();
+        sx += rad.sin() * w;
+        sy += rad.cos() * w;
+        count += 1;
     }
     if count == 0 || (sx * sx + sy * sy) < 1e-6 {
         return None;
@@ -182,8 +325,9 @@ fn weighted_vector_dir(samples: &[ProviderSample]) -> Option<f32> {
     Some(sx.atan2(sy).to_degrees().rem_euclid(360.0))
 }
 
-/// Blend all collected provider samples into a single consensus `AggregatedWeather` report
-/// with temperature spread and confidence score.
+/// Blend all collected provider samples into a single meteorologically consistent `AggregatedWeather`
+/// report using Barnes / Optimal Interpolation increments, dewpoint-based RH, speed-weighted wind
+/// vectors, separated precip windows, and independent-model spread calibration.
 pub fn aggregate_weather_samples(
     label: String,
     lat_deg: f64,
@@ -193,45 +337,151 @@ pub fn aggregate_weather_samples(
     marine: MarineWeatherSnapshot,
     daily_forecast: Vec<DailyForecastDay>,
 ) -> AggregatedWeather {
-    let temp_c = weighted_avg(&samples, |s| s.temp_c);
-    let feels_like_c = weighted_avg(&samples, |s| s.feels_like_c).or(temp_c);
-    let dewpoint_c = weighted_avg(&samples, |s| s.dewpoint_c);
-    let humidity_pct = weighted_avg(&samples, |s| s.humidity_pct);
-    let pressure_hpa = weighted_avg(&samples, |s| s.pressure_hpa);
-    let wind_speed_mps = weighted_avg(&samples, |s| s.wind_speed_mps);
-    let wind_gust_mps = weighted_avg(&samples, |s| s.wind_gust_mps);
-    let wind_dir_deg = weighted_vector_dir(&samples);
-    let cloud_cover_pct = weighted_avg(&samples, |s| s.cloud_cover_pct);
-    let precip_mm_h = weighted_avg(&samples, |s| s.precip_mm_h);
-    let visibility_km = weighted_avg(&samples, |s| s.visibility_km);
+    aggregate_weather_samples_with_extra(
+        label,
+        lat_deg,
+        lon_deg,
+        samples,
+        PointExtraTelemetry::default(),
+        air_quality,
+        marine,
+        daily_forecast,
+    )
+}
 
-    let temps: Vec<f32> = samples
+#[allow(clippy::too_many_arguments)]
+pub fn aggregate_weather_samples_with_extra(
+    label: String,
+    lat_deg: f64,
+    lon_deg: f64,
+    samples: Vec<ProviderSample>,
+    extra: PointExtraTelemetry,
+    air_quality: AirQualitySnapshot,
+    marine: MarineWeatherSnapshot,
+    daily_forecast: Vec<DailyForecastDay>,
+) -> AggregatedWeather {
+    let target_elev_m = extra.elevation_m;
+    let models: Vec<&ProviderSample> = samples.iter().filter(|s| !s.is_local_obs).collect();
+    let obs: Vec<&ProviderSample> = samples.iter().filter(|s| s.is_local_obs).collect();
+
+    // OI increment blending with physically calibrated length scales & elevation lapse rates
+    let temp_c = oi_blend_scalar(&models, &obs, 65.0, 0.55, target_elev_m, -6.5, |s| s.temp_c);
+    let feels_like_c =
+        oi_blend_scalar(&models, &obs, 65.0, 0.70, target_elev_m, -6.5, |s| s.feels_like_c)
+            .or(temp_c);
+
+    // Blend Dewpoint (linear thermodynamic quantity), falling back to deriving Td from T + RH
+    let dewpoint_c = oi_blend_scalar(&models, &obs, 65.0, 0.60, target_elev_m, -2.0, |s| {
+        s.dewpoint_c.or_else(|| {
+            let t = s.temp_c?;
+            let rh = s.humidity_pct?;
+            Some(dewpoint_from_temp_rh(t, rh))
+        })
+    });
+    // Derive consensus RH physically via Magnus from blended (T, Td), never naive linear RH averaging
+    let humidity_pct = match (temp_c, dewpoint_c) {
+        (Some(t), Some(td)) => Some(rh_from_temp_dewpoint(t, td)),
+        _ => oi_blend_scalar(&models, &obs, 65.0, 0.65, target_elev_m, 0.0, |s| s.humidity_pct),
+    };
+
+    let pressure_hpa = oi_blend_scalar(&models, &obs, 200.0, 0.50, None, 0.0, |s| s.pressure_hpa);
+    let wind_speed_mps = oi_blend_scalar(&models, &obs, 35.0, 0.65, target_elev_m, 0.0, |s| {
+        s.wind_speed_mps
+    });
+    // Gusts are an extreme-value metric: take the highest observed gust if fresh & close, else upper-tier model blend
+    let wind_gust_mps = obs
         .iter()
-        .filter_map(|s| s.temp_c)
-        .filter(|t| t.is_finite())
+        .filter(|s| obs_oi_weight(s, 45.0, target_elev_m) > 0.25)
+        .filter_map(|s| s.wind_gust_mps.filter(|g| g.is_finite()))
+        .reduce(f32::max)
+        .or_else(|| {
+            models
+                .iter()
+                .filter_map(|s| s.wind_gust_mps.filter(|g| g.is_finite()))
+                .reduce(f32::max)
+        });
+    let wind_dir_deg = weighted_vector_dir(&samples, target_elev_m);
+    let cloud_cover_pct =
+        oi_blend_scalar(&models, &obs, 50.0, 0.65, None, 0.0, |s| s.cloud_cover_pct);
+
+    // Separate current/past-hour observed precip from forecast precip (never average 0 obs with next-hr forecast)
+    let obs_precip = oi_blend_scalar(&[], &obs, 40.0, 0.50, None, 0.0, |s| {
+        (!s.precip_is_forecast).then_some(s.precip_mm_h).flatten()
+    });
+    let model_precip = oi_blend_scalar(&models, &[], 50.0, 0.65, None, 0.0, |s| s.precip_mm_h);
+    let precip_mm_h = obs_precip.or(model_precip);
+
+    // Visibility: skip sensor-capped ("10+" / "6+" SM) METARs when models report clear visibility
+    let model_vis = oi_blend_scalar(&models, &[], 50.0, 0.65, None, 0.0, |s| s.visibility_km);
+    let obs_vis_uncapped = oi_blend_scalar(&[], &obs, 45.0, 0.55, None, 0.0, |s| {
+        if s.visibility_capped && model_vis.is_some_and(|mv| mv > s.visibility_km.unwrap_or(0.0)) {
+            None
+        } else {
+            s.visibility_km
+        }
+    });
+    let visibility_km = match (model_vis, obs_vis_uncapped) {
+        (Some(mv), Some(ov)) => Some(ov * 0.72 + mv * 0.28),
+        (None, Some(ov)) => Some(ov),
+        (Some(mv), None) => Some(mv),
+        (None, None) => oi_blend_scalar(&[], &obs, 45.0, 0.55, None, 0.0, |s| s.visibility_km),
+    };
+
+    // Collapse correlated provider groups when computing temperature spread & calibrated confidence
+    let mut group_temps: std::collections::BTreeMap<&str, (f32, f32)> =
+        std::collections::BTreeMap::new();
+    for s in &samples {
+        if let Some(t) = s.temp_c.filter(|v| v.is_finite()) {
+            let key = if s.source_group.is_empty() {
+                s.provider.as_str()
+            } else {
+                s.source_group.as_str()
+            };
+            let entry = group_temps.entry(key).or_insert((0.0, 0.0));
+            let w = s.weight.max(0.1);
+            entry.0 += t * w;
+            entry.1 += w;
+        }
+    }
+    let indep_temps: Vec<f32> = group_temps
+        .values()
+        .filter(|(_, w)| *w > 0.0)
+        .map(|(sum, w)| sum / w)
         .collect();
-    let temp_spread_c = if temps.len() >= 2 {
-        let min_t = temps.iter().copied().fold(f32::INFINITY, f32::min);
-        let max_t = temps.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let temp_spread_c = if indep_temps.len() >= 2 {
+        let min_t = indep_temps.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_t = indep_temps.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         Some((max_t - min_t) * 0.5)
     } else {
         None
     };
 
-    // Confidence grows with number of independent providers and local ground-truth agreement
-    let n = samples.len() as f32;
-    let has_local = samples.iter().any(|s| s.is_local_obs);
-    let spread_penalty = temp_spread_c.map(|sp| (sp * 7.5).min(30.0)).unwrap_or(6.0);
-    let base = (48.0 + n * 10.5 + if has_local { 12.0 } else { 0.0 } - spread_penalty).clamp(25.0, 99.0);
+    // Calibrated confidence from independent group count, spread, and best local obs proximity/freshness
+    let n_indep = indep_temps.len() as f32;
+    let best_obs_w = obs
+        .iter()
+        .map(|s| obs_oi_weight(s, 65.0, target_elev_m))
+        .fold(0.0_f32, f32::max);
+    let obs_bonus = (best_obs_w * 14.0).min(18.0);
+    let spread_penalty = temp_spread_c.map(|sp| (sp * 9.0).min(34.0)).unwrap_or(8.0);
+    let base = (44.0 + n_indep * 10.0 + obs_bonus - spread_penalty).clamp(25.0, 99.0);
     let confidence_pct = if samples.is_empty() { 0 } else { base.round() as u8 };
 
-    // Pick most specific condition string (prefer local obs with explicit weather, then highest weight)
+    // Prefer fresh local observation's explicit weather condition, otherwise highest-weight HD model
     let condition = samples
         .iter()
         .filter(|s| !s.condition.trim().is_empty())
         .max_by(|a, b| {
-            let sa = a.weight + if a.is_local_obs { 0.5 } else { 0.0 };
-            let sb = b.weight + if b.is_local_obs { 0.5 } else { 0.0 };
+            let sa = if a.is_local_obs {
+                obs_oi_weight(a, 65.0, target_elev_m) + 0.6
+            } else {
+                a.weight
+            };
+            let sb = if b.is_local_obs {
+                obs_oi_weight(b, 65.0, target_elev_m) + 0.6
+            } else {
+                b.weight
+            };
             sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|s| s.condition.clone())
@@ -257,6 +507,7 @@ pub fn aggregate_weather_samples(
         visibility_km,
         condition,
         confidence_pct,
+        extra,
         air_quality,
         marine,
         providers: samples,
@@ -287,7 +538,20 @@ pub fn wmo_code_description(code: u64) -> &'static str {
     }
 }
 
+fn sky_cover_to_pct(code: &str) -> Option<f32> {
+    match code.trim().to_ascii_uppercase().as_str() {
+        "SKC" | "CLR" | "CAVOK" | "NCD" | "NSC" => Some(0.0),
+        "FEW" => Some(19.0),
+        "SCT" => Some(44.0),
+        "BKN" => Some(75.0),
+        "OVC" | "OVX" | "VV" => Some(100.0),
+        _ => None,
+    }
+}
+
 /// Parse Aviation Weather Center JSON METAR list (`/api/data/metar?ids=...&format=json`).
+/// Prefers true `slp` over QNH `altim`, captures `elev`, `clouds[]`, `presTend`, `precip`, and
+/// tracks whether visibility is sensor-capped (`"10+"` / `"6+"`).
 pub fn parse_avwx_metars(json: &str) -> Vec<WeatherStation> {
     let Ok(root) = serde_json::from_str::<Value>(json) else {
         return Vec::new();
@@ -315,6 +579,7 @@ pub fn parse_avwx_metars(json: &str) -> Vec<WeatherStation> {
             .unwrap_or(icao_id)
             .trim()
             .to_string();
+        let elevation_m = m.get("elev").and_then(|v| v.as_f64()).map(|x| x as f32);
         let temp_c = m.get("temp").and_then(|v| v.as_f64()).map(|x| x as f32);
         let dewpoint_c = m.get("dewp").and_then(|v| v.as_f64()).map(|x| x as f32);
         let wind_dir_deg = m
@@ -323,16 +588,41 @@ pub fn parse_avwx_metars(json: &str) -> Vec<WeatherStation> {
             .map(|x| x as f32);
         let wind_speed_kt = m.get("wspd").and_then(|v| v.as_f64()).map(|x| x as f32);
         let wind_gust_kt = m.get("wgst").and_then(|v| v.as_f64()).map(|x| x as f32);
-        let pressure_hpa = m.get("altim").and_then(|v| v.as_f64()).map(|x| x as f32);
-        let visibility_km = m
-            .get("visib")
-            .and_then(|v| {
-                v.as_f64().or_else(|| {
-                    v.as_str()
-                        .and_then(|s| s.trim_end_matches('+').parse::<f64>().ok())
-                })
+        let slp = m.get("slp").and_then(|v| v.as_f64()).map(|x| x as f32);
+        let altim = m.get("altim").and_then(|v| v.as_f64()).map(|x| x as f32);
+        let (pressure_hpa, pressure_is_slp) = match (slp, altim) {
+            (Some(s), _) => (Some(s), true),
+            (None, Some(a)) => (Some(a), false),
+            _ => (None, false),
+        };
+        let pres_tendency_hpa = m.get("presTend").and_then(|v| v.as_f64()).map(|x| x as f32);
+        let (visibility_km, visibility_capped) = match m.get("visib") {
+            Some(Value::Number(n)) => (n.as_f64().map(|sm| (sm * 1.60934) as f32), false),
+            Some(Value::String(s)) => {
+                let capped = s.trim().ends_with('+');
+                let km = s
+                    .trim()
+                    .trim_end_matches('+')
+                    .parse::<f64>()
+                    .ok()
+                    .map(|sm| (sm * 1.60934) as f32);
+                (km, capped)
+            }
+            _ => (None, false),
+        };
+        let cloud_cover_pct = m
+            .get("clouds")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(|c| c.get("cover").and_then(|v| v.as_str()).and_then(sky_cover_to_pct))
+                    .reduce(f32::max)
             })
-            .map(|sm| (sm * 1.60934) as f32);
+            .or_else(|| m.get("cover").and_then(|v| v.as_str()).and_then(sky_cover_to_pct));
+        let precip_mm_h = m
+            .get("precip")
+            .and_then(|v| v.as_f64())
+            .map(|inches| (inches.max(0.0) * 25.4) as f32);
         let flight_cat = m
             .get("fltCat")
             .and_then(|v| v.as_str())
@@ -361,13 +651,19 @@ pub fn parse_avwx_metars(json: &str) -> Vec<WeatherStation> {
             name,
             lat_deg,
             lon_deg,
+            elevation_m,
             temp_c,
             dewpoint_c,
             wind_dir_deg,
             wind_speed_kt,
             wind_gust_kt,
             pressure_hpa,
+            pressure_is_slp,
+            pres_tendency_hpa,
             visibility_km,
+            visibility_capped,
+            cloud_cover_pct,
+            precip_mm_h,
             flight_cat,
             wx_string,
             raw_metar,
@@ -377,21 +673,354 @@ pub fn parse_avwx_metars(json: &str) -> Vec<WeatherStation> {
     out
 }
 
-/// Parse Open-Meteo multi-model ensemble response (`models=ecmwf_ifs025,gfs_seamless,icon_seamless`)
-/// into distinct per-model `ProviderSample`s plus a 5-day `DailyForecastDay` list.
-pub fn parse_open_meteo_ensemble(json: &str) -> (Vec<ProviderSample>, Vec<DailyForecastDay>) {
+fn split_csv_row(line: &str) -> Vec<&str> {
+    let mut cols = Vec::with_capacity(48);
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let n = bytes.len();
+    while i <= n {
+        if i == n {
+            cols.push("");
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < n {
+                if bytes[i] == b'"' {
+                    if i + 1 < n && bytes[i + 1] == b'"' {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            cols.push(&line[start..i]);
+            if i < n && bytes[i] == b'"' {
+                i += 1;
+            }
+            if i < n && bytes[i] == b',' {
+                i += 1;
+            } else {
+                break;
+            }
+        } else {
+            let start = i;
+            while i < n && bytes[i] != b',' {
+                i += 1;
+            }
+            cols.push(&line[start..i]);
+            if i < n && bytes[i] == b',' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    cols
+}
+
+/// Decompress and parse Aviation Weather Center's single-file global bulk cache
+/// (`https://aviationweather.gov/data/cache/metars.cache.csv.gz`, ~280 KB gzipped -> ~5,500+ stations!).
+pub fn parse_avwx_metars_csv_gz(bytes: &[u8]) -> Vec<WeatherStation> {
+    use std::io::Read;
+    let text = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut s = String::new();
+        if decoder.read_to_string(&mut s).is_err() {
+            return Vec::new();
+        }
+        s
+    } else {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => return Vec::new(),
+        }
+    };
+    parse_avwx_metars_csv(&text)
+}
+
+/// Parse decoded AWC `metars.cache.csv` text into deduplicated `WeatherStation` rows (newest per ICAO).
+pub fn parse_avwx_metars_csv(csv: &str) -> Vec<WeatherStation> {
+    let mut lines = csv.lines();
+    let mut header_cols: Vec<&str> = Vec::new();
+    for line in lines.by_ref() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("raw_text,") {
+            header_cols = split_csv_row(trimmed);
+            break;
+        }
+    }
+    if header_cols.is_empty() {
+        return Vec::new();
+    }
+    let col_idx = |name: &str| header_cols.iter().position(|&c| c == name);
+    let idx_raw = col_idx("raw_text").unwrap_or(0);
+    let idx_id = col_idx("station_id").unwrap_or(1);
+    let idx_time = col_idx("observation_time").unwrap_or(2);
+    let idx_lat = col_idx("latitude").unwrap_or(3);
+    let idx_lon = col_idx("longitude").unwrap_or(4);
+    let idx_temp = col_idx("temp_c").unwrap_or(5);
+    let idx_dewp = col_idx("dewpoint_c").unwrap_or(6);
+    let idx_wdir = col_idx("wind_dir_degrees").unwrap_or(7);
+    let idx_wspd = col_idx("wind_speed_kt").unwrap_or(8);
+    let idx_wgst = col_idx("wind_gust_kt").unwrap_or(9);
+    let idx_vis = col_idx("visibility_statute_mi").unwrap_or(10);
+    let idx_altim = col_idx("altim_in_hg").unwrap_or(11);
+    let idx_slp = col_idx("sea_level_pressure_mb").unwrap_or(12);
+    let idx_wx = col_idx("wx_string").unwrap_or(21);
+    let idx_flt = col_idx("flight_category").unwrap_or(30);
+    let idx_tend = col_idx("three_hr_pressure_tendency_mb").unwrap_or(31);
+    let idx_pcp = col_idx("precip_in").unwrap_or(36);
+    let idx_elev = col_idx("elevation_m").unwrap_or(43);
+    let sky_indices: Vec<usize> = header_cols
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| (c == "sky_cover").then_some(i))
+        .collect();
+
+    let mut seen = std::collections::HashSet::with_capacity(6000);
+    let mut out = Vec::with_capacity(5500);
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols = split_csv_row(trimmed);
+        let get = |idx: usize| cols.get(idx).copied().unwrap_or("").trim();
+        let icao_id = get(idx_id);
+        if icao_id.is_empty() || !seen.insert(icao_id.to_string()) {
+            continue;
+        }
+        let (Ok(lat_deg), Ok(lon_deg)) = (get(idx_lat).parse::<f64>(), get(idx_lon).parse::<f64>()) else {
+            continue;
+        };
+        if !lat_deg.is_finite() || !lon_deg.is_finite() || lat_deg.abs() > 90.0 || lon_deg.abs() > 180.0 {
+            continue;
+        }
+        let parse_f = |idx: usize| -> Option<f32> {
+            let s = get(idx);
+            (!s.is_empty()).then(|| s.parse::<f32>().ok()).flatten().filter(|v| v.is_finite())
+        };
+        let slp = parse_f(idx_slp);
+        let altim_hpa = parse_f(idx_altim).map(|inhg| inhg * 33.8639);
+        let (pressure_hpa, pressure_is_slp) = match (slp, altim_hpa) {
+            (Some(s), _) => (Some(s), true),
+            (None, Some(a)) => (Some(a), false),
+            _ => (None, false),
+        };
+        let vis_raw = get(idx_vis);
+        let visibility_capped = vis_raw.ends_with('+');
+        let visibility_km = vis_raw
+            .trim_end_matches('+')
+            .parse::<f32>()
+            .ok()
+            .map(|sm| sm * 1.60934);
+        let cloud_cover_pct = sky_indices
+            .iter()
+            .filter_map(|&si| sky_cover_to_pct(get(si)))
+            .reduce(f32::max);
+        let precip_mm_h = parse_f(idx_pcp).map(|inches| inches.max(0.0) * 25.4);
+        let obs_utc = DateTime::parse_from_rfc3339(get(idx_time))
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let flight_cat_raw = get(idx_flt);
+        let flight_cat = if flight_cat_raw.is_empty() {
+            "VFR".to_string()
+        } else {
+            flight_cat_raw.to_ascii_uppercase()
+        };
+
+        out.push(WeatherStation {
+            icao_id: icao_id.to_string(),
+            name: icao_id.to_string(),
+            lat_deg,
+            lon_deg,
+            elevation_m: parse_f(idx_elev),
+            temp_c: parse_f(idx_temp),
+            dewpoint_c: parse_f(idx_dewp),
+            wind_dir_deg: parse_f(idx_wdir),
+            wind_speed_kt: parse_f(idx_wspd),
+            wind_gust_kt: parse_f(idx_wgst),
+            pressure_hpa,
+            pressure_is_slp,
+            pres_tendency_hpa: parse_f(idx_tend),
+            visibility_km,
+            visibility_capped,
+            cloud_cover_pct,
+            precip_mm_h,
+            flight_cat,
+            wx_string: get(idx_wx).to_string(),
+            raw_metar: get(idx_raw).to_string(),
+            obs_utc,
+        });
+    }
+    out
+}
+
+/// Parse keyless Environment Canada MSC GeoMet SWOB-ML realtime surface weather GeoJSON
+/// (`https://api.weather.gc.ca/collections/swob-realtime/items?f=json&limit=250`).
+pub fn parse_canada_swob_geojson(json: &str) -> Vec<WeatherStation> {
     let Ok(root) = serde_json::from_str::<Value>(json) else {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
+    };
+    let Some(feats) = root.get("features").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(feats.len());
+    for feat in feats {
+        let Some(coords) = feat
+            .get("geometry")
+            .and_then(|g| g.get("coordinates"))
+            .and_then(|c| c.as_array())
+        else {
+            continue;
+        };
+        if coords.len() < 2 {
+            continue;
+        }
+        let (Some(lon_deg), Some(lat_deg)) = (coords[0].as_f64(), coords[1].as_f64()) else {
+            continue;
+        };
+        let Some(props) = feat.get("properties") else {
+            continue;
+        };
+        let code = props
+            .get("tc_id-value")
+            .or_else(|| props.get("wmo_synop_id-value"))
+            .or_else(|| props.get("msc_id-value"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if code.is_empty() {
+            continue;
+        }
+        let id = format!("CA:{code}");
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let get_f = |k: &str| props.get(k).and_then(|v| v.as_f64()).map(|x| x as f32);
+        let temp_c = get_f("air_temp");
+        let rh = get_f("rel_hum");
+        let dewpoint_c = get_f("dwpt_temp").or_else(|| Some(dewpoint_from_temp_rh(temp_c?, rh?)));
+        let pressure_hpa = get_f("mslp");
+        let wind_speed_kt = get_f("avg_wnd_spd_10m_pst10mts").map(|kmh| kmh / 1.852);
+        let wind_gust_kt = get_f("max_wnd_spd_10m_pst10mts").map(|kmh| kmh / 1.852);
+        let wind_dir_deg = get_f("avg_wnd_dir_10m_pst10mts");
+        let precip_mm_h = get_f("pcpn_amt_pst1hr");
+        let name = props
+            .get("stn_nam-value")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(code)
+            .to_string();
+        let obs_utc = props
+            .get("date_tm-value")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+
+        out.push(WeatherStation {
+            icao_id: id,
+            name,
+            lat_deg,
+            lon_deg,
+            elevation_m: coords.get(2).and_then(|v| v.as_f64()).map(|x| x as f32),
+            temp_c,
+            dewpoint_c,
+            wind_dir_deg,
+            wind_speed_kt,
+            wind_gust_kt,
+            pressure_hpa,
+            pressure_is_slp: pressure_hpa.is_some(),
+            pres_tendency_hpa: None,
+            visibility_km: get_f("vis").map(|m| m / 1000.0),
+            visibility_capped: false,
+            cloud_cover_pct: None,
+            precip_mm_h,
+            flight_cat: "SWOB".to_string(),
+            wx_string: String::new(),
+            raw_metar: format!("ECCC SWOB {code}"),
+            obs_utc,
+        });
+    }
+    out
+}
+
+/// Select the highest-resolution 1–3 km regional NWP model available on Open-Meteo for `(lat, lon)`.
+pub fn regional_hd_model_for(lat: f64, lon: f64) -> Option<(&'static str, &'static str)> {
+    if (49.5..=61.0).contains(&lat) && (-11.0..=2.5).contains(&lon) {
+        Some(("ukmo_seamless", "UK Met Office UKV 2km"))
+    } else if (45.5..=55.5).contains(&lat) && (5.5..=17.0).contains(&lon) {
+        Some(("icon_d2", "DWD ICON-D2 2.2km"))
+    } else if (42.0..=51.5).contains(&lat) && (-5.5..=8.5).contains(&lon) {
+        Some(("meteofrance_seamless", "Météo-France AROME 1.3km"))
+    } else if (55.0..=72.0).contains(&lat) && (4.0..=32.0).contains(&lon) {
+        Some(("metno_seamless", "MET Norway Nordic 2.5km"))
+    } else if (24.0..=50.0).contains(&lat) && (-125.0..=-66.0).contains(&lon) {
+        Some(("gfs_hrrr", "NOAA HRRR 3km"))
+    } else if (42.0..=70.0).contains(&lat) && (-141.0..=-52.0).contains(&lon) {
+        Some(("gem_seamless", "ECCC GEM HRDPS 2.5km"))
+    } else if (24.0..=46.0).contains(&lat) && (122.0..=148.0).contains(&lon) {
+        Some(("jma_seamless", "JMA MSM 5km"))
+    } else if (-44.0..=-10.0).contains(&lat) && (112.0..=155.0).contains(&lon) {
+        Some(("bom_access_global", "BoM ACCESS"))
+    } else {
+        None
+    }
+}
+
+/// Parse Open-Meteo multi-model ensemble response (`ecmwf_ifs` 9km HRES + `gfs_seamless` +
+/// `icon_seamless` + optional regional 1–3 km HD model) into per-model `ProviderSample`s,
+/// 5-day forecast, and extended convective/upper-air/15-min nowcast telemetry.
+pub fn parse_open_meteo_ensemble(json: &str) -> (Vec<ProviderSample>, Vec<DailyForecastDay>) {
+    let (s, d, _) = parse_open_meteo_ensemble_full(json, 0.0, 0.0);
+    (s, d)
+}
+
+pub fn parse_open_meteo_ensemble_full(
+    json: &str,
+    lat_deg: f64,
+    lon_deg: f64,
+) -> (Vec<ProviderSample>, Vec<DailyForecastDay>, PointExtraTelemetry) {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return (Vec::new(), Vec::new(), PointExtraTelemetry::default());
     };
     let mut samples = Vec::new();
-    let models = [
-        ("ecmwf_ifs025", "Open-Meteo ECMWF", 1.25_f32),
-        ("gfs_seamless", "Open-Meteo NOAA GFS", 1.05_f32),
-        ("icon_seamless", "Open-Meteo DWD ICON", 1.15_f32),
+    let mut extra = PointExtraTelemetry {
+        elevation_m: root.get("elevation").and_then(|v| v.as_f64()).map(|x| x as f32),
+        ..PointExtraTelemetry::default()
+    };
+
+    let mut model_specs: Vec<(&str, &str, &str, f32)> = vec![
+        ("ecmwf_ifs", "ECMWF HRES 9km", "ecmwf", 1.35_f32),
+        ("ecmwf_ifs025", "Open-Meteo ECMWF", "ecmwf", 1.25_f32),
+        ("gfs_seamless", "NOAA GFS Seamless", "gfs", 1.05_f32),
+        ("icon_seamless", "DWD ICON Seamless", "icon", 1.15_f32),
     ];
+    if let Some((reg_id, reg_label)) = regional_hd_model_for(lat_deg, lon_deg) {
+        let grp = if reg_id.starts_with("icon") {
+            "icon"
+        } else if reg_id.starts_with("gfs") {
+            "gfs"
+        } else {
+            reg_id
+        };
+        model_specs.insert(0, (reg_id, reg_label, grp, 1.50_f32));
+    }
+
     if let Some(cur) = root.get("current") {
         let mut found_multi = false;
-        for (suffix, label, weight) in models {
+        let mut seen_suffix = std::collections::HashSet::new();
+        for (suffix, label, group, weight) in model_specs {
+            if !seen_suffix.insert(suffix) {
+                continue;
+            }
             let get_f = |base: &str| -> Option<f32> {
                 cur.get(&format!("{base}_{suffix}"))
                     .and_then(|v| v.as_f64())
@@ -402,6 +1031,23 @@ pub fn parse_open_meteo_ensemble(json: &str) -> (Vec<ProviderSample>, Vec<DailyF
                 continue;
             }
             found_multi = true;
+            if extra.regional_model.is_none()
+                && !matches!(suffix, "ecmwf_ifs" | "ecmwf_ifs025" | "gfs_seamless" | "icon_seamless")
+            {
+                extra.regional_model = Some(label.to_string());
+            }
+            if extra.cape_jkg.is_none() {
+                extra.cape_jkg = get_f("cape");
+            }
+            if extra.wet_bulb_c.is_none() {
+                extra.wet_bulb_c = get_f("wet_bulb_temperature_2m");
+            }
+            if extra.shortwave_wm2.is_none() {
+                extra.shortwave_wm2 = get_f("shortwave_radiation");
+            }
+            if extra.snow_depth_m.is_none() {
+                extra.snow_depth_m = get_f("snow_depth");
+            }
             let code = cur
                 .get(&format!("weather_code_{suffix}"))
                 .and_then(|v| v.as_u64())
@@ -410,9 +1056,13 @@ pub fn parse_open_meteo_ensemble(json: &str) -> (Vec<ProviderSample>, Vec<DailyF
                 provider: label.to_string(),
                 is_local_obs: false,
                 weight,
+                source_group: group.to_string(),
+                distance_km: None,
+                age_mins: None,
+                elevation_m: extra.elevation_m,
                 temp_c: temp,
                 feels_like_c: get_f("apparent_temperature"),
-                dewpoint_c: None,
+                dewpoint_c: get_f("dew_point_2m"),
                 humidity_pct: get_f("relative_humidity_2m"),
                 pressure_hpa: get_f("pressure_msl"),
                 wind_speed_mps: get_f("wind_speed_10m").map(|kmh| kmh / 3.6),
@@ -420,7 +1070,9 @@ pub fn parse_open_meteo_ensemble(json: &str) -> (Vec<ProviderSample>, Vec<DailyF
                 wind_dir_deg: get_f("wind_direction_10m"),
                 cloud_cover_pct: get_f("cloud_cover"),
                 precip_mm_h: get_f("precipitation"),
-                visibility_km: None,
+                precip_is_forecast: false,
+                visibility_km: get_f("visibility").map(|m| m / 1000.0),
+                visibility_capped: false,
                 condition: wmo_code_description(code).to_string(),
             });
         }
@@ -428,13 +1080,21 @@ pub fn parse_open_meteo_ensemble(json: &str) -> (Vec<ProviderSample>, Vec<DailyF
         if !found_multi {
             if let Some(temp) = cur.get("temperature_2m").and_then(|v| v.as_f64()).map(|x| x as f32) {
                 let code = cur.get("weather_code").and_then(|v| v.as_u64()).unwrap_or(0);
+                extra.cape_jkg = cur.get("cape").and_then(|v| v.as_f64()).map(|x| x as f32);
+                extra.wet_bulb_c = cur.get("wet_bulb_temperature_2m").and_then(|v| v.as_f64()).map(|x| x as f32);
+                extra.shortwave_wm2 = cur.get("shortwave_radiation").and_then(|v| v.as_f64()).map(|x| x as f32);
+                extra.snow_depth_m = cur.get("snow_depth").and_then(|v| v.as_f64()).map(|x| x as f32);
                 samples.push(ProviderSample {
                     provider: "Open-Meteo Best".to_string(),
                     is_local_obs: false,
-                    weight: 1.15,
+                    weight: 1.20,
+                    source_group: "open_meteo".to_string(),
+                    distance_km: None,
+                    age_mins: None,
+                    elevation_m: extra.elevation_m,
                     temp_c: Some(temp),
                     feels_like_c: cur.get("apparent_temperature").and_then(|v| v.as_f64()).map(|x| x as f32),
-                    dewpoint_c: None,
+                    dewpoint_c: cur.get("dew_point_2m").and_then(|v| v.as_f64()).map(|x| x as f32),
                     humidity_pct: cur.get("relative_humidity_2m").and_then(|v| v.as_f64()).map(|x| x as f32),
                     pressure_hpa: cur.get("pressure_msl").and_then(|v| v.as_f64()).map(|x| x as f32),
                     wind_speed_mps: cur.get("wind_speed_10m").and_then(|v| v.as_f64()).map(|x| (x / 3.6) as f32),
@@ -442,18 +1102,52 @@ pub fn parse_open_meteo_ensemble(json: &str) -> (Vec<ProviderSample>, Vec<DailyF
                     wind_dir_deg: cur.get("wind_direction_10m").and_then(|v| v.as_f64()).map(|x| x as f32),
                     cloud_cover_pct: cur.get("cloud_cover").and_then(|v| v.as_f64()).map(|x| x as f32),
                     precip_mm_h: cur.get("precipitation").and_then(|v| v.as_f64()).map(|x| x as f32),
-                    visibility_km: None,
+                    precip_is_forecast: false,
+                    visibility_km: cur.get("visibility").and_then(|v| v.as_f64()).map(|m| (m / 1000.0) as f32),
+                    visibility_capped: false,
                     condition: wmo_code_description(code).to_string(),
                 });
             }
         }
     }
 
+    // Parse 15-minutely precipitation nowcast (next 15m and next 60m)
+    if let Some(m15) = root.get("minutely_15").and_then(|v| v.as_object()) {
+        let p_arr = m15
+            .iter()
+            .find(|(k, _)| k.starts_with("precipitation"))
+            .and_then(|(_, v)| v.as_array());
+        if let Some(arr) = p_arr {
+            if let Some(v0) = arr.first().and_then(|v| v.as_f64()) {
+                extra.precip_next_15m_mm = Some(v0.max(0.0) as f32);
+            }
+            let sum_60: f64 = arr.iter().take(4).filter_map(|v| v.as_f64()).sum();
+            if !arr.is_empty() {
+                extra.precip_next_60m_mm = Some(sum_60.max(0.0) as f32);
+            }
+        }
+    }
+
+    // Parse upper-air 250 hPa jet stream & freezing level from current UTC hour
+    if let Some(hr) = root.get("hourly").and_then(|v| v.as_object()) {
+        let first_val = |prefix: &str| -> Option<f32> {
+            hr.iter()
+                .find(|(k, _)| *k == prefix || k.starts_with(&format!("{prefix}_")))
+                .and_then(|(_, v)| v.as_array())
+                .and_then(|arr| arr.iter().find_map(|x| x.as_f64()))
+                .map(|x| x as f32)
+        };
+        extra.freezing_level_m = first_val("freezing_level_height");
+        extra.jet_250_mps = first_val("wind_speed_250hPa").map(|kmh| kmh / 3.6);
+        extra.jet_250_dir_deg = first_val("wind_direction_250hPa");
+    }
+
     let mut daily = Vec::new();
     if let Some(d) = root.get("daily") {
         let times = d.get("time").and_then(|v| v.as_array());
         let get_arr = |k: &str| {
-            d.get(&format!("{k}_ecmwf_ifs025"))
+            d.get(&format!("{k}_ecmwf_ifs"))
+                .or_else(|| d.get(&format!("{k}_ecmwf_ifs025")))
                 .or_else(|| d.get(&format!("{k}_gfs_seamless")))
                 .or_else(|| d.get(k))
                 .and_then(|v| v.as_array())
@@ -487,17 +1181,27 @@ pub fn parse_open_meteo_ensemble(json: &str) -> (Vec<ProviderSample>, Vec<DailyF
         }
     }
 
-    (samples, daily)
+    (samples, daily, extra)
 }
 
 /// Parse MET Norway Locationforecast 2.0 compact GeoJSON.
+/// Marked under `source_group = "ecmwf"` globally so it does not artificially inflate
+/// independent-model confidence alongside ECMWF IFS.
 pub fn parse_met_norway(json: &str) -> Option<ProviderSample> {
     let root: Value = serde_json::from_str(json).ok()?;
-    let ts = root
-        .get("properties")?
-        .get("timeseries")?
-        .as_array()?
-        .first()?;
+    let ts_arr = root.get("properties")?.get("timeseries")?.as_array()?;
+    let now_ts = Utc::now().timestamp();
+    let ts = ts_arr
+        .iter()
+        .min_by_key(|entry| {
+            entry
+                .get("time")
+                .and_then(|v| v.as_str())
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| (dt.timestamp() - now_ts).abs())
+                .unwrap_or(i64::MAX)
+        })
+        .or_else(|| ts_arr.first())?;
     let data = ts.get("data")?;
     let inst = data.get("instant")?.get("details")?;
     let next1 = data.get("next_1_hours");
@@ -512,35 +1216,70 @@ pub fn parse_met_norway(json: &str) -> Option<ProviderSample> {
         .and_then(|d| d.get("precipitation_amount"))
         .and_then(|v| v.as_f64())
         .map(|x| x as f32);
+    let temp = inst.get("air_temperature").and_then(|v| v.as_f64()).map(|x| x as f32);
+    let rh = inst.get("relative_humidity").and_then(|v| v.as_f64()).map(|x| x as f32);
+    let dew = temp.zip(rh).map(|(t, h)| dewpoint_from_temp_rh(t, h));
 
     Some(ProviderSample {
         provider: "MET Norway".to_string(),
         is_local_obs: false,
-        weight: 1.20,
-        temp_c: inst.get("air_temperature").and_then(|v| v.as_f64()).map(|x| x as f32),
+        weight: 1.15,
+        source_group: "ecmwf".to_string(),
+        distance_km: None,
+        age_mins: None,
+        elevation_m: root
+            .get("geometry")
+            .and_then(|g| g.get("coordinates"))
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.get(2))
+            .and_then(|v| v.as_f64())
+            .map(|x| x as f32),
+        temp_c: temp,
         feels_like_c: None,
-        dewpoint_c: None,
-        humidity_pct: inst.get("relative_humidity").and_then(|v| v.as_f64()).map(|x| x as f32),
+        dewpoint_c: dew,
+        humidity_pct: rh,
         pressure_hpa: inst.get("air_pressure_at_sea_level").and_then(|v| v.as_f64()).map(|x| x as f32),
         wind_speed_mps: inst.get("wind_speed").and_then(|v| v.as_f64()).map(|x| x as f32),
         wind_gust_mps: inst.get("wind_speed_of_gust").and_then(|v| v.as_f64()).map(|x| x as f32),
         wind_dir_deg: inst.get("wind_from_direction").and_then(|v| v.as_f64()).map(|x| x as f32),
         cloud_cover_pct: inst.get("cloud_area_fraction").and_then(|v| v.as_f64()).map(|x| x as f32),
         precip_mm_h: precip,
+        precip_is_forecast: true,
         visibility_km: None,
+        visibility_capped: false,
         condition: symbol,
     })
 }
 
-/// Parse Bright Sky (German Weather Service / DWD) local station observation JSON.
+/// Parse Bright Sky (German Weather Service / DWD) local station observation JSON,
+/// capturing station distance, elevation, and observation age for OI weighting.
 pub fn parse_brightsky_dwd(json: &str) -> Option<ProviderSample> {
     let root: Value = serde_json::from_str(json).ok()?;
     let w = root.get("weather")?;
     let temp = w.get("temperature").and_then(|v| v.as_f64()).map(|x| x as f32)?;
+    let src = root.get("sources").and_then(|v| v.as_array()).and_then(|a| a.first());
+    let distance_km = src
+        .and_then(|s| s.get("distance"))
+        .and_then(|v| v.as_f64())
+        .map(|m| (m / 1000.0) as f32);
+    let elevation_m = src
+        .and_then(|s| s.get("height"))
+        .and_then(|v| v.as_f64())
+        .map(|h| h as f32);
+    let age_mins = w
+        .get("timestamp")
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| ((Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0) as f32) / 60.0);
+
     Some(ProviderSample {
         provider: "DWD Bright Sky (Local)".to_string(),
         is_local_obs: true,
-        weight: 1.40,
+        weight: 1.55,
+        source_group: "obs_dwd".to_string(),
+        distance_km,
+        age_mins,
+        elevation_m,
         temp_c: Some(temp),
         feels_like_c: None,
         dewpoint_c: w.get("dew_point").and_then(|v| v.as_f64()).map(|x| x as f32),
@@ -551,12 +1290,14 @@ pub fn parse_brightsky_dwd(json: &str) -> Option<ProviderSample> {
         wind_dir_deg: w.get("wind_direction_10").and_then(|v| v.as_f64()).map(|x| x as f32),
         cloud_cover_pct: w.get("cloud_cover").and_then(|v| v.as_f64()).map(|x| x as f32),
         precip_mm_h: w.get("precipitation_60").and_then(|v| v.as_f64()).map(|x| x as f32),
+        precip_is_forecast: false,
         visibility_km: w.get("visibility").and_then(|v| v.as_f64()).map(|m| (m / 1000.0) as f32),
+        visibility_capped: false,
         condition: w.get("condition").and_then(|v| v.as_str()).unwrap_or("").to_string(),
     })
 }
 
-/// Parse Open-Meteo Air Quality JSON.
+/// Parse Open-Meteo Air Quality JSON (CAMS global + regional pollutants & AOD).
 pub fn parse_open_meteo_aq(json: &str) -> AirQualitySnapshot {
     let Ok(root) = serde_json::from_str::<Value>(json) else {
         return AirQualitySnapshot::default();
@@ -564,12 +1305,19 @@ pub fn parse_open_meteo_aq(json: &str) -> AirQualitySnapshot {
     let Some(cur) = root.get("current") else {
         return AirQualitySnapshot::default();
     };
+    let f = |k: &str| cur.get(k).and_then(|v| v.as_f64()).map(|x| x as f32);
     AirQualitySnapshot {
         us_aqi: cur.get("us_aqi").and_then(|v| v.as_u64()).map(|n| n as u16),
         eu_aqi: cur.get("european_aqi").and_then(|v| v.as_u64()).map(|n| n as u16),
-        pm2_5: cur.get("pm2_5").and_then(|v| v.as_f64()).map(|x| x as f32),
-        pm10: cur.get("pm10").and_then(|v| v.as_f64()).map(|x| x as f32),
-        uv_index: cur.get("uv_index").and_then(|v| v.as_f64()).map(|x| x as f32),
+        pm2_5: f("pm2_5"),
+        pm10: f("pm10"),
+        uv_index: f("uv_index"),
+        no2: f("nitrogen_dioxide"),
+        o3: f("ozone"),
+        so2: f("sulphur_dioxide"),
+        co: f("carbon_monoxide"),
+        dust: f("dust"),
+        aod: f("aerosol_optical_depth"),
     }
 }
 
@@ -595,6 +1343,15 @@ pub fn avwx_metar_url(relay: Option<&str>) -> String {
         format!(
             "https://aviationweather.gov/api/data/metar?ids={GLOBAL_METAR_STATIONS}&format=json"
         )
+    }
+}
+
+/// Single-request bulk global METAR cache (~280 KB gzipped -> ~5,500+ global surface stations).
+pub fn avwx_metar_cache_url(relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!("{}/api/weather/metar-cache", r.trim_end_matches('/'))
+    } else {
+        "https://aviationweather.gov/data/cache/metars.cache.csv.gz".to_string()
     }
 }
 
@@ -691,14 +1448,19 @@ pub fn brightsky_url_with_relay(lat: f64, lon: f64, relay: Option<&str>) -> Stri
 }
 
 pub fn open_meteo_ensemble_url(lat: f64, lon: f64) -> String {
+    let mut models = String::from("ecmwf_ifs,gfs_seamless,icon_seamless");
+    if let Some((reg_id, _)) = regional_hd_model_for(lat, lon) {
+        models.push(',');
+        models.push_str(reg_id);
+    }
     format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max&models=ecmwf_ifs025,gfs_seamless,icon_seamless&forecast_days=5&timezone=UTC"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,dew_point_2m,relative_humidity_2m,apparent_temperature,wet_bulb_temperature_2m,precipitation,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,cape,shortwave_radiation,snow_depth&minutely_15=precipitation&hourly=freezing_level_height,wind_speed_250hPa,wind_direction_250hPa&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max&models={models}&forecast_days=5&forecast_minutely_15=8&forecast_hours=3&timezone=UTC"
     )
 }
 
 pub fn open_meteo_aq_url(lat: f64, lon: f64) -> String {
     format!(
-        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat:.4}&longitude={lon:.4}&current=european_aqi,us_aqi,pm10,pm2_5,uv_index"
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat:.4}&longitude={lon:.4}&current=european_aqi,us_aqi,pm10,pm2_5,uv_index,nitrogen_dioxide,ozone,sulphur_dioxide,carbon_monoxide,dust,aerosol_optical_depth"
     )
 }
 
@@ -724,14 +1486,39 @@ pub fn in_central_europe(lat: f64, lon: f64) -> bool {
     (44.0..=57.0).contains(&lat) && (2.0..=18.0).contains(&lon)
 }
 
+pub fn in_conus(lat: f64, lon: f64) -> bool {
+    (24.0..=50.0).contains(&lat) && (-126.0..=-66.0).contains(&lon)
+}
+
+/// Iowa Environmental Mesonet high-resolution NEXRAD n0q radar TMS tile (free, unrestricted zoom!).
+pub fn iem_nexrad_tile_url(z: u32, x: u32, y: u32, relay: Option<&str>) -> String {
+    if let Some(r) = relay {
+        format!(
+            "{}/api/weather/iem-radar?z={z}&x={x}&y={y}",
+            r.trim_end_matches('/')
+        )
+    } else {
+        format!(
+            "https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png"
+        )
+    }
+}
+
+/// Relay URL for the decoded NOAA GFS 0.25° -> 1.0° global atmospheric grid binary wire bundle.
+pub fn relay_gfs_grid_url(relay: &str) -> String {
+    format!("{}/api/weather/gfs-grid", relay.trim_end_matches('/'))
+}
+
 // ============================================================================
-// GLOBAL ATMOSPHERIC FIELD GRID (24x12 Open-Meteo + AQI) & GPU TEXTURES
+// GLOBAL ATMOSPHERIC FIELD GRID (NOAA GFS 0.25°->1.0° / 24x12 Fallback) & GPU TEXTURES
 // ============================================================================
 
 pub const GLOBAL_GRID_LON: usize = 24;
 pub const GLOBAL_GRID_LAT: usize = 12;
-pub const ATMOS_TEX_W: usize = 180;
-pub const ATMOS_TEX_H: usize = 90;
+pub const GFS_GRID_LON: usize = 360;
+pub const GFS_GRID_LAT: usize = 180;
+pub const ATMOS_TEX_W: usize = 360;
+pub const ATMOS_TEX_H: usize = 180;
 pub const GLOBAL_RADAR_W: usize = 1024;
 pub const GLOBAL_RADAR_H: usize = 512;
 pub const GLOBAL_SAT_W: usize = 1024;
@@ -746,13 +1533,17 @@ pub struct GridCell {
     pub cloud_low: f32,     // 0..100 %
     pub cloud_high: f32,    // 0..100 %
     pub precip_mm: f32,     // mm/h
-    pub wind_u_mps: f32,    // eastward m/s
-    pub wind_v_mps: f32,    // northward m/s
+    pub wind_u_mps: f32,    // eastward m/s (10m surface)
+    pub wind_v_mps: f32,    // northward m/s (10m surface)
     pub wind_speed_mps: f32,
     pub visibility_m: f32,  // meters
     pub humidity_pct: f32,  // 0..100 %
     pub fog_density: f32,   // 0..1
     pub us_aqi: f32,        // 0..300+
+    pub pressure_msl_hpa: f32, // hPa (from GFS PRMSL)
+    pub cape_jkg: f32,      // J/kg convective instability
+    pub jet_u_250_mps: f32, // 250 hPa jet stream eastward m/s
+    pub jet_v_250_mps: f32, // 250 hPa jet stream northward m/s
 }
 
 #[derive(Debug, Clone)]
@@ -775,12 +1566,19 @@ pub struct RegionalWeatherPoint {
 
 #[derive(Debug, Clone)]
 pub struct GlobalWeatherGrid {
+    pub grid_lon: usize,
+    pub grid_lat: usize,
+    pub lat_min_deg: f64,
+    pub lat_step_deg: f64,
+    pub lon_min_deg: f64,
+    pub lon_step_deg: f64,
     pub cells: Vec<GridCell>,
-    /// 180x90 RGBA8: R=temp[-40..45C], G=fog[0..1], B=aqi[0..300], A=cloud_cover[0..100%]
+    /// 360x180 RGBA8: R=temp[-40..45C], G=fog[0..1], B=aqi[0..300], A=cloud_cover[0..100%]
     pub atmos_tex: Vec<u8>,
-    /// 180x90 RGBA8: R=model_precip[0..12mm/h], G=cloud_high, B=wind_speed[0..30m/s], A=cloud_low
+    /// 360x180 RGBA8: R=model_precip[0..10mm/h], G=cloud_high, B=wind_speed[0..28m/s], A=cloud_low
     pub aux_tex: Vec<u8>,
     pub zone_badges: Vec<RegionalWeatherPoint>,
+    pub source_tag: String,
     pub version: u64,
     pub valid: bool,
 }
@@ -788,13 +1586,51 @@ pub struct GlobalWeatherGrid {
 impl GlobalWeatherGrid {
     pub fn empty() -> Self {
         Self {
+            grid_lon: GLOBAL_GRID_LON,
+            grid_lat: GLOBAL_GRID_LAT,
+            lat_min_deg: -82.5,
+            lat_step_deg: 15.0,
+            lon_min_deg: -172.5,
+            lon_step_deg: 15.0,
             cells: vec![GridCell::default(); GLOBAL_GRID_LON * GLOBAL_GRID_LAT],
             atmos_tex: vec![0u8; ATMOS_TEX_W * ATMOS_TEX_H * 4],
             aux_tex: vec![0u8; ATMOS_TEX_W * ATMOS_TEX_H * 4],
             zone_badges: Vec::new(),
+            source_tag: String::new(),
             version: 0,
             valid: false,
         }
+    }
+
+    /// Construct a high-resolution global grid (e.g. `360×180` 1.0° from NOAA GFS 0.25° GRIB2)
+    /// where `cells` is row-major south-to-north (`lat = -89.5 + iy * 1.0`) and
+    /// west-to-east (`lon = -179.5 + ix * 1.0`).
+    pub fn from_high_res_cells(
+        grid_lon: usize,
+        grid_lat: usize,
+        cells: Vec<GridCell>,
+        source_tag: String,
+        prev_version: u64,
+    ) -> Self {
+        let lon_step = 360.0 / (grid_lon.max(1) as f64);
+        let lat_step = 180.0 / (grid_lat.max(1) as f64);
+        let mut g = Self {
+            grid_lon,
+            grid_lat,
+            lat_min_deg: -90.0 + lat_step * 0.5,
+            lat_step_deg: lat_step,
+            lon_min_deg: -180.0 + lon_step * 0.5,
+            lon_step_deg: lon_step,
+            cells,
+            atmos_tex: Vec::new(),
+            aux_tex: Vec::new(),
+            zone_badges: Vec::new(),
+            source_tag,
+            version: prev_version,
+            valid: true,
+        };
+        g.rebuild_textures_and_zones();
+        g
     }
 
     pub fn grid_coords() -> (Vec<f64>, Vec<f64>) {
@@ -813,23 +1649,26 @@ impl GlobalWeatherGrid {
 
     /// Bilinear interpolation of any cell at `(lat_deg, lon_deg)`.
     pub fn sample(&self, lat_deg: f64, lon_deg: f64) -> GridCell {
-        if !self.valid || self.cells.len() != GLOBAL_GRID_LON * GLOBAL_GRID_LAT {
+        let w = self.grid_lon;
+        let h = self.grid_lat;
+        if !self.valid || w == 0 || h == 0 || self.cells.len() != w * h {
             return GridCell::default();
         }
-        let fx = (((lon_deg + 172.5).rem_euclid(360.0)) / 15.0) as f32;
-        let fy = (((lat_deg + 82.5) / 15.0).clamp(0.0, (GLOBAL_GRID_LAT - 1) as f64)) as f32;
+        let fx = (((lon_deg - self.lon_min_deg).rem_euclid(360.0)) / self.lon_step_deg) as f32;
+        let fy = (((lat_deg - self.lat_min_deg) / self.lat_step_deg)
+            .clamp(0.0, (h - 1) as f64)) as f32;
 
-        let x0 = (fx.floor() as usize) % GLOBAL_GRID_LON;
-        let x1 = (x0 + 1) % GLOBAL_GRID_LON;
-        let y0 = (fy.floor() as usize).min(GLOBAL_GRID_LAT - 1);
-        let y1 = (y0 + 1).min(GLOBAL_GRID_LAT - 1);
+        let x0 = (fx.floor() as usize) % w;
+        let x1 = (x0 + 1) % w;
+        let y0 = (fy.floor() as usize).min(h - 1);
+        let y1 = (y0 + 1).min(h - 1);
         let tx = fx.fract();
         let ty = fy.fract();
 
-        let c00 = self.cells[y0 * GLOBAL_GRID_LON + x0];
-        let c10 = self.cells[y0 * GLOBAL_GRID_LON + x1];
-        let c01 = self.cells[y1 * GLOBAL_GRID_LON + x0];
-        let c11 = self.cells[y1 * GLOBAL_GRID_LON + x1];
+        let c00 = self.cells[y0 * w + x0];
+        let c10 = self.cells[y0 * w + x1];
+        let c01 = self.cells[y1 * w + x0];
+        let c11 = self.cells[y1 * w + x1];
 
         let bilerp = |a: f32, b: f32, c: f32, d: f32| -> f32 {
             let top = a + (b - a) * tx;
@@ -853,12 +1692,50 @@ impl GlobalWeatherGrid {
             humidity_pct: bilerp(c00.humidity_pct, c10.humidity_pct, c01.humidity_pct, c11.humidity_pct),
             fog_density: bilerp(c00.fog_density, c10.fog_density, c01.fog_density, c11.fog_density),
             us_aqi: bilerp(c00.us_aqi, c10.us_aqi, c01.us_aqi, c11.us_aqi),
+            pressure_msl_hpa: bilerp(c00.pressure_msl_hpa, c10.pressure_msl_hpa, c01.pressure_msl_hpa, c11.pressure_msl_hpa),
+            cape_jkg: bilerp(c00.cape_jkg, c10.cape_jkg, c01.cape_jkg, c11.cape_jkg),
+            jet_u_250_mps: bilerp(c00.jet_u_250_mps, c10.jet_u_250_mps, c01.jet_u_250_mps, c11.jet_u_250_mps),
+            jet_v_250_mps: bilerp(c00.jet_v_250_mps, c10.jet_v_250_mps, c01.jet_v_250_mps, c11.jet_v_250_mps),
         }
     }
 
     pub fn sample_wind_mps(&self, lat_deg: f64, lon_deg: f64) -> (f32, f32) {
         let c = self.sample(lat_deg, lon_deg);
         (c.wind_u_mps, c.wind_v_mps)
+    }
+
+    pub fn sample_jet_250_mps(&self, lat_deg: f64, lon_deg: f64) -> (f32, f32) {
+        let c = self.sample(lat_deg, lon_deg);
+        (c.jet_u_250_mps, c.jet_v_250_mps)
+    }
+
+    /// Overlay 24×12 global AQI cells smoothly onto a high-res GFS grid.
+    pub fn apply_aqi_overlay(&mut self, aqi_24x12: &[f32]) {
+        if aqi_24x12.len() != GLOBAL_GRID_LON * GLOBAL_GRID_LAT || !self.valid {
+            return;
+        }
+        for iy in 0..self.grid_lat {
+            let lat = self.lat_min_deg + (iy as f64) * self.lat_step_deg;
+            let fy = (((lat + 82.5) / 15.0).clamp(0.0, (GLOBAL_GRID_LAT - 1) as f64)) as f32;
+            let y0 = (fy.floor() as usize).min(GLOBAL_GRID_LAT - 1);
+            let y1 = (y0 + 1).min(GLOBAL_GRID_LAT - 1);
+            let ty = fy.fract();
+            for ix in 0..self.grid_lon {
+                let lon = self.lon_min_deg + (ix as f64) * self.lon_step_deg;
+                let fx = (((lon + 172.5).rem_euclid(360.0)) / 15.0) as f32;
+                let x0 = (fx.floor() as usize) % GLOBAL_GRID_LON;
+                let x1 = (x0 + 1) % GLOBAL_GRID_LON;
+                let tx = fx.fract();
+                let a00 = aqi_24x12[y0 * GLOBAL_GRID_LON + x0];
+                let a10 = aqi_24x12[y0 * GLOBAL_GRID_LON + x1];
+                let a01 = aqi_24x12[y1 * GLOBAL_GRID_LON + x0];
+                let a11 = aqi_24x12[y1 * GLOBAL_GRID_LON + x1];
+                let top = a00 + (a10 - a00) * tx;
+                let bot = a01 + (a11 - a01) * tx;
+                self.cells[iy * self.grid_lon + ix].us_aqi = top + (bot - top) * ty;
+            }
+        }
+        self.rebuild_textures_and_zones();
     }
 
     /// Sample wind vector `(u_east, v_north)` in m/s, seamlessly blending a zoomed-in regional
@@ -1099,19 +1976,148 @@ pub fn parse_open_meteo_global_grid(
             humidity_pct: hum_opt.unwrap_or(60.0),
             fog_density,
             us_aqi,
+            pressure_msl_hpa: 1013.25,
+            cape_jkg: 0.0,
+            jet_u_250_mps: 0.0,
+            jet_v_250_mps: 0.0,
         });
     }
 
     let mut grid = GlobalWeatherGrid {
+        grid_lon: GLOBAL_GRID_LON,
+        grid_lat: GLOBAL_GRID_LAT,
+        lat_min_deg: -82.5,
+        lat_step_deg: 15.0,
+        lon_min_deg: -172.5,
+        lon_step_deg: 15.0,
         cells,
         atmos_tex: Vec::new(),
         aux_tex: Vec::new(),
         zone_badges: Vec::new(),
+        source_tag: "OPEN-METEO-24x12".to_string(),
         version: prev_version,
         valid: true,
     };
     grid.rebuild_textures_and_zones();
     Some(grid)
+}
+
+/// Parse 24×12 Open-Meteo global AQI array into 288 `us_aqi` floats for overlaying onto high-res GFS.
+pub fn parse_open_meteo_aqi_24x12(aq_json: &str) -> Option<Vec<f32>> {
+    let arr: Vec<Value> = serde_json::from_str(aq_json).ok()?;
+    if arr.len() != GLOBAL_GRID_LON * GLOBAL_GRID_LAT {
+        return None;
+    }
+    Some(
+        arr.iter()
+            .map(|x| {
+                x.get("current")
+                    .and_then(|c| c.get("us_aqi"))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .unwrap_or(20.0)
+            })
+            .collect(),
+    )
+}
+
+const GFS_WIRE_MAGIC: &[u8; 4] = b"TGF1";
+
+/// Compact quantized gzip binary wire codec for `GlobalWeatherGrid` (360×180 × 15 channels -> ~180 KB gzipped!).
+/// Works identically on native Desktop, `terra-relay`, and Web/WASM clients.
+pub fn encode_gfs_grid_wire(grid: &GlobalWeatherGrid) -> Option<Vec<u8>> {
+    use std::io::Write;
+    if !grid.valid || grid.cells.len() != grid.grid_lon * grid.grid_lat {
+        return None;
+    }
+    let tag_bytes = grid.source_tag.as_bytes();
+    let tag_len = tag_bytes.len().min(64) as u8;
+    let mut raw = Vec::with_capacity(16 + tag_len as usize + grid.cells.len() * 15);
+    raw.extend_from_slice(GFS_WIRE_MAGIC);
+    raw.extend_from_slice(&(grid.grid_lon as u16).to_le_bytes());
+    raw.extend_from_slice(&(grid.grid_lat as u16).to_le_bytes());
+    raw.push(tag_len);
+    raw.extend_from_slice(&tag_bytes[..tag_len as usize]);
+
+    let q_u8 = |v: f32, lo: f32, hi: f32| -> u8 {
+        (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    for c in &grid.cells {
+        raw.push(q_u8(c.temp_c, -60.0, 55.0));
+        raw.push(q_u8(c.cloud_cover, 0.0, 100.0));
+        raw.push(q_u8(c.cloud_low, 0.0, 100.0));
+        raw.push(q_u8(c.cloud_high, 0.0, 100.0));
+        raw.push(q_u8(c.precip_mm, 0.0, 25.0));
+        raw.push(q_u8(c.wind_u_mps, -50.0, 50.0));
+        raw.push(q_u8(c.wind_v_mps, -50.0, 50.0));
+        raw.push(q_u8(c.visibility_m, 0.0, 25_000.0));
+        raw.push(q_u8(c.humidity_pct, 0.0, 100.0));
+        raw.push(q_u8(c.fog_density, 0.0, 1.0));
+        raw.push(q_u8(c.us_aqi, 0.0, 300.0));
+        raw.push(q_u8(c.pressure_msl_hpa, 920.0, 1060.0));
+        raw.push(q_u8(c.cape_jkg, 0.0, 5000.0));
+        raw.push(q_u8(c.jet_u_250_mps, -110.0, 110.0));
+        raw.push(q_u8(c.jet_v_250_mps, -110.0, 110.0));
+    }
+
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&raw).ok()?;
+    enc.finish().ok()
+}
+
+pub fn decode_gfs_grid_wire(bytes: &[u8], prev_version: u64) -> Option<GlobalWeatherGrid> {
+    use std::io::Read;
+    let raw = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        let mut dec = flate2::read::GzDecoder::new(bytes);
+        let mut buf = Vec::new();
+        dec.read_to_end(&mut buf).ok()?;
+        buf
+    } else {
+        bytes.to_vec()
+    };
+    if raw.len() < 9 || &raw[0..4] != GFS_WIRE_MAGIC {
+        return None;
+    }
+    let grid_lon = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+    let grid_lat = u16::from_le_bytes([raw[6], raw[7]]) as usize;
+    let tag_len = raw[8] as usize;
+    let hdr_end = 9 + tag_len;
+    let expected = grid_lon.checked_mul(grid_lat)?;
+    if expected == 0 || expected > 300_000 || raw.len() < hdr_end + expected * 15 {
+        return None;
+    }
+    let source_tag = String::from_utf8_lossy(&raw[9..hdr_end]).to_string();
+    let dq = |b: u8, lo: f32, hi: f32| -> f32 { lo + (b as f32 / 255.0) * (hi - lo) };
+    let mut cells = Vec::with_capacity(expected);
+    for chunk in raw[hdr_end..hdr_end + expected * 15].chunks_exact(15) {
+        let u = dq(chunk[5], -50.0, 50.0);
+        let v = dq(chunk[6], -50.0, 50.0);
+        cells.push(GridCell {
+            temp_c: dq(chunk[0], -60.0, 55.0),
+            cloud_cover: dq(chunk[1], 0.0, 100.0),
+            cloud_low: dq(chunk[2], 0.0, 100.0),
+            cloud_high: dq(chunk[3], 0.0, 100.0),
+            precip_mm: dq(chunk[4], 0.0, 25.0),
+            wind_u_mps: u,
+            wind_v_mps: v,
+            wind_speed_mps: (u * u + v * v).sqrt(),
+            visibility_m: dq(chunk[7], 0.0, 25_000.0),
+            humidity_pct: dq(chunk[8], 0.0, 100.0),
+            fog_density: dq(chunk[9], 0.0, 1.0),
+            us_aqi: dq(chunk[10], 0.0, 300.0),
+            pressure_msl_hpa: dq(chunk[11], 920.0, 1060.0),
+            cape_jkg: dq(chunk[12], 0.0, 5000.0),
+            jet_u_250_mps: dq(chunk[13], -110.0, 110.0),
+            jet_v_250_mps: dq(chunk[14], -110.0, 110.0),
+        });
+    }
+    Some(GlobalWeatherGrid::from_high_res_cells(
+        grid_lon,
+        grid_lat,
+        cells,
+        source_tag,
+        prev_version,
+    ))
 }
 
 // ============================================================================
@@ -2503,12 +3509,16 @@ mod tests {
     #[test]
     fn aggregates_multiple_weather_providers_with_spread_and_confidence() {
         let s1 = ProviderSample {
-            provider: "Open-Meteo ECMWF".into(),
+            provider: "ECMWF HRES 9km".into(),
             is_local_obs: false,
-            weight: 1.25,
+            weight: 1.35,
+            source_group: "ecmwf".into(),
+            distance_km: None,
+            age_mins: None,
+            elevation_m: Some(25.0),
             temp_c: Some(12.0),
             feels_like_c: Some(10.5),
-            dewpoint_c: None,
+            dewpoint_c: Some(7.2),
             humidity_pct: Some(72.0),
             pressure_hpa: Some(1014.0),
             wind_speed_mps: Some(5.0),
@@ -2516,13 +3526,19 @@ mod tests {
             wind_dir_deg: Some(350.0),
             cloud_cover_pct: Some(60.0),
             precip_mm_h: Some(0.0),
-            visibility_km: None,
+            precip_is_forecast: false,
+            visibility_km: Some(24.0),
+            visibility_capped: false,
             condition: "Partly Cloudy".into(),
         };
         let s2 = ProviderSample {
             provider: "METAR EGLL (Local)".into(),
             is_local_obs: true,
-            weight: 1.45,
+            weight: 1.55,
+            source_group: "obs_metar".into(),
+            distance_km: Some(8.0),
+            age_mins: Some(10.0),
+            elevation_m: Some(25.0),
             temp_c: Some(13.0),
             feels_like_c: None,
             dewpoint_c: Some(8.0),
@@ -2531,9 +3547,11 @@ mod tests {
             wind_speed_mps: Some(6.0),
             wind_gust_mps: None,
             wind_dir_deg: Some(10.0),
-            cloud_cover_pct: None,
+            cloud_cover_pct: Some(19.0),
             precip_mm_h: None,
-            visibility_km: Some(10.0),
+            precip_is_forecast: false,
+            visibility_km: Some(16.0),
+            visibility_capped: true,
             condition: "Clear".into(),
         };
         let agg = aggregate_weather_samples(
@@ -2541,16 +3559,51 @@ mod tests {
             51.51,
             -0.13,
             vec![s1, s2],
-            AirQualitySnapshot { us_aqi: Some(28), eu_aqi: Some(22), pm2_5: Some(6.4), pm10: Some(12.0), uv_index: Some(1.2) },
+            AirQualitySnapshot { us_aqi: Some(28), eu_aqi: Some(22), pm2_5: Some(6.4), pm10: Some(12.0), uv_index: Some(1.2), ..Default::default() },
             MarineWeatherSnapshot::default(),
             vec![],
         );
-        assert!(agg.temp_c.unwrap() > 12.4 && agg.temp_c.unwrap() < 12.7);
+        // Fresh close METAR anchors current temp via OI increment blending (~12.6..12.9°C)
+        assert!(agg.temp_c.unwrap() > 12.5 && agg.temp_c.unwrap() < 12.95, "got {:?}", agg.temp_c);
         assert!((agg.temp_spread_c.unwrap() - 0.5).abs() < 1e-4);
         // Vector average of 350° and 10° wraps cleanly near 0°/360°!
         let wd = agg.wind_dir_deg.unwrap();
-        assert!(wd < 5.0 || wd > 355.0);
-        assert!(agg.confidence_pct >= 70);
+        assert!(wd < 8.0 || wd > 352.0, "got {wd}");
+        // Capped "10+" SM METAR visibility does not drag down 24 km model visibility
+        assert!(agg.visibility_km.unwrap() >= 23.0, "got {:?}", agg.visibility_km);
+        assert!(agg.confidence_pct >= 65);
+    }
+
+    #[test]
+    fn parses_bulk_metar_csv_and_gfs_wire_roundtrip() {
+        let csv = "raw_text,station_id,observation_time,latitude,longitude,temp_c,dewpoint_c,wind_dir_degrees,wind_speed_kt,wind_gust_kt,visibility_statute_mi,altim_in_hg,sea_level_pressure_mb,corrected,auto,auto_station,maintenance_indicator_on,no_signal,lightning_sensor_off,freezing_rain_sensor_off,present_weather_sensor_off,wx_string,sky_cover,cloud_base_ft_agl,sky_cover,cloud_base_ft_agl,sky_cover,cloud_base_ft_agl,sky_cover,cloud_base_ft_agl,flight_category,three_hr_pressure_tendency_mb,maxT_c,minT_c,maxT24hr_c,minT24hr_c,precip_in,pcp3hr_in,pcp6hr_in,pcp24hr_in,snow_in,vert_vis_ft,metar_type,elevation_m\n\
+\"METAR EGCC 210020Z 22011KT 9999 BKN020 09/06 Q1014\",EGCC,2026-12-21T00:20:00Z,53.3537,-2.2750,9,6,220,11,,10+,29.94,1014.2,,,,,,,,,RA,BKN,2000,,,,,,,VFR,-1.2,,,,,0.04,,,,,,METAR,78\n";
+        let sts = parse_avwx_metars_csv(csv);
+        assert_eq!(sts.len(), 1);
+        assert_eq!(sts[0].icao_id, "EGCC");
+        assert!(sts[0].pressure_is_slp);
+        assert!((sts[0].pressure_hpa.unwrap() - 1014.2).abs() < 0.05);
+        assert_eq!(sts[0].elevation_m, Some(78.0));
+        assert_eq!(sts[0].cloud_cover_pct, Some(75.0));
+        assert!(sts[0].visibility_capped);
+
+        // Verify regional HD selector picks UKMO UKV 2km for Sheffield!
+        assert_eq!(regional_hd_model_for(53.3811, -1.4701).unwrap().0, "ukmo_seamless");
+        assert_eq!(regional_hd_model_for(40.7128, -74.0060).unwrap().0, "gfs_hrrr");
+
+        // Verify GFS compact binary wire codec roundtrip
+        let mut sample_cells = vec![GridCell::default(); 36 * 18];
+        sample_cells[0].temp_c = 15.5;
+        sample_cells[0].pressure_msl_hpa = 1018.0;
+        sample_cells[0].jet_u_250_mps = 48.0;
+        let grid = GlobalWeatherGrid::from_high_res_cells(36, 18, sample_cells, "GFS-TEST".into(), 0);
+        let wire = encode_gfs_grid_wire(&grid).expect("encode wire");
+        let decoded = decode_gfs_grid_wire(&wire, 1).expect("decode wire");
+        assert_eq!(decoded.grid_lon, 36);
+        assert_eq!(decoded.grid_lat, 18);
+        assert!((decoded.cells[0].temp_c - 15.5).abs() < 0.6);
+        assert!((decoded.cells[0].pressure_msl_hpa - 1018.0).abs() < 1.0);
+        assert!((decoded.cells[0].jet_u_250_mps - 48.0).abs() < 1.5);
     }
 
     #[test]

@@ -12,8 +12,12 @@ on:
       - "src/relay_cams.rs"
       - "src/geodesy.rs"
       - "src/feeds/trains.rs"
+      - "src/feeds/wave2_osint_transit.rs"
+      - "src/feeds/weather.rs"
+      - "src/feeds/gfs_grib.rs"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "build.rs"
       - "deploy/**"
       - ".github/workflows/deploy-relay.yml"
   workflow_dispatch:
