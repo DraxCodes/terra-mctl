@@ -1,6 +1,6 @@
 [package]
 name = "terra-mctl"
-version = "0.4.0-beta.2"
+version = "0.4.0-beta.3"
 edition = "2021"
 default-run = "terra-mctl"
 description = "1:1 WGS-84 real-time planetary telemetry & multi-style globe visualization engine (MCTL / Matrix / Crisp Modern / Orbital) for Desktop, Web/WASM, and Wallpaper Engine."

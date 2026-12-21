@@ -9,6 +9,16 @@ This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0
 
 ---
 
+## [0.4.0-beta.3] - 2026-12-21
+
+### Fixed
+- **Linux & Wayland Desktop Support (`src/quality.rs`, `src/lib.rs`, `src/cam_video.rs`)**:
+  - Fixed `/sys/class/drm` VRAM probing (`probe_linux_drm_vram_mb`) skipping non-GPU connector entries (such as `card0-DP-*` and `version`) instead of exiting early with `None`, with regression unit tests.
+  - Switched the `winit` event loop to `ControlFlow::Wait` with `window.pre_present_notify()` before present to eliminate Wayland inter-vblank CPU busy-spinning while maintaining full monitor refresh rate.
+  - Set Wayland `app_id` and X11 `WM_CLASS` to `terra-mctl` so Wayland compositors (Hyprland/Omarchy) identify the window class cleanly, and resolved the Linux-only `dead_code` warning on `DesiredWebView`.
+
+---
+
 ## [0.4.0-beta.2] - 2026-12-21
 
 ### Added
