@@ -100,14 +100,29 @@
   },
   {
     "id": "curated-unis-longyearbyen",
-    "name": "Longyearbyen, Svalbard",
+    "name": "Longyearbyen, Svalbard (UNIS KHO Sky Cam)",
     "provider": "University Centre in Svalbard (UNIS)",
     "country": "Norway",
     "category": "polar",
     "lat": 78.2226,
     "lon": 15.6502,
+    "image": "https://aurora.unis.no/Quicklooks/kho_sony.jpg",
+    "interval": 60,
     "page": "https://www.unis.no/facilities/web-camera/",
-    "credit": "UNIS"
+    "credit": "UNIS / Kjell Henriksen Observatory"
+  },
+  {
+    "id": "curated-unis-longyearbyen-allsky",
+    "name": "Longyearbyen, Svalbard (UNIS All-Sky Aurora)",
+    "provider": "University Centre in Svalbard (UNIS)",
+    "country": "Norway",
+    "category": "polar",
+    "lat": 78.1480,
+    "lon": 16.0430,
+    "image": "https://aurora.unis.no/Quicklooks/ZWO/Keo_Allsky.jpg",
+    "interval": 60,
+    "page": "https://aurora.unis.no/",
+    "credit": "UNIS / Kjell Henriksen Observatory"
   },
   {
     "id": "curated-nyalesund-svalbard",
@@ -117,8 +132,10 @@
     "category": "polar",
     "lat": 78.9235,
     "lon": 11.9222,
+    "image": "https://obs-view.met.no/obswebcam/site_1_webcam_nyalesund1.jpg",
+    "interval": 120,
     "page": "https://nyalesundresearch.no/maps-and-webcams/",
-    "credit": "Norwegian Polar Institute / NySMAC"
+    "credit": "Norwegian Polar Institute / MET Norway"
   },
   {
     "id": "curated-noaa-barrow",
@@ -1135,6 +1152,8 @@
     "category": "weather",
     "lat": 22.2759,
     "lon": 114.1455,
+    "image": "https://www.hko.gov.hk/wxinfo/aws/hko_mica/vpb/latest_VPB.jpg",
+    "interval": 300,
     "page": "https://www.hko.gov.hk/en/wxinfo/ts/webcam/VPB_photo.htm",
     "credit": "Hong Kong Observatory"
   },
@@ -1146,6 +1165,8 @@
     "category": "weather",
     "lat": 22.2759,
     "lon": 114.1455,
+    "image": "https://www.hko.gov.hk/wxinfo/aws/hko_mica/vpa/latest_VPA.jpg",
+    "interval": 300,
     "page": "https://www.hko.gov.hk/en/wxinfo/ts/webcam/VPA_photo.htm",
     "credit": "Hong Kong Observatory"
   },
@@ -1157,6 +1178,8 @@
     "category": "weather",
     "lat": 22.3019,
     "lon": 114.1742,
+    "image": "https://www.hko.gov.hk/wxinfo/aws/hko_mica/hk2/latest_HK2.jpg",
+    "interval": 300,
     "page": "https://www.hko.gov.hk/en/wxinfo/ts/webcam/HKO_photo.htm",
     "credit": "Hong Kong Observatory"
   },
