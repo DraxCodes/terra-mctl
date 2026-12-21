@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::wave2_enrichment::{
     AirportDatis, AstronautInSpace, DockingEventItem, DrapBlackoutPoint, FaaTfrZone,
-    FocalMechanismInfo, IonosondeStation, PlaneAlertRecord, SatnogsStation, SigmetZone,
-    SpecialAircraftTag, SwpcParticleSummary, WsprArc,
+    FocalMechanismInfo, IonosondeStation, IssNewsUpdate, PlaneAlertRecord, SatnogsStation,
+    SigmetZone, SpecialAircraftTag, SwpcParticleSummary, WsprArc,
 };
 use super::wave2_osint_transit::{
     BitnodesCluster, CyberNode, FerryTerminalStatus, GdeltEvent, LightningHub,
@@ -73,6 +73,7 @@ pub struct Wave2State {
     pub satnogs_stations: Vec<SatnogsStation>,
     pub astronauts: Vec<AstronautInSpace>,
     pub dockings: Vec<DockingEventItem>,
+    pub iss_updates: Vec<IssNewsUpdate>,
     pub focal_mechanisms: Vec<FocalMechanismInfo>,
     pub enrichment_meta: FeedMeta,
 

@@ -980,6 +980,87 @@ pub struct AstronautInSpace {
     pub role: String,
     pub in_space: bool,
     pub flights_count: u32,
+    #[serde(default)]
+    pub nationality: String,
+    #[serde(default)]
+    pub time_in_space: String,
+    #[serde(default)]
+    pub eva_time: String,
+    #[serde(default)]
+    pub age: Option<u32>,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub wiki_url: String,
+    #[serde(default)]
+    pub is_tiangong: bool,
+}
+
+/// Official NASA Space Station Mission Log or Spaceflight News ISS technical update.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssNewsUpdate {
+    pub title: String,
+    pub published_utc: String,
+    pub source: String,
+    pub summary: String,
+    pub url: String,
+    pub is_nasa_blog: bool,
+}
+
+fn format_iso_duration_compact(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() || s == "P0D" || s == "PT0S" {
+        return "--".to_string();
+    }
+    let Some(rest) = s.strip_prefix('P') else {
+        return s.to_string();
+    };
+    let (date_part, time_part) = match rest.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (rest, ""),
+    };
+    let mut days = 0u64;
+    let mut hours = 0u64;
+    let mut mins = 0u64;
+    let mut num = String::new();
+    for ch in date_part.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else {
+            let v = num.parse::<u64>().unwrap_or(0);
+            num.clear();
+            match ch {
+                'Y' => days += v * 365,
+                'M' => days += v * 30,
+                'W' => days += v * 7,
+                'D' => days += v,
+                _ => {}
+            }
+        }
+    }
+    num.clear();
+    for ch in time_part.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else {
+            let v = num.parse::<u64>().unwrap_or(0);
+            num.clear();
+            match ch {
+                'H' => hours = v,
+                'M' => mins = v,
+                _ => {}
+            }
+        }
+    }
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        "--".to_string()
+    }
 }
 
 fn is_non_human_astronaut(name: &str, type_name: &str) -> bool {
@@ -1049,6 +1130,45 @@ pub fn parse_ll2_astronauts_json(json: &str) -> Vec<AstronautInSpace> {
                     .map(|arr| arr.len() as u32)
             })
             .unwrap_or(0);
+        let nationality = match a.get("nationality") {
+            Some(Value::Array(arr)) => arr
+                .first()
+                .and_then(|n| n.get("nationality_name").or_else(|| n.get("name")))
+                .and_then(val_as_str)
+                .unwrap_or_default(),
+            Some(v) => val_as_str(v).unwrap_or_default(),
+            None => String::new(),
+        };
+        let time_in_space = a
+            .get("time_in_space")
+            .and_then(val_as_str)
+            .map(|s| format_iso_duration_compact(&s))
+            .unwrap_or_else(|| "--".to_string());
+        let eva_time = a
+            .get("eva_time")
+            .and_then(val_as_str)
+            .map(|s| format_iso_duration_compact(&s))
+            .unwrap_or_else(|| "--".to_string());
+        let age = a.get("age").and_then(val_as_u64).map(|v| v.min(120) as u32);
+        let bio = a
+            .get("bio")
+            .and_then(val_as_str)
+            .map(|b| {
+                let trimmed = b.trim();
+                if trimmed.chars().count() > 260 {
+                    format!("{}…", trimmed.chars().take(260).collect::<String>().trim_end())
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .unwrap_or_default();
+        let wiki_url = a.get("wiki").and_then(val_as_str).unwrap_or_default();
+        let ag_u = agency.to_ascii_uppercase();
+        let nat_u = nationality.to_ascii_uppercase();
+        let is_tiangong = ag_u.contains("CMSA")
+            || ag_u.contains("CNSA")
+            || ag_u.contains("CHINA")
+            || nat_u.contains("CHINESE");
 
         out.push(AstronautInSpace {
             id,
@@ -1057,6 +1177,172 @@ pub fn parse_ll2_astronauts_json(json: &str) -> Vec<AstronautInSpace> {
             role,
             in_space,
             flights_count,
+            nationality,
+            time_in_space,
+            eva_time,
+            age,
+            bio,
+            wiki_url,
+            is_tiangong,
+        });
+    }
+    out
+}
+
+fn strip_html_tags_compact(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars + 16));
+    let mut in_tag = false;
+    let mut last_space = true;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            }
+            c if !in_tag => {
+                if c.is_whitespace() {
+                    if !last_space {
+                        out.push(' ');
+                        last_space = true;
+                    }
+                } else {
+                    out.push(c);
+                    last_space = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#8217;", "'")
+        .replace("&#8216;", "'")
+        .replace("&#8220;", "\"")
+        .replace("&#8221;", "\"")
+        .replace("&#8211;", "–")
+        .replace("&#8212;", "—")
+        .replace("&nbsp;", " ")
+        .replace("&#038;", "&");
+    let trimmed = decoded.trim();
+    if trimmed.chars().count() > max_chars {
+        format!(
+            "{}…",
+            trimmed.chars().take(max_chars).collect::<String>().trim_end()
+        )
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_rss_tag(item: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let Some(start_idx) = item.find(&open) else {
+        return String::new();
+    };
+    let after = &item[start_idx + open.len()..];
+    let Some(gt) = after.find('>') else {
+        return String::new();
+    };
+    let body = &after[gt + 1..];
+    let Some(end_idx) = body.find(&close) else {
+        return String::new();
+    };
+    let mut raw = body[..end_idx].trim();
+    if let Some(inner) = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+    {
+        raw = inner.trim();
+    }
+    raw.to_string()
+}
+
+/// Parses NASA Space Station Official Mission Blog RSS (`blogs.nasa.gov/spacestation/feed/`).
+pub fn parse_nasa_iss_blog_rss(xml: &str, max_items: usize) -> Vec<IssNewsUpdate> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while out.len() < max_items {
+        let Some(start) = rest.find("<item>") else {
+            break;
+        };
+        let after = &rest[start + 6..];
+        let Some(end) = after.find("</item>") else {
+            break;
+        };
+        let block = &after[..end];
+        rest = &after[end + 7..];
+
+        let title = strip_html_tags_compact(&extract_rss_tag(block, "title"), 180);
+        let url = extract_rss_tag(block, "link");
+        let pub_date = extract_rss_tag(block, "pubDate");
+        let desc = strip_html_tags_compact(&extract_rss_tag(block, "description"), 340);
+        if title.is_empty() || url.is_empty() {
+            continue;
+        }
+        let published_utc = DateTime::parse_from_rfc2822(&pub_date)
+            .map(|dt| dt.with_timezone(&chrono::Utc).format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or(pub_date);
+        out.push(IssNewsUpdate {
+            title,
+            published_utc,
+            source: "NASA ISS BLOG".to_string(),
+            summary: desc,
+            url,
+            is_nasa_blog: true,
+        });
+    }
+    out
+}
+
+/// Parses Spaceflight News API v4 JSON filtered for International Space Station updates.
+pub fn parse_spaceflight_iss_news_json(json: &str, max_items: usize) -> Vec<IssNewsUpdate> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(results) = root.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in results.iter().take(max_items) {
+        let title = item
+            .get("title")
+            .and_then(val_as_str)
+            .unwrap_or_default();
+        let url = item.get("url").and_then(val_as_str).unwrap_or_default();
+        if title.is_empty() || url.is_empty() {
+            continue;
+        }
+        let source = item
+            .get("news_site")
+            .and_then(val_as_str)
+            .unwrap_or_else(|| "Spaceflight News".to_string());
+        let summary = item
+            .get("summary")
+            .and_then(val_as_str)
+            .map(|s| strip_html_tags_compact(&s, 300))
+            .unwrap_or_default();
+        let raw_pub = item
+            .get("published_at")
+            .and_then(val_as_str)
+            .unwrap_or_default();
+        let published_utc = DateTime::parse_from_rfc3339(&raw_pub)
+            .map(|dt| dt.with_timezone(&chrono::Utc).format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or(raw_pub);
+        out.push(IssNewsUpdate {
+            title,
+            published_utc,
+            source,
+            summary,
+            url,
+            is_nasa_blog: false,
         });
     }
     out

@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use egui::{
     Align, Align2, Area, Button, Color32, Context, CornerRadius, FontId, Frame, Grid, Id, Key,
     Layout, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -23,6 +23,7 @@ use crate::feeds::events::{LocationPrecision, NewsItem};
 use crate::feeds::global_intel::{
     CoolingSystem, PowerPlant, PowerPlantKind, RadiationSensor, ReactorFamily,
 };
+use crate::feeds::satellites::ISS_NORAD_ID;
 use crate::feeds::weather::WeatherStation;
 use crate::feeds::{SelectedTarget, TelemetryState};
 use crate::geo_data::GeoDataset;
@@ -658,6 +659,28 @@ fn draw_detailed_system_schematic(
                 ("BEACH VAULT", "ARMOR TERMINATION".into(), pal.accent_bright),
                 ("PFE FEED", "HV DC REPEATER".into(), pal.warn),
                 ("SLTE / IXP", "TERRESTRIAL RING".into(), pal.ok),
+            ],
+            false,
+        ),
+        SelectedTarget::Satellite(id) if *id == ISS_NORAD_ID => (
+            "ISS ORBITAL STATION ARCHITECTURE // USOS + ROS + TDRS".to_string(),
+            "240 kW SOLAR (8× SAW + 6× iROSA) → 16 PRESSURIZED MODULES → VISIT PORTS → Ku/S-BAND TDRS & ARISS".to_string(),
+            [
+                ("POWER TRUSS", "8× SAW + 6× iROSA".into(), pal.warn),
+                ("USOS LABS", "DESTINY·COLUMBUS·KIBO".into(), pal.accent_bright),
+                ("ROS CORE", "ZARYA·ZVEZDA·NAUKA".into(), pal.ok),
+                ("RF / TDRS", "Ku/S-BAND · 145.8 MHz".into(), pal.info),
+            ],
+            false,
+        ),
+        SelectedTarget::Satellite(_) => (
+            "ORBITAL SPACECRAFT SUBSYSTEMS // SGP4 TRACKED".to_string(),
+            "SOLAR ARRAYS / EPS → ADCS / OBC → PAYLOAD BUS → RF TELEMETRY & TRACKING".to_string(),
+            [
+                ("EPS / SOLAR", "POWER REGULATOR".into(), pal.warn),
+                ("ADCS / OBC", "STAR TRACKER + IMU".into(), pal.accent_bright),
+                ("PAYLOAD", "SENSORS / COMMS".into(), pal.ok),
+                ("GROUND LINK", "S/X/Ka-BAND PASS".into(), pal.info),
             ],
             false,
         ),
@@ -1559,6 +1582,13 @@ fn draw_engineering_dossier_body(
                     }
                 }
                 DossierTab::LiveAndNews => {
+                    if let SelectedTarget::Satellite(id) = sel {
+                        if *id == ISS_NORAD_ID {
+                            draw_iss_live_video_card(ui, pal);
+                            draw_iss_updates_panel(ui, telemetry, pal);
+                            draw_iss_crew_and_docking_panels(ui, telemetry, pal);
+                        }
+                    }
                     if let SelectedTarget::Aircraft(icao) = sel {
                         if let Some(ac) = telemetry.aircraft.iter().find(|a| &a.icao24 == icao) {
                             draw_flightaware_card(ui, ac, telemetry, pal, now);
@@ -1943,12 +1973,70 @@ fn draw_dossier_specs_column(
                 }
                 SelectedTarget::Satellite(id) => {
                     if let Some(s) = telemetry.find_satellite(*id) {
-                        dossier_kv(ui, "NORAD ID", &format!("{}", s.norad_id), pal.accent_bright, pal);
+                        let is_iss = *id == ISS_NORAD_ID;
+                        let orbits_per_day = if s.period_min > 1.0 { 1440.0 / s.period_min } else { 0.0 };
+                        let r_earth_km = 6371.0_f64;
+                        let horizon_rad = (r_earth_km / (r_earth_km + s.alt_km.max(1.0))).clamp(-1.0, 1.0).acos();
+                        let footprint_km = r_earth_km * horizon_rad;
+                        let sunlit = is_satellite_sunlit(s.lat_deg, s.lon_deg, s.alt_km, now);
+
+                        dossier_kv(ui, "NORAD / COSPAR", &format!("{} / {}", s.norad_id, if s.intl_designator.is_empty() { "--" } else { &s.intl_designator }), pal.accent_bright, pal);
                         dossier_kv(ui, "CATEGORY", s.category.label(), pal.info, pal);
-                        dossier_kv(ui, "ALTITUDE", &format!("{:.1} km", s.alt_km), pal.ok, pal);
-                        dossier_kv(ui, "ORBITAL VELOCITY", &format!("{:.2} km/s", s.speed_kms), pal.text, pal);
-                        dossier_kv(ui, "INCLINATION", &format!("{:.2}°", s.inclination_deg), pal.text, pal);
-                        dossier_kv(ui, "PERIOD", &format!("{:.1} min", s.period_min), pal.text_dim, pal);
+                        dossier_kv(ui, "ALTITUDE", &format!("{:.1} km ({:.1} mi)", s.alt_km, s.alt_km * 0.621_371), pal.ok, pal);
+                        dossier_kv(ui, "ORBITAL VELOCITY", &format!("{:.2} km/s ({:.0} km/h)", s.speed_kms, s.speed_kms * 3600.0), pal.text, pal);
+                        dossier_kv(ui, "INCLINATION / PERIOD", &format!("{:.2}° · {:.1} min ({:.2} rev/d)", s.inclination_deg, s.period_min, orbits_per_day), pal.text, pal);
+                        dossier_kv(ui, "SUB-SATELLITE PT", &format!("{:.3}°, {:.3}°", s.lat_deg, s.lon_deg), pal.text_dim, pal);
+                        dossier_kv(ui, "HORIZON FOOTPRINT", &format!("±{:.0} km radius", footprint_km), pal.info, pal);
+                        dossier_kv(
+                            ui,
+                            "ILLUMINATION",
+                            if sunlit { "ORBITAL DAYLIGHT" } else { "EARTH ECLIPSE" },
+                            if sunlit { pal.warn } else { pal.info },
+                            pal,
+                        );
+                        if let Some(dec) = telemetry.wave2.lookup_decay(*id) {
+                            let dcol = if dec.risk_level == "IMMINENT" { pal.err } else { pal.warn };
+                            let days_txt = dec.est_days_remaining.map(|d| format!(" (~{d:.0}d)")).unwrap_or_default();
+                            dossier_kv(ui, "DECAY WATCH", &format!("{} · Perigee {:.0} km{days_txt}", dec.risk_level, dec.perigee_km), dcol, pal);
+                        }
+                        if is_iss {
+                            ui.separator();
+                            // Continuous human presence since Expedition 1 docking (2 Nov 2000 09:21 UTC)
+                            let exp1_unix = 973_156_860_i64;
+                            let crewed_days = ((now.timestamp() - exp1_unix) / 86_400).max(0);
+                            let iss_crew_n = telemetry.wave2.astronauts.iter().filter(|a| !a.is_tiangong).count();
+                            let docked_n = telemetry.wave2.dockings.iter().filter(|d| !d.departed && d.station.to_ascii_lowercase().contains("international")).count();
+                            dossier_kv(ui, "CREWED CONTINUOUSLY", &format!("{crewed_days} days (since 2 Nov 2000)"), pal.ok, pal);
+                            dossier_kv(
+                                ui,
+                                "CREW / DOCKED",
+                                &format!(
+                                    "{} ISS crew ({} total in orbit) · {} docked",
+                                    if iss_crew_n > 0 { iss_crew_n.to_string() } else { "Syncing".into() },
+                                    telemetry.wave2.astronauts.len(),
+                                    docked_n
+                                ),
+                                pal.accent_bright,
+                                pal,
+                            );
+                            dossier_kv(ui, "DIMENSIONS / MASS", "109 m × 73 m × 20 m · ~420,000 kg", pal.text, pal);
+                            dossier_kv(ui, "PRESSURIZED VOL", "916 m³ (16 pressurized modules)", pal.text, pal);
+                            dossier_kv(ui, "ELECTRICAL POWER", "240 kW peak (8× SAW + 6× iROSA)", pal.warn, pal);
+                            dossier_kv(ui, "PARTNER AGENCIES", "NASA · Roscosmos · ESA · JAXA · CSA", pal.info, pal);
+                            dossier_kv(ui, "ARISS / RF LINKS", "145.800 Voice · 145.825 APRS · 437.800 Rptr", pal.text_dim, pal);
+                            let sw = &telemetry.space_weather;
+                            let sp = &telemetry.wave2.swpc_particles;
+                            let wind_txt = sw.solar_wind_kms.map(|w| format!("{w:.0} km/s")).unwrap_or_else(|| "--".into());
+                            let f107_txt = if sp.f107_sfu > 0.0 { format!("{:.0} sfu", sp.f107_sfu) } else { "--".into() };
+                            let xray_txt = if sw.xray_class.is_empty() { "--" } else { &sw.xray_class };
+                            dossier_kv(
+                                ui,
+                                "LEO SPACE WEATHER",
+                                &format!("Kp {:.1} · Wind {wind_txt} · F10.7 {f107_txt} · X-Ray {xray_txt}", telemetry.aurora.kp_index),
+                                if telemetry.aurora.kp_index >= 5.0 { pal.warn } else { pal.ok },
+                                pal,
+                            );
+                        }
                     }
                 }
                 SelectedTarget::Train(id) => {
@@ -2231,8 +2319,411 @@ fn draw_dossier_lower_panels(
         SelectedTarget::Station(_) => {
             draw_detailed_system_schematic(ui, sel, telemetry, pal);
         }
+        SelectedTarget::Satellite(id) if *id == ISS_NORAD_ID => {
+            draw_iss_live_video_card(ui, pal);
+            draw_iss_crew_and_docking_panels(ui, telemetry, pal);
+            draw_iss_updates_panel(ui, telemetry, pal);
+            draw_detailed_system_schematic(ui, sel, telemetry, pal);
+            draw_iss_modules_table(ui, pal);
+        }
+        SelectedTarget::Satellite(_) => {
+            draw_detailed_system_schematic(ui, sel, telemetry, pal);
+        }
         _ => {}
     }
+}
+
+/// Approximate orbital illumination check (true = sunlit, false = inside Earth's cylindrical umbra).
+fn is_satellite_sunlit(lat_deg: f64, lon_deg: f64, alt_km: f64, now: DateTime<Utc>) -> bool {
+    let day_of_year = now.ordinal() as f64;
+    let decl = (-23.44_f64 * ((360.0 / 365.0) * (day_of_year + 10.0)).to_radians().cos()).to_radians();
+    let utc_hours = now.num_seconds_from_midnight() as f64 / 3600.0;
+    let subsolar_lon = ((12.0 - utc_hours) * 15.0).to_radians();
+    let sun = glam::DVec3::new(
+        decl.cos() * subsolar_lon.cos(),
+        decl.cos() * subsolar_lon.sin(),
+        decl.sin(),
+    );
+    let r = 6371.0 + alt_km.max(0.0);
+    let lat = lat_deg.to_radians();
+    let lon = lon_deg.to_radians();
+    let sat = glam::DVec3::new(
+        r * lat.cos() * lon.cos(),
+        r * lat.cos() * lon.sin(),
+        r * lat.sin(),
+    );
+    let proj = sat.dot(sun);
+    if proj >= 0.0 {
+        return true;
+    }
+    let perp_sq = sat.length_squared() - proj * proj;
+    perp_sq > 6371.0 * 6371.0
+}
+
+fn draw_iss_live_video_card(ui: &mut Ui, pal: &HudPalette) {
+    Frame::new()
+        .fill(pal.bg_deep)
+        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ISS LIVE VIDEO FEEDS // EMBEDDED IN-APP")
+                        .font(FontId::monospace(9.8_f32))
+                        .color(pal.accent_bright)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("NASA OFFICIAL + SEN 4K UHD")
+                            .font(FontId::monospace(8.5_f32))
+                            .color(pal.info),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            crate::cam_video::show_iss_live_feeds(ui, false, pal, "iss_dossier");
+        });
+}
+
+fn draw_iss_crew_and_docking_panels(ui: &mut Ui, telemetry: &TelemetryState, pal: &HudPalette) {
+    // 1. Active Crew On Board
+    Frame::new()
+        .fill(pal.bg_deep)
+        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let iss_crew: Vec<_> = telemetry
+                .wave2
+                .astronauts
+                .iter()
+                .filter(|a| !a.is_tiangong)
+                .collect();
+            let tiangong_crew: Vec<_> = telemetry
+                .wave2
+                .astronauts
+                .iter()
+                .filter(|a| a.is_tiangong)
+                .collect();
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "ACTIVE CREW ON BOARD // ISS ({}) · LAUNCH LIBRARY 2 LIVE",
+                        iss_crew.len()
+                    ))
+                    .font(FontId::monospace(9.8_f32))
+                    .color(pal.accent_bright)
+                    .strong(),
+                );
+                if !tiangong_crew.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("+ {} aboard Tiangong CSS", tiangong_crew.len()))
+                                .font(FontId::monospace(8.5_f32))
+                                .color(pal.text_dim),
+                        );
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            if iss_crew.is_empty() {
+                ui.label(
+                    RichText::new("Syncing live orbital crew manifest from The Space Devs Launch Library 2…")
+                        .font(FontId::monospace(9.2_f32))
+                        .color(pal.text_dim),
+                );
+            } else {
+                Grid::new("dossier_iss_crew_grid")
+                    .num_columns(6)
+                    .spacing(Vec2::new(14.0, 5.0))
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in ["CREW MEMBER", "AGENCY", "NATIONALITY", "FLIGHTS", "TIME IN SPACE", "EVA / BIO"] {
+                            ui.label(
+                                RichText::new(h)
+                                    .font(FontId::monospace(8.5_f32))
+                                    .color(pal.text_dim)
+                                    .strong(),
+                            );
+                        }
+                        ui.end_row();
+                        for a in &iss_crew {
+                            let name_resp = if !a.wiki_url.is_empty() {
+                                ui.hyperlink_to(
+                                    RichText::new(format!("{} ↗", a.name))
+                                        .font(FontId::monospace(9.4_f32))
+                                        .color(pal.accent_bright)
+                                        .strong(),
+                                    &a.wiki_url,
+                                )
+                            } else {
+                                ui.label(
+                                    RichText::new(&a.name)
+                                        .font(FontId::monospace(9.4_f32))
+                                        .color(pal.text)
+                                        .strong(),
+                                )
+                            };
+                            if !a.bio.is_empty() {
+                                name_resp.on_hover_text(&a.bio);
+                            }
+                            ui.label(
+                                RichText::new(if a.agency.is_empty() { "--" } else { &a.agency })
+                                    .font(FontId::monospace(9.0_f32))
+                                    .color(pal.info),
+                            );
+                            ui.label(
+                                RichText::new(if a.nationality.is_empty() { "--" } else { &a.nationality })
+                                    .font(FontId::monospace(9.0_f32))
+                                    .color(pal.text),
+                            );
+                            ui.label(
+                                RichText::new(if a.flights_count > 0 {
+                                    format!("{}", a.flights_count)
+                                } else {
+                                    "--".into()
+                                })
+                                .font(FontId::monospace(9.0_f32))
+                                .color(pal.ok),
+                            );
+                            ui.label(
+                                RichText::new(if a.time_in_space.is_empty() { "--" } else { &a.time_in_space })
+                                    .font(FontId::monospace(9.0_f32))
+                                    .color(pal.warn),
+                            );
+                            let eva_lbl = if !a.eva_time.is_empty() && a.eva_time != "--" {
+                                format!("EVA {}", a.eva_time)
+                            } else {
+                                a.role.clone()
+                            };
+                            let r = ui.label(
+                                RichText::new(eva_lbl)
+                                    .font(FontId::monospace(8.8_f32))
+                                    .color(pal.text_dim),
+                            );
+                            if !a.bio.is_empty() {
+                                r.on_hover_text(&a.bio);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+
+    // 2. Visiting & Docked Spacecraft Manifest
+    Frame::new()
+        .fill(pal.bg_deep)
+        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("VISITING & DOCKED SPACECRAFT MANIFEST // PORTS & ARRIVALS")
+                    .font(FontId::monospace(9.8_f32))
+                    .color(pal.accent_bright)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            if telemetry.wave2.dockings.is_empty() {
+                ui.label(
+                    RichText::new("Syncing live station docking events…")
+                        .font(FontId::monospace(9.2_f32))
+                        .color(pal.text_dim),
+                );
+            } else {
+                Grid::new("dossier_iss_dockings_grid")
+                    .num_columns(5)
+                    .spacing(Vec2::new(14.0, 4.0))
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in ["SPACECRAFT", "PORT", "STATION", "DOCKED UTC", "STATUS"] {
+                            ui.label(
+                                RichText::new(h)
+                                    .font(FontId::monospace(8.5_f32))
+                                    .color(pal.text_dim)
+                                    .strong(),
+                            );
+                        }
+                        ui.end_row();
+                        for d in telemetry.wave2.dockings.iter().take(12) {
+                            let st_short = if d.station.to_ascii_lowercase().contains("international") {
+                                "ISS"
+                            } else if d.station.to_ascii_lowercase().contains("tiangong") {
+                                "Tiangong"
+                            } else if d.station.is_empty() {
+                                "--"
+                            } else {
+                                &d.station
+                            };
+                            let dock_date = d.docking_utc.get(..16).unwrap_or(&d.docking_utc).replace('T', " ");
+                            ui.label(RichText::new(&d.spacecraft).font(FontId::monospace(9.2_f32)).color(pal.text).strong());
+                            ui.label(RichText::new(if d.port.is_empty() { "--" } else { &d.port }).font(FontId::monospace(9.0_f32)).color(pal.info));
+                            ui.label(RichText::new(st_short).font(FontId::monospace(9.0_f32)).color(pal.text_dim));
+                            ui.label(RichText::new(if dock_date.is_empty() { "--" } else { &dock_date }).font(FontId::monospace(8.8_f32)).color(pal.text_dim));
+                            ui.label(
+                                RichText::new(if d.departed { "DEPARTED" } else { "DOCKED" })
+                                    .font(FontId::monospace(8.8_f32))
+                                    .color(if d.departed { pal.text_dim } else { pal.ok })
+                                    .strong(),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+}
+
+fn draw_iss_updates_panel(ui: &mut Ui, telemetry: &TelemetryState, pal: &HudPalette) {
+    Frame::new()
+        .fill(pal.bg_deep)
+        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("LATEST NASA ISS MISSION LOG & TECHNICAL UPDATES")
+                    .font(FontId::monospace(9.8_f32))
+                    .color(pal.accent_bright)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            if !telemetry.wave2.iss_updates.is_empty() {
+                for upd in telemetry.wave2.iss_updates.iter().take(10) {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        let badge_col = if upd.is_nasa_blog { pal.ok } else { pal.info };
+                        ui.label(
+                            RichText::new(format!("[{}]", upd.source))
+                                .font(FontId::monospace(8.4_f32))
+                                .color(badge_col)
+                                .strong(),
+                        );
+                        if !upd.published_utc.is_empty() {
+                            ui.label(
+                                RichText::new(&upd.published_utc)
+                                    .font(FontId::monospace(8.2_f32))
+                                    .color(pal.text_dim),
+                            );
+                        }
+                        ui.hyperlink_to(
+                            RichText::new("READ ↗")
+                                .font(FontId::monospace(8.4_f32))
+                                .color(pal.accent_bright),
+                            &upd.url,
+                        );
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&upd.title)
+                                .font(FontId::proportional(13.0_f32))
+                                .color(pal.text)
+                                .strong(),
+                        )
+                        .wrap(),
+                    );
+                    if !upd.summary.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&upd.summary)
+                                    .font(FontId::proportional(11.5_f32))
+                                    .color(pal.text_dim),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            } else {
+                // Fallback while initial NASA ISS blog & Spaceflight News sync completes
+                let space_news: Vec<_> = telemetry
+                    .news_items
+                    .iter()
+                    .filter(|n| {
+                        let t = n.title.to_ascii_lowercase();
+                        t.contains("iss")
+                            || t.contains("space station")
+                            || t.contains("nasa")
+                            || t.contains("astronaut")
+                            || t.contains("crew dragon")
+                            || t.contains("soyuz")
+                    })
+                    .take(6)
+                    .collect();
+                if space_news.is_empty() {
+                    ui.label(
+                        RichText::new("Syncing NASA ISS Mission Blog & Spaceflight News technical dispatches…")
+                            .font(FontId::monospace(9.2_f32))
+                            .color(pal.text_dim),
+                    );
+                } else {
+                    for n in space_news {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&n.source).font(FontId::monospace(8.4_f32)).color(pal.info).strong());
+                            ui.label(RichText::new(n.time_utc.format("%Y-%m-%d %H:%M UTC").to_string()).font(FontId::monospace(8.2_f32)).color(pal.text_dim));
+                        });
+                        ui.add(egui::Label::new(RichText::new(&n.title).font(FontId::proportional(12.5_f32)).color(pal.text)).wrap());
+                    }
+                }
+            }
+        });
+}
+
+fn draw_iss_modules_table(ui: &mut Ui, pal: &HudPalette) {
+    const MODULES: &[(&str, &str, &str, &str)] = &[
+        ("Zarya (FGB)", "ROS", "1998", "Propulsion, propellant storage & power bus"),
+        ("Unity (Node 1)", "USOS", "1998", "Primary US/Russian connecting node"),
+        ("Zvezda (SM)", "ROS", "2000", "Life support, orbital reboost & crew quarters"),
+        ("Destiny", "USOS", "2001", "Primary US microgravity science laboratory"),
+        ("Quest Airlock", "USOS", "2001", "Primary USOS EVA / spacewalk airlock"),
+        ("Harmony (Node 2)", "USOS", "2007", "Utility hub & Crew Dragon/Starliner IDA ports"),
+        ("Columbus", "USOS · ESA", "2008", "European Space Agency research laboratory"),
+        ("Kibo (JEM)", "USOS · JAXA", "2008", "Largest lab + exposed facility & robotic arm"),
+        ("Tranquility + Cupola", "USOS · ESA", "2010", "ECLSS life support & 7-window Earth observatory"),
+        ("Leonardo (PMM)", "USOS", "2011", "Permanent multipurpose pressurized cargo bay"),
+        ("BEAM", "USOS · Bigelow", "2016", "Expandable habitat technology & stowage"),
+        ("Bishop Airlock", "USOS · Nanoracks", "2020", "Commercial payload deployment airlock"),
+        ("Nauka (MLM)", "ROS", "2021", "Russian multipurpose lab + European Robotic Arm"),
+        ("Prichal", "ROS", "2021", "6-port spherical docking node on Nauka nadir"),
+    ];
+    Frame::new()
+        .fill(pal.bg_deep)
+        .stroke(Stroke::new(1.0_f32, pal.border_dim))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("PRESSURIZED MODULES & STATION CONFIGURATION (USOS + ROS)")
+                    .font(FontId::monospace(9.8_f32))
+                    .color(pal.accent_bright)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            Grid::new("dossier_iss_modules_grid")
+                .num_columns(4)
+                .spacing(Vec2::new(14.0, 4.0))
+                .striped(true)
+                .show(ui, |ui| {
+                    for h in ["MODULE", "SEGMENT", "LAUNCH", "PRIMARY FUNCTION"] {
+                        ui.label(RichText::new(h).font(FontId::monospace(8.5_f32)).color(pal.text_dim).strong());
+                    }
+                    ui.end_row();
+                    for &(name, seg, yr, role) in MODULES {
+                        ui.label(RichText::new(name).font(FontId::monospace(9.2_f32)).color(pal.text).strong());
+                        ui.label(RichText::new(seg).font(FontId::monospace(8.8_f32)).color(pal.info));
+                        ui.label(RichText::new(yr).font(FontId::monospace(8.8_f32)).color(pal.ok));
+                        ui.label(RichText::new(role).font(FontId::monospace(8.8_f32)).color(pal.text_dim));
+                        ui.end_row();
+                    }
+                });
+        });
 }
 
 #[cfg(test)]
