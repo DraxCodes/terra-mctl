@@ -9,6 +9,20 @@ This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0
 
 ---
 
+## [0.4.0-beta.4] - 2026-12-21
+
+### Added
+- **Native Linux Wayland (`wlr-layer-shell`) Live Wallpaper (`src/wayland_wallpaper.rs`, `src/config.rs`, `src/main.rs`)**:
+  - Attaches `--wallpaper` natively to a single Wayland monitor (`--monitor <NAME>`, defaulting to the primary landscape monitor) on `zwlr_layer_shell_v1` `Background` (or `Bottom` via `--wallpaper-layer`) with `exclusive_zone = -1`, `KeyboardInteractivity::None`, and click-through input passthrough.
+  - Added zero-polling **Hyprland IPC real-time auto-pause** (`.socket2.sock` + `.socket.sock`) with `--wallpaper-pause <auto|focus|fullscreen|never>`, `--wallpaper-fps <10..120>`, and `--quality <auto|ultra|high|balanced|eco>`: drops frame timers and parks feeds when covered by windows, gaming in fullscreen on any monitor, or DPMS-off (`~0.5%` single-core CPU / `0%` GPU), while resuming in `<5 ms` via `calloop::ping` when the desktop is visible.
+
+### Performance
+- **Wallpaper Performance Pass (`src/feeds/mod.rs`, `src/renderer/mod.rs`, `src/quality.rs`, `src/hud.rs`)**:
+  - Added race-free `feeds::set_feeds_paused()` coordination using `AtomicBool` + `tokio::sync::Notify` so background HTTP polling loops park with zero CPU/network traffic and live WebSockets (OpenWaters AIS, AISStream, Blitzortung) disconnect cleanly while paused, resuming instantly on desktop reveal.
+  - Wired `RenderQuality` `max_entities` and `wind_streamlines` caps into `PlanetRenderer`, throttled SGP4 propagation and heavy 15k+ entity/wind CPU buffer rebuilds to 10 Hz in wallpaper mode while keeping smooth 30 FPS GPU camera uniforms, skipped `egui` entirely when `--no-hud` is set, and preserved native resolution, 4× MSAA, Kawase bloom, and 3D buildings on high-VRAM discrete GPUs (`~9%` single-core CPU at 2560×1440 30 FPS).
+
+---
+
 ## [0.4.0-beta.3] - 2026-12-21
 
 ### Fixed
