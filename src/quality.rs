@@ -339,27 +339,35 @@ impl RenderQuality {
                 wind_steps: 8,
                 target_fps_cap: None,
             },
-            QualityPreset::WallpaperEco => Self {
-                host,
-                resolved_tier: QualityPreset::WallpaperEco,
-                scene_sample_count: 1,
-                cad_preview_sample_count: 1,
-                gpu_cad_preview: false,
-                use_hdr_scene: caps.hdr_renderable && host == RuntimeHost::WallpaperNative,
-                multires_bloom: false,
-                buildings_3d: false,
-                aircraft_high_detail: false,
-                livery_atlas_px: 512,
-                scene_scale: 0.85,
-                max_entities: 25_000,
-                max_dynamic_line_verts: 32_768,
-                max_vec_poly_verts: 200_000,
-                max_vec_road_segs: 120_000,
-                sat_atlas_layers: 48,
-                wind_streamlines: 220,
-                wind_steps: 6,
-                target_fps_cap: Some(overrides.wallpaper_fps_cap.unwrap_or(30).clamp(10, 120)),
-            },
+            QualityPreset::WallpaperEco => {
+                let high_vram_native =
+                    host == RuntimeHost::WallpaperNative && caps.is_high_vram_discrete();
+                Self {
+                    host,
+                    resolved_tier: QualityPreset::WallpaperEco,
+                    scene_sample_count: if high_vram_native && can_msaa4 && !is_4k_or_above {
+                        4
+                    } else {
+                        1
+                    },
+                    cad_preview_sample_count: 1,
+                    gpu_cad_preview: false,
+                    use_hdr_scene: caps.hdr_renderable && host == RuntimeHost::WallpaperNative,
+                    multires_bloom: high_vram_native,
+                    buildings_3d: high_vram_native,
+                    aircraft_high_detail: false,
+                    livery_atlas_px: 512,
+                    scene_scale: if high_vram_native { 1.0 } else { 0.85 },
+                    max_entities: if high_vram_native { 35_000 } else { 25_000 },
+                    max_dynamic_line_verts: if high_vram_native { 65_536 } else { 32_768 },
+                    max_vec_poly_verts: if high_vram_native { 350_000 } else { 200_000 },
+                    max_vec_road_segs: if high_vram_native { 220_000 } else { 120_000 },
+                    sat_atlas_layers: if high_vram_native { 96 } else { 48 },
+                    wind_streamlines: if high_vram_native { 360 } else { 220 },
+                    wind_steps: 6,
+                    target_fps_cap: Some(overrides.wallpaper_fps_cap.unwrap_or(30).clamp(10, 120)),
+                }
+            }
         };
 
         // Apply explicit user overrides cleanly while respecting hardware capability ceilings

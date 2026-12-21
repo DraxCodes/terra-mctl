@@ -536,7 +536,11 @@ pub fn draw_hud(
 
     // 1. Passive Wallpaper Mode: clean map callouts + subtle UTC clock badge + mandatory attribution,
     // hiding all interactive chrome & buttons instead of suppressing labels/attribution!
+    // When `--no-hud` is explicitly set in wallpaper mode, draw nothing at all.
     if passive_mode {
+        if !config.show_hud {
+            return action;
+        }
         let layout = HudLayout::compute(hud_w, hud_h, true, in_flight_view, true, false);
         hud_labels::draw_screen_callouts(
             ctx,

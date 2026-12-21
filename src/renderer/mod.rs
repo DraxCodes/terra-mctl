@@ -387,6 +387,16 @@ pub struct PlanetRenderer {
     targets: OffscreenTargets,
     sample_count: u32,
     multires_bloom: bool,
+    max_entities: usize,
+    wind_streamlines: usize,
+    wallpaper_entity_interval_sec: f32,
+    last_entity_rebuild_sec: f32,
+    last_entity_alt_km: f32,
+    last_entity_morph: f32,
+    last_entity_sat_updated: Option<DateTime<Utc>>,
+    last_entity_air_updated: Option<DateTime<Utc>>,
+    last_entity_ship_updated: Option<DateTime<Utc>>,
+    last_entity_events_updated: Option<DateTime<Utc>>,
     width: u32,
     height: u32,
 
@@ -1240,6 +1250,16 @@ impl PlanetRenderer {
             targets,
             sample_count,
             multires_bloom: true,
+            max_entities: MAX_ENTITIES,
+            wind_streamlines: WIND_STREAMLINE_COUNT,
+            wallpaper_entity_interval_sec: 0.0,
+            last_entity_rebuild_sec: -999.0,
+            last_entity_alt_km: 14_500.0,
+            last_entity_morph: 0.0,
+            last_entity_sat_updated: None,
+            last_entity_air_updated: None,
+            last_entity_ship_updated: None,
+            last_entity_events_updated: None,
             width,
             height,
             line_scratch: Vec::with_capacity(24_000),
@@ -1296,6 +1316,12 @@ impl PlanetRenderer {
     pub fn apply_quality(&mut self, device: &wgpu::Device, quality: &crate::quality::RenderQuality) {
         self.multires_bloom = quality.multires_bloom;
         self.buildings_3d_enabled = quality.buildings_3d;
+        self.max_entities = quality.max_entities.clamp(1_024, MAX_ENTITIES);
+        self.wind_streamlines = quality.wind_streamlines.clamp(64, WIND_STREAMLINE_COUNT);
+        // In wallpaper mode, camera uniforms update every frame for silky-smooth rotation while
+        // the heavy 15k+ entity & RK2 wind CPU rebuilds run at 10 Hz (or immediately on feed update).
+        self.wallpaper_entity_interval_sec = if quality.host.is_wallpaper() { 0.10 } else { 0.0 };
+        self.last_entity_rebuild_sec = -999.0;
         self.set_sample_count(device, quality.scene_sample_count);
     }
 
@@ -2407,13 +2433,37 @@ impl PlanetRenderer {
         }
 
         // 2. Instanced SDF Entities & Live Event Effects (logarithmic altitude sizing + density clustering)
+        let altitude_km = camera.altitude_km().max(200.0) as f32;
+        if self.wallpaper_entity_interval_sec > 0.0
+            && self.has_rendered_frame
+            && !is_flight_view
+            && (elapsed_sec - self.last_entity_rebuild_sec).abs() < self.wallpaper_entity_interval_sec
+            && (altitude_km - self.last_entity_alt_km).abs() / self.last_entity_alt_km.max(100.0) < 0.02
+            && (camera.morph - self.last_entity_morph).abs() < 0.005
+            && telemetry.sat_meta.last_updated == self.last_entity_sat_updated
+            && telemetry.air_meta.last_updated == self.last_entity_air_updated
+            && telemetry.ship_meta.last_updated == self.last_entity_ship_updated
+            && telemetry.events_meta.last_updated == self.last_entity_events_updated
+        {
+            self.last_frame_cam = Some(cam);
+            self.last_frame_alt_km = camera.altitude_km();
+            self.last_frame_now = Some(now);
+            return;
+        }
+        self.last_entity_rebuild_sec = elapsed_sec;
+        self.last_entity_alt_km = altitude_km;
+        self.last_entity_morph = camera.morph;
+        self.last_entity_sat_updated = telemetry.sat_meta.last_updated;
+        self.last_entity_air_updated = telemetry.air_meta.last_updated;
+        self.last_entity_ship_updated = telemetry.ship_meta.last_updated;
+        self.last_entity_events_updated = telemetry.events_meta.last_updated;
+
         self.entity_scratch.clear();
         self.rendered_aircraft.clear();
         self.last_frame_cam = Some(cam);
         self.last_frame_alt_km = camera.altitude_km();
         self.last_frame_now = Some(now);
         self.has_rendered_frame = true;
-        let altitude_km = camera.altitude_km().max(200.0) as f32;
         let zoom = ((15_000.0_f32 / altitude_km).ln() / 75.0_f32.ln()).clamp(0.0, 1.0);
 
         // 2a. GPSJam GNSS Electronic Warfare Interference Zones (underlay hex rings; suppressed in Flight View)
@@ -3242,8 +3292,9 @@ impl PlanetRenderer {
 
             let advect_scale = (half_lat / 16.0).clamp(0.025, 1.45) * dt as f64;
             let base_width_px = (1.42 + zoom * 0.85).clamp(1.30, 2.35);
+            let active_wind_count = self.wind_particles.len().min(self.wind_streamlines);
             let grid_cols = 24usize;
-            let grid_rows = (WIND_STREAMLINE_COUNT + grid_cols - 1) / grid_cols;
+            let grid_rows = (active_wind_count + grid_cols - 1) / grid_cols;
 
             let mut next_rand = || -> f64 {
                 self.wind_rng ^= self.wind_rng << 13;
@@ -3252,7 +3303,7 @@ impl PlanetRenderer {
                 (self.wind_rng as f64) / (u64::MAX as f64)
             };
 
-            for (idx, p) in self.wind_particles.iter_mut().enumerate() {
+            for (idx, p) in self.wind_particles[..active_wind_count].iter_mut().enumerate() {
                 p.age += dt;
                 let mut dlon_c = p.lon_deg - center_lon;
                 if dlon_c > 180.0 {
@@ -3880,7 +3931,7 @@ impl PlanetRenderer {
             }
         }
 
-        self.entity_count = self.entity_scratch.len().min(MAX_ENTITIES) as u32;
+        self.entity_count = self.entity_scratch.len().min(self.max_entities) as u32;
         if self.entity_count > 0 {
             queue.write_buffer(
                 &self.entity_vb,
