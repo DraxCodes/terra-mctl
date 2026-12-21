@@ -24,6 +24,7 @@ services:
       OPENSKY_CLIENT_ID: "${OPENSKY_CLIENT_ID:-}"
       OPENSKY_CLIENT_SECRET: "${OPENSKY_CLIENT_SECRET:-}"
       ADSBLOL_API_KEY: "${ADSBLOL_API_KEY:-}"
+      UK_RAIL_API_KEY: "${UK_RAIL_API_KEY:-}"
       TZ: "UTC"
     depends_on:
       timescaledb:
