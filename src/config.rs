@@ -814,6 +814,63 @@ pub enum InspectorViewportMode {
     Model3D,
 }
 
+/// Automatic pause policy for native Linux Wayland/Hyprland live wallpaper mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperPauseMode {
+    /// Pause when target monitor is covered by a window, any fullscreen app/game is active, or DPMS is off.
+    #[default]
+    Auto,
+    /// Pause whenever any window on any monitor is focused (strict zero-impact desktop-only animation).
+    Focus,
+    /// Pause only when a fullscreen app/game is active or monitor DPMS is off.
+    Fullscreen,
+    /// Keep animating continuously (still pauses when monitor DPMS is off).
+    Never,
+}
+
+impl WallpaperPauseMode {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auto" | "covered" | "smart" => Some(Self::Auto),
+            "focus" | "focused" | "strict" => Some(Self::Focus),
+            "fullscreen" | "game" | "games" => Some(Self::Fullscreen),
+            "never" | "off" | "none" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Focus => "FOCUS",
+            Self::Fullscreen => "FULLSCREEN",
+            Self::Never => "NEVER",
+        }
+    }
+}
+
+/// Target wlr-layer-shell surface layer for Linux Wayland live wallpaper mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperLayer {
+    /// Standard compositor background layer (behind bar mist, bar, dock, and all windows).
+    #[default]
+    Background,
+    /// Bottom layer (above existing background surfaces, still below all windows, bar, and dock).
+    Bottom,
+}
+
+impl WallpaperLayer {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "background" | "bg" => Some(Self::Background),
+            "bottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub theme: StyleTheme,
@@ -833,6 +890,15 @@ pub struct AppConfig {
     pub bloom_strength: f32,
     pub cable_pulse_speed: f32,
     pub wallpaper_mode: bool,
+    /// Optional target Wayland output name for `--wallpaper` (e.g. `"DP-1"`; None = primary monitor).
+    #[serde(skip)]
+    pub wallpaper_monitor: Option<String>,
+    /// Auto-pause policy for Linux Wayland/Hyprland `--wallpaper` mode.
+    #[serde(skip)]
+    pub wallpaper_pause: WallpaperPauseMode,
+    /// Wayland wlr-layer-shell layer for `--wallpaper` mode (`background` or `bottom`).
+    #[serde(skip)]
+    pub wallpaper_layer: WallpaperLayer,
     pub borderless: bool,
     pub fullscreen: bool,
     /// Interactive vs Passive HUD mode (Wallpaper mode defaults to Passive, keeping labels & attribution)
@@ -956,6 +1022,9 @@ impl Default for AppConfig {
             bloom_strength: 0.65,
             cable_pulse_speed: 1.0,
             wallpaper_mode: false,
+            wallpaper_monitor: None,
+            wallpaper_pause: WallpaperPauseMode::Auto,
+            wallpaper_layer: WallpaperLayer::Background,
             borderless: false,
             fullscreen: false,
             hud_mode: HudMode::Interactive,

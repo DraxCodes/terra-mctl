@@ -14,6 +14,8 @@ pub mod nadir_view;
 pub mod quality;
 pub mod renderer;
 pub mod wallpaper;
+#[cfg(target_os = "linux")]
+pub mod wayland_wallpaper;
 pub mod wireframe;
 pub mod worldcam;
 mod cam_agencies;
@@ -2234,6 +2236,18 @@ async fn init_gpu(
 }
 
 pub fn run_app(config: AppConfig) {
+    #[cfg(target_os = "linux")]
+    if config.wallpaper_mode && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        match crate::wayland_wallpaper::run_wayland_wallpaper(config.clone()) {
+            Ok(()) => return,
+            Err(e) => {
+                log::warn!(
+                    "Wayland wlr-layer-shell wallpaper unavailable ({e}); falling back to standard window"
+                );
+            }
+        }
+    }
+
     let event_loop = EventLoop::<GpuState>::with_user_event()
         .build()
         .expect("create event loop");

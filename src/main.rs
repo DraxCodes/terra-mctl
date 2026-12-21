@@ -1,6 +1,10 @@
 use clap::Parser;
 
-use terra_mctl::config::{AppConfig, LayerPreset, MapStyle, ProjectionMode, StyleTheme};
+use terra_mctl::config::{
+    AppConfig, HudMode, LayerPreset, MapStyle, ProjectionMode, StyleTheme, WallpaperLayer,
+    WallpaperPauseMode,
+};
+use terra_mctl::quality::QualityPreset;
 
 /// TERRA-MCTL — 1:1 WGS-84 Real-Time Planetary & Oceanic Observatory
 #[derive(Parser, Debug)]
@@ -26,9 +30,29 @@ struct Cli {
     #[arg(long)]
     preset: Option<String>,
 
-    /// Attach natively behind Windows desktop icons (WorkerW wallpaper mode)
+    /// Attach natively as a desktop live wallpaper (Wayland wlr-layer-shell on Linux, WorkerW on Windows)
     #[arg(long)]
     wallpaper: bool,
+
+    /// Target Wayland monitor output name for --wallpaper (e.g. DP-1; defaults to primary landscape monitor)
+    #[arg(long)]
+    monitor: Option<String>,
+
+    /// Target FPS cap for --wallpaper mode (10..120, default 30)
+    #[arg(long)]
+    wallpaper_fps: Option<u32>,
+
+    /// Auto-pause policy for Linux Wayland/Hyprland --wallpaper mode: auto | focus | fullscreen | never
+    #[arg(long)]
+    wallpaper_pause: Option<String>,
+
+    /// Wayland wlr-layer-shell layer for --wallpaper mode: background | bottom
+    #[arg(long)]
+    wallpaper_layer: Option<String>,
+
+    /// Graphics quality preset override: auto | ultra | high | balanced | eco
+    #[arg(long)]
+    quality: Option<String>,
 
     /// Borderless window (ideal for Wallpaper Engine Application Wallpaper / Lively)
     #[arg(long)]
@@ -200,9 +224,35 @@ fn main() {
         }
     }
     config.wallpaper_mode = cli.wallpaper;
+    config.wallpaper_monitor = cli.monitor;
+    if let Some(fps) = cli.wallpaper_fps {
+        config.quality_overrides.wallpaper_fps_cap = Some(fps.clamp(10, 120));
+    }
+    if let Some(ref mode) = cli.wallpaper_pause {
+        if let Some(parsed) = WallpaperPauseMode::from_name(mode) {
+            config.wallpaper_pause = parsed;
+        }
+    }
+    if let Some(ref layer) = cli.wallpaper_layer {
+        if let Some(parsed) = WallpaperLayer::from_name(layer) {
+            config.wallpaper_layer = parsed;
+        }
+    }
+    if let Some(ref q) = cli.quality {
+        config.quality_preset = match q.trim().to_ascii_lowercase().as_str() {
+            "ultra" | "desktop-ultra" => QualityPreset::DesktopUltra,
+            "high" | "desktop-high" => QualityPreset::DesktopHigh,
+            "balanced" | "desktop-balanced" => QualityPreset::DesktopBalanced,
+            "eco" | "wallpaper-eco" => QualityPreset::WallpaperEco,
+            _ => QualityPreset::Auto,
+        };
+    }
     config.borderless = cli.borderless || cli.wallpaper;
     config.fullscreen = cli.fullscreen;
-    config.show_hud = !cli.no_hud && !cli.wallpaper;
+    config.show_hud = !cli.no_hud;
+    if cli.wallpaper {
+        config.hud_mode = HudMode::Passive;
+    }
     config.render_hud_in_screenshot = cli.render_hud;
     config.layers.crt_fx = cli.crt;
     if cli.no_rotate {
