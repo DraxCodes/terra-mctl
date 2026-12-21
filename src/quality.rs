@@ -487,13 +487,30 @@ fn probe_dxgi_vram_mb(vendor_id: u32, device_id: u32, adapter_name: &str) -> Opt
 
 #[cfg(target_os = "linux")]
 fn probe_linux_drm_vram_mb(vendor_id: u32, device_id: u32) -> Option<u64> {
-    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    probe_linux_drm_vram_mb_in(std::path::Path::new("/sys/class/drm"), vendor_id, device_id)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_drm_vram_mb_in(
+    drm_dir: &std::path::Path,
+    vendor_id: u32,
+    device_id: u32,
+) -> Option<u64> {
+    let entries = std::fs::read_dir(drm_dir).ok()?;
     for entry in entries.flatten() {
         let dev = entry.path().join("device");
-        let v_str = std::fs::read_to_string(dev.join("vendor")).ok()?;
-        let d_str = std::fs::read_to_string(dev.join("device")).ok()?;
-        let v = u32::from_str_radix(v_str.trim().trim_start_matches("0x"), 16).ok()?;
-        let d = u32::from_str_radix(d_str.trim().trim_start_matches("0x"), 16).ok()?;
+        let Ok(v_str) = std::fs::read_to_string(dev.join("vendor")) else {
+            continue;
+        };
+        let Ok(d_str) = std::fs::read_to_string(dev.join("device")) else {
+            continue;
+        };
+        let Ok(v) = u32::from_str_radix(v_str.trim().trim_start_matches("0x"), 16) else {
+            continue;
+        };
+        let Ok(d) = u32::from_str_radix(d_str.trim().trim_start_matches("0x"), 16) else {
+            continue;
+        };
         if v == vendor_id && d == device_id {
             if let Ok(bytes_str) = std::fs::read_to_string(dev.join("mem_info_vram_total")) {
                 if let Ok(bytes) = bytes_str.trim().parse::<u64>() {
@@ -715,5 +732,32 @@ mod tests {
             estimate_vram_from_name("Intel UHD Graphics 770", wgpu::DeviceType::IntegratedGpu),
             None
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_drm_probe_skips_connectors_and_finds_matching_card() {
+        let root = std::env::temp_dir().join(format!("terra_drm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("card0-DP-1")).unwrap();
+        std::fs::write(root.join("version"), "drm 1.1.0\n").unwrap();
+
+        let igpu = root.join("card0/device");
+        std::fs::create_dir_all(&igpu).unwrap();
+        std::fs::write(igpu.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(igpu.join("device"), "0x164e\n").unwrap();
+        std::fs::write(igpu.join("mem_info_vram_total"), "536870912\n").unwrap();
+
+        let dgpu = root.join("card1/device");
+        std::fs::create_dir_all(&dgpu).unwrap();
+        std::fs::write(dgpu.join("vendor"), "0x1002\n").unwrap();
+        std::fs::write(dgpu.join("device"), "0x747e\n").unwrap();
+        std::fs::write(dgpu.join("mem_info_vram_total"), "17163091968\n").unwrap();
+
+        assert_eq!(probe_linux_drm_vram_mb_in(&root, 0x1002, 0x747e), Some(16_368));
+        assert_eq!(probe_linux_drm_vram_mb_in(&root, 0x1002, 0x164e), Some(512));
+        assert_eq!(probe_linux_drm_vram_mb_in(&root, 0x10de, 0x2684), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

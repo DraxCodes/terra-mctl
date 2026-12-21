@@ -1718,6 +1718,7 @@ impl TerraApp {
             gpu.egui_renderer.free_texture(id);
         }
 
+        gpu.window.pre_present_notify();
         frame.present();
 
         // Process HUD actions
@@ -1865,6 +1866,14 @@ impl ApplicationHandler<GpuState> for TerraApp {
             .with_title("TERRA-MCTL // 1:1 WGS-84 Planetary & Oceanic Observatory")
             .with_inner_size(PhysicalSize::new(1600, 960))
             .with_decorations(!self.config.borderless && !self.config.wallpaper_mode);
+
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, "terra-mctl", "terra-mctl");
+            attrs = WindowAttributesExtX11::with_name(attrs, "terra-mctl", "terra-mctl");
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((win_icon, taskbar_icon)) = load_app_icons() {
@@ -2228,7 +2237,7 @@ pub fn run_app(config: AppConfig) {
     let event_loop = EventLoop::<GpuState>::with_user_event()
         .build()
         .expect("create event loop");
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
 
     #[cfg(target_arch = "wasm32")]
     {

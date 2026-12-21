@@ -42,6 +42,7 @@ pub const ISS_LIVE_FEEDS: &[(&str, &str, &str, &str)] = &[
 
 /// Desired native child WebView placement for the current frame (logical egui points).
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 #[derive(Clone, Debug)]
 struct DesiredWebView {
     key: String,
