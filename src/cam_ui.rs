@@ -1100,16 +1100,17 @@ pub(crate) fn draw_nearby_section(
         if matches!(telemetry.selected, Some(SelectedTarget::Ship(_))) {
             ui.hyperlink_to(mono(format!("{label} ↗"), 10.0, pal.info), url);
         } else {
-            let iss = Camera {
-                id: "iss-nasa".into(),
-                page: url.into(),
-                youtube: "-7rurBIgjgw".into(),
-                name: label.into(),
-                provider: "NASA".into(),
-                ..Default::default()
-            };
-            ui.label(mono("ISS · NASA LIVE", 9.5, pal.info));
-            crate::cam_client::preview(ui, config, &iss, pal);
+            ui.label(mono("ISS · LIVE SPACE FEEDS", 9.5, pal.info).strong());
+            if !telemetry.dossier_open {
+                crate::cam_video::show_iss_live_feeds(
+                    ui,
+                    config.wallpaper_mode,
+                    pal,
+                    "inspector",
+                );
+            } else {
+                ui.label(mono("Live feeds active inside ISS Dossier", 9.0, pal.text_dim));
+            }
             return;
         }
     }

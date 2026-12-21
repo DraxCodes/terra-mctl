@@ -1617,6 +1617,23 @@ impl TerraApp {
                 };
             }
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let health_open = gpu.egui_ctx.data(|d| {
+                d.get_temp::<bool>(egui::Id::new("terra_health_drawer_open"))
+                    .unwrap_or(false)
+            });
+            let hide_overlay = self.config.wallpaper_mode
+                || health_open
+                || self.telemetry.lock().is_ok_and(|t| t.wave2.history.open);
+            cam_video::sync_native_window(
+                &gpu.egui_ctx,
+                &gpu.window,
+                full_output.pixels_per_point,
+                hide_overlay,
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
         cam_video::end_frame(&gpu.egui_ctx);
         if self.config.quality_preset != prev_quality_preset
             || self.config.quality_overrides != prev_quality_overrides
@@ -1822,6 +1839,21 @@ impl TerraApp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn load_app_icons() -> Option<(winit::window::Icon, winit::window::Icon)> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/branding/terra-mctl-icon-512.png");
+    let decoded = image::load_from_memory(ICON_PNG).ok()?;
+    let small = decoded
+        .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let large = decoded
+        .resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let win_icon = winit::window::Icon::from_rgba(small.into_raw(), 64, 64).ok()?;
+    let taskbar_icon = winit::window::Icon::from_rgba(large.into_raw(), 256, 256).ok()?;
+    Some((win_icon, taskbar_icon))
+}
+
 impl ApplicationHandler<GpuState> for TerraApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
@@ -1833,6 +1865,18 @@ impl ApplicationHandler<GpuState> for TerraApp {
             .with_title("TERRA-MCTL // 1:1 WGS-84 Planetary & Oceanic Observatory")
             .with_inner_size(PhysicalSize::new(1600, 960))
             .with_decorations(!self.config.borderless && !self.config.wallpaper_mode);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((win_icon, taskbar_icon)) = load_app_icons() {
+            attrs = attrs.with_window_icon(Some(win_icon));
+            #[cfg(windows)]
+            {
+                use winit::platform::windows::WindowAttributesExtWindows;
+                attrs = attrs.with_taskbar_icon(Some(taskbar_icon));
+            }
+            #[cfg(not(windows))]
+            let _ = taskbar_icon;
+        }
 
         if self.config.fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));

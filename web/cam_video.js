@@ -95,11 +95,11 @@
 
     if (!useHls) {
       const frame = element("iframe", fill, stage);
-      frame.allow = "autoplay; encrypted-media; fullscreen; picture-in-picture";
+      frame.allow = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen";
       frame.allowFullscreen = true;
       frame.referrerPolicy = "strict-origin-when-cross-origin";
       frame.title = title;
-      frame.src = `https://www.youtube.com/embed/${youtube}?autoplay=1&mute=1&playsinline=1`;
+      frame.src = `https://www.youtube.com/embed/${youtube}?autoplay=1&mute=1&playsinline=1&rel=0&modestbranding=1`;
       current.frame = frame;
       return true;
     }
