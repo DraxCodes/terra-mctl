@@ -5253,6 +5253,7 @@ mod tests {
     fn aircraft_visual_altitude_prevents_low_zoom_parallax_and_matches_selected_anchor() {
         let now = Utc::now();
         let mut tele = TelemetryState::new();
+        tele.aircraft.clear();
         let geo = GeoDataset::build_embedded();
         tele.aircraft.push(Aircraft {
             icao24: "406A91".into(),
