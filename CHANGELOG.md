@@ -9,6 +9,28 @@ This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0
 
 ---
 
+## [0.4.0-beta.2] - 2026-12-21
+
+### Added
+- **NOAA GFS 0.25° AWS Open Data GRIB2 Global Weather Engine (`src/feeds/gfs_grib.rs`, `src/feeds/weather.rs`, `src/bin/terra_relay.rs`)**:
+  - Pure-Rust `grib` byte-range `.idx` fetcher pulling 13 native 0.25° global fields (1.04M points → `360×180` 1.0° grid & GPU texture, including MSLP, CAPE, and 250 hPa jet stream winds) at **zero Open-Meteo API quota**, served as a ~180 KiB gzipped binary wire bundle (`/api/weather/gfs-grid`).
+  - Replaced 72/165 static METARs with AviationWeather.gov's single-file bulk global cache (`metars.cache.csv.gz`, ~5,500+ stations) + keyless Environment Canada SWOB-ML, upgraded point consensus to Barnes/OI distance+age+elevation increment blending with `ecmwf_ifs` 9 km HRES + 1–3 km regional HD models (`ukmo_seamless` 2 km UKV, `icon_d2`, `meteofrance_seamless`, `gfs_hrrr`, `jma_seamless`, `gem_seamless`), 15-min precipitation nowcasts, expanded CAMS AQI pollutants, and `/api/weather/iem-radar` NEXRAD proxy.
+- **Native Desktop & Web YouTube Iframe Embeds + ISS Live Feeds (`src/cam_video.rs`, `src/cam_ui.rs`)**:
+  - Embedded in-window `wry` child WebView (WebView2 on Windows, WKWebView on macOS) with a validated `127.0.0.1` loopback Referer host so YouTube cameras and the 2-feed **ISS Live** switcher (`NASA ISS Live` + `Sen 4K SpaceTV-1`) play directly in-app on Desktop and Web.
+- **Enriched ISS Technical Dossier (`src/dossier.rs`, `src/feeds/wave2_enrichment.rs`)**:
+  - Added full orbital/engineering specs, live Daylight/Eclipse state, continuous human presence counter, live Launch Library 2 crew manifest (ISS vs Tiangong), docked spacecraft manifest, official NASA ISS Mission Blog RSS + Spaceflight News ISS updates, embedded live video feeds, station schematic, and 14-module USOS/ROS breakdown.
+- **Windows App & Taskbar Icon + Web Favicon (`build.rs`, `assets/branding/terra-mctl.ico`, `src/lib.rs`, `web/favicon.png`)**:
+  - Embedded multi-resolution `.ico` into Windows `.exe` resources and set `winit` window + Windows taskbar icons at runtime.
+- **Live Svalbard & Curated Cameras (`assets/world_cameras.json`)**:
+  - Added verified direct live image feeds for Longyearbyen UNIS KHO Sky Cam & All-Sky Aurora, Ny-Ålesund Svalbard, and Hong Kong Observatory.
+
+### Fixed
+- **Rail Positioning Accuracy & UK/Global Coverage (`src/feeds/trains.rs`, `src/feeds/mod.rs`, `src/bin/terra_relay.rs`)**:
+  - Tightened train dead-reckoning (`<= 15s` full / `<= 35s` damped / `450 m` cap) and pinned coarse 45°-cardinal Amtraker fixes to GPS positions until refined inter-fix bearings are observed so trains never drift across open fields.
+  - Wired **UK National Rail (Rail Data Marketplace LDBWS)** for Sheffield (`SHF`) + 17 GB mainline hubs, brought UK TfL live trains and global GTFS-RT feeds into direct mode, and added keyless Spain Renfe, Czechia PID, Switzerland SBB, Helsinki HSL, NYC LIRR/Metro-North, Atlanta MARTA, fixed Denver RTD, and Halifax rail feeds.
+
+---
+
 ## [0.2.0-beta.3] - 2026-12-20
 
 ### Added
