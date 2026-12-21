@@ -1004,6 +1004,59 @@ fn is_active_gen(gen_arc: &AtomicU64, my_gen: u64) -> bool {
     gen_arc.load(Ordering::Relaxed) == my_gen
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static FEEDS_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn feeds_pause_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Pause or resume background network/WebSocket feed polling (used by live wallpaper auto-pause).
+/// While paused, feed loops park cleanly on a `tokio::sync::Notify` (0% CPU, 0 network traffic),
+/// and active WebSockets disconnect immediately; unpausing wakes all tasks so live telemetry resumes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_feeds_paused(paused: bool) {
+    let prev = FEEDS_PAUSED.swap(paused, Ordering::SeqCst);
+    if prev != paused {
+        feeds_pause_notify().notify_waiters();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_feeds_paused() -> bool {
+    FEEDS_PAUSED.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn wait_while_feeds_paused() {
+    while FEEDS_PAUSED.load(Ordering::Acquire) {
+        let notified = feeds_pause_notify().notified();
+        if !FEEDS_PAUSED.load(Ordering::Acquire) {
+            break;
+        }
+        notified.await;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn wait_until_feeds_paused() {
+    while !FEEDS_PAUSED.load(Ordering::Acquire) {
+        let notified = feeds_pause_notify().notified();
+        if FEEDS_PAUSED.load(Ordering::Acquire) {
+            break;
+        }
+        notified.await;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn feed_sleep(dur: std::time::Duration) {
+    tokio::time::sleep(dur).await;
+    wait_while_feeds_paused().await;
+}
+
 #[allow(dead_code)]
 fn shared_health(state: &SharedTelemetry) -> health::SharedHealthRegistry {
     state
@@ -1064,8 +1117,9 @@ pub fn spawn_feeds(state: SharedTelemetry, config: &AppConfig) {
     std::thread::Builder::new()
         .name(format!("terra-telemetry-{my_gen}"))
         .spawn(move || {
+            let workers = if cfg.wallpaper_mode { 2 } else { 3 };
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(3)
+                .worker_threads(workers)
                 .enable_all()
                 .build()
                 .expect("tokio telemetry runtime");
@@ -1221,7 +1275,7 @@ async fn native_feed_supervisor(
                         }
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                feed_sleep(std::time::Duration::from_secs(15)).await;
             }
         });
     }
@@ -1432,7 +1486,7 @@ async fn native_feed_supervisor(
                 } else {
                     7200
                 };
-                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                feed_sleep(std::time::Duration::from_secs(wait_secs)).await;
             }
         });
     }
@@ -1600,7 +1654,7 @@ async fn native_feed_supervisor(
                 }
 
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+                feed_sleep(std::time::Duration::from_secs(180)).await;
             }
         });
     }
@@ -1649,7 +1703,7 @@ async fn native_feed_supervisor(
                         }
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                feed_sleep(std::time::Duration::from_secs(15)).await;
             }
         });
     }
@@ -1699,7 +1753,7 @@ async fn native_feed_supervisor(
                         }
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                feed_sleep(std::time::Duration::from_secs(wait_secs)).await;
             }
         });
     }
@@ -1987,7 +2041,7 @@ async fn native_feed_supervisor(
                 if let Some(b) = snap_cache_bytes {
                     crate::config::write_cache_file("aircraft_snapshot.json", &b);
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+                feed_sleep(std::time::Duration::from_secs(16)).await;
             }
         });
     }
@@ -2101,7 +2155,7 @@ async fn native_feed_supervisor(
                     }
                 }
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                feed_sleep(std::time::Duration::from_secs(60)).await;
             }
         });
     }
@@ -2128,12 +2182,16 @@ async fn native_feed_supervisor(
             let mut chokepoint_idx = 0usize;
 
             while is_active_gen(&gen_arc, my_gen) {
+                wait_while_feeds_paused().await;
+                if !is_active_gen(&gen_arc, my_gen) {
+                    return;
+                }
                 if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&ws_url).await {
                     let sub = ocean::openwaters_subscribe_json_idx(ow_key.is_some(), chokepoint_idx);
                     let mut last_rotate = std::time::Instant::now();
                     if ws.send(Message::Text(sub.into())).await.is_ok() {
                         backoff_secs = 5;
-                        while is_active_gen(&gen_arc, my_gen) {
+                        while is_active_gen(&gen_arc, my_gen) && !is_feeds_paused() {
                             // In anonymous mode, rotate across 8 major global maritime chokepoints every 55s
                             // so worldwide sea lanes populate cleanly even without an API key!
                             if ow_key.is_none() && last_rotate.elapsed().as_secs() >= 55 {
@@ -2144,11 +2202,13 @@ async fn native_feed_supervisor(
                                 }
                                 last_rotate = std::time::Instant::now();
                             }
-                            let next_msg = tokio::time::timeout(
-                                std::time::Duration::from_secs(20),
-                                ws.next(),
-                            )
-                            .await;
+                            let next_msg = tokio::select! {
+                                _ = wait_until_feeds_paused() => break,
+                                res = tokio::time::timeout(
+                                    std::time::Duration::from_secs(20),
+                                    ws.next(),
+                                ) => res,
+                            };
                             match next_msg {
                                 Ok(Some(Ok(msg))) => {
                                     let txt = match msg {
@@ -2236,16 +2296,22 @@ async fn native_feed_supervisor(
             let mut backoff_secs = 5u64;
 
             while is_active_gen(&gen_arc, my_gen) {
+                wait_while_feeds_paused().await;
+                if !is_active_gen(&gen_arc, my_gen) {
+                    return;
+                }
                 match tokio_tungstenite::connect_async(ws_url).await {
                     Ok((mut ws, _)) => {
                         if ws.send(Message::Text(sub_payload.clone().into())).await.is_ok() {
                             backoff_secs = 5;
-                            while is_active_gen(&gen_arc, my_gen) {
-                                let next_msg = tokio::time::timeout(
-                                    std::time::Duration::from_secs(45),
-                                    ws.next(),
-                                )
-                                .await;
+                            while is_active_gen(&gen_arc, my_gen) && !is_feeds_paused() {
+                                let next_msg = tokio::select! {
+                                    _ = wait_until_feeds_paused() => break,
+                                    res = tokio::time::timeout(
+                                        std::time::Duration::from_secs(45),
+                                        ws.next(),
+                                    ) => res,
+                                };
                                 match next_msg {
                                     Ok(Some(Ok(msg))) => {
                                         let txt = match msg {
@@ -2407,7 +2473,7 @@ async fn native_feed_supervisor(
                     }
                 }
 
-                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                feed_sleep(std::time::Duration::from_secs(600)).await;
             }
         });
     }
@@ -2889,7 +2955,7 @@ async fn native_feed_supervisor(
                 }
 
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                feed_sleep(std::time::Duration::from_secs(60)).await;
             }
         });
     }
@@ -2911,6 +2977,10 @@ async fn native_feed_supervisor(
             let mut backoff_secs = 5u64;
 
             while is_active_gen(&gen_arc, my_gen) {
+                wait_while_feeds_paused().await;
+                if !is_active_gen(&gen_arc, my_gen) {
+                    return;
+                }
                 let ws_url = WS_URLS[url_idx % WS_URLS.len()];
                 if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(ws_url).await {
                     if ws.send(Message::Text("{\"a\":111}".into())).await.is_ok() {
@@ -2927,12 +2997,14 @@ async fn native_feed_supervisor(
                         if let Ok(mut g) = state.lock() {
                             g.lightning_meta.mark_live("BLITZORTUNG-WS");
                         }
-                        while is_active_gen(&gen_arc, my_gen) {
-                            let next_msg = tokio::time::timeout(
-                                std::time::Duration::from_secs(30),
-                                ws.next(),
-                            )
-                            .await;
+                        while is_active_gen(&gen_arc, my_gen) && !is_feeds_paused() {
+                            let next_msg = tokio::select! {
+                                _ = wait_until_feeds_paused() => break,
+                                res = tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    ws.next(),
+                                ) => res,
+                            };
                             match next_msg {
                                 Ok(Some(Ok(Message::Text(encoded)))) => {
                                     let decoded = space_weather::decompress_blitzortung_lzw(&encoded);
@@ -3137,7 +3209,7 @@ async fn native_feed_supervisor(
                     }
                 }
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(next_sleep_secs)).await;
+                feed_sleep(std::time::Duration::from_secs(next_sleep_secs)).await;
             }
         });
     }
@@ -3294,7 +3366,7 @@ async fn native_feed_supervisor(
                         }
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                feed_sleep(std::time::Duration::from_secs(600)).await;
             }
         });
     }
@@ -3487,7 +3559,7 @@ async fn native_feed_supervisor(
                     }
                 }
 
-                tokio::time::sleep(std::time::Duration::from_secs(1_200)).await;
+                feed_sleep(std::time::Duration::from_secs(1_200)).await;
             }
         });
     }
@@ -4060,7 +4132,7 @@ async fn native_feed_supervisor(
                 }
 
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+                feed_sleep(std::time::Duration::from_secs(900)).await;
             }
         });
     }
@@ -4550,7 +4622,7 @@ async fn native_feed_supervisor(
                 cycle = cycle.wrapping_add(1);
                 // Relay serves cached RAM JSON cheaply -> poll every 10s for crisp live motion; direct mode stays polite at 25s
                 let sleep_secs = if used_relay { 10 } else { 25 };
-                tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+                feed_sleep(std::time::Duration::from_secs(sleep_secs)).await;
             }
         });
     }
@@ -4851,7 +4923,7 @@ async fn native_feed_supervisor(
                 }
 
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+                feed_sleep(std::time::Duration::from_secs(120)).await;
             }
         });
     }
@@ -5565,7 +5637,7 @@ async fn native_feed_supervisor(
                 }
 
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                feed_sleep(std::time::Duration::from_secs(300)).await;
             }
         });
     }
@@ -6076,7 +6148,7 @@ async fn native_feed_supervisor(
                 }
 
                 cycle = cycle.wrapping_add(1);
-                tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+                feed_sleep(std::time::Duration::from_secs(180)).await;
             }
         });
     }
