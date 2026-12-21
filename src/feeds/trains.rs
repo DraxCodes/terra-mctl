@@ -21,10 +21,13 @@ const MBTA_MAX_AGE_SECS: i64 = 1800;
 const ENTUR_MAX_AGE_SECS: i64 = 1800;
 const AMTRAKER_MAX_AGE_SECS: i64 = 3600;
 const MIN_DEAD_RECKON_SPEED_KMH: f32 = 2.0;
-const FULL_SPEED_DEAD_RECKON_SECS: f64 = 120.0;
-const MAX_DEAD_RECKON_SECS: f64 = 360.0;
+/// Railway-safe dead-reckoning horizon: smooth gliding between 15 s polls without
+/// ever projecting a train off curved tracks into surrounding fields.
+const FULL_SPEED_DEAD_RECKON_SECS: f64 = 15.0;
+const MAX_DEAD_RECKON_SECS: f64 = 35.0;
+const MAX_DEAD_RECKON_DIST_M: f64 = 450.0;
 const MIN_HEADING_MOVE_M: f64 = 15.0;
-const SPEED_PRESERVE_WINDOW_SECS: f64 = 95.0;
+const SPEED_PRESERVE_WINDOW_SECS: f64 = 45.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrainCategory {
@@ -88,10 +91,14 @@ pub struct Train {
 }
 
 impl Train {
-    /// Dead-reckon position along `heading_deg` at `speed_kmh` for elapsed seconds
-    /// up to `MAX_DEAD_RECKON_SECS` (full velocity for the first 120 s, then smoothly damped
-    /// at 55% up to 360 s so slower-ticking feeds like Amtrak keep gliding without overshooting).
-    /// Latitude is clamped to `[-85.0, 85.0]` and longitude is wrapped to `[-180.0, 180.0]`.
+    /// Railway-safe dead-reckoning along `heading_deg` at `speed_kmh`.
+    ///
+    /// Caps straight-line extrapolation tightly (`<= 15 s` full speed, damped to `<= 35 s`,
+    /// hard spatial cap `450 m`) so trains stay on curved railway tracks rather than drifting
+    /// across open fields between upstream GPS updates. For coarse 8-point cardinal feeds like
+    /// `amtraker` (whose `updatedAt` timestamps are routinely 1–4 min old and whose raw headings
+    /// are quantized to 45° buckets), pins directly to the reported GPS fix unless a fresh
+    /// (< 30 s) true inter-fix bearing is available.
     pub fn current_position(&self, now: DateTime<Utc>) -> (f64, f64) {
         let base_lat = self.lat_deg.clamp(-85.0, 85.0);
         let base_lon = wrap_lon(self.lon_deg);
@@ -100,14 +107,36 @@ impl Train {
             return (base_lat, base_lon);
         }
 
-        let dt_raw = ((now - self.observed_at).num_milliseconds() as f64 / 1000.0)
-            .clamp(0.0, MAX_DEAD_RECKON_SECS);
+        let dt_unclamped = (now - self.observed_at).num_milliseconds() as f64 / 1000.0;
+        if dt_unclamped <= 0.0 {
+            return (base_lat, base_lon);
+        }
+
+        // Amtraker reports 8-point cardinal headings ("S" = 180°, 45° steps) and delayed
+        // timestamps (60–300 s old). Dead-reckoning straight along a quantized cardinal angle
+        // pushes trains > 1 km off curved tracks into fields, so pin to the true GPS fix
+        // unless we have a fresh (< 30 s) refined bearing.
+        if self.source == "amtraker" {
+            let hdg_mod_45 = (self.heading_deg as f64).rem_euclid(45.0);
+            let is_coarse_cardinal = hdg_mod_45 < 0.25 || (45.0 - hdg_mod_45) < 0.25;
+            if is_coarse_cardinal || dt_unclamped > 30.0 {
+                return (base_lat, base_lon);
+            }
+        }
+
+        let dt_raw = dt_unclamped.clamp(0.0, MAX_DEAD_RECKON_SECS);
         let eff_dt = dt_raw.min(FULL_SPEED_DEAD_RECKON_SECS)
-            + (dt_raw - FULL_SPEED_DEAD_RECKON_SECS).max(0.0) * 0.55;
+            + (dt_raw - FULL_SPEED_DEAD_RECKON_SECS).max(0.0) * 0.45;
         let speed_mps = (self.speed_kmh as f64) / 3.6;
+        let max_dt_for_dist = if speed_mps > 0.1 {
+            MAX_DEAD_RECKON_DIST_M / speed_mps
+        } else {
+            0.0
+        };
+        let bounded_dt = eff_dt.min(max_dt_for_dist);
         let heading = normalize_heading(self.heading_deg as f64) as f64;
 
-        let (lat, lon) = dead_reckon(base_lat, base_lon, speed_mps, heading, eff_dt);
+        let (lat, lon) = dead_reckon(base_lat, base_lon, speed_mps, heading, bounded_dt);
         (lat.clamp(-85.0, 85.0), wrap_lon(lon))
     }
 
@@ -169,7 +198,11 @@ pub fn infer_headings_from_previous(prev: &[Train], next: &mut [Train]) {
         let dist_m = haversine_km(old.lat_deg, old.lon_deg, train.lat_deg, train.lon_deg) * 1000.0;
         let dt_secs = (train.observed_at - old.observed_at).num_milliseconds() as f64 / 1000.0;
 
+        let hdg_mod_45 = (train.heading_deg as f64).rem_euclid(45.0);
+        let is_coarse_amtraker = train.source == "amtraker"
+            && (hdg_mod_45 < 0.25 || (45.0 - hdg_mod_45) < 0.25);
         let feed_lacks_heading = matches!(train.source.as_str(), "digitraffic" | "irish-rail")
+            || is_coarse_amtraker
             || train.heading_deg.abs() < 1e-3;
         let feed_lacks_speed = matches!(
             train.source.as_str(),
@@ -1235,7 +1268,9 @@ pub fn parse_tfl_arrivals_trains(
                 (lat0, lon0, hdg, spd * 0.65)
             } else {
                 let speed_mps = (spd as f64) / 3.6;
-                let back_m = (speed_mps * (s0.time_to_station as f64).min(240.0)).min(leg_m * 0.85);
+                let back_m = (speed_mps * (s0.time_to_station as f64).min(180.0))
+                    .min(leg_m * 0.72)
+                    .min(1200.0);
                 let rev_hdg = ((hdg as f64) + 180.0).rem_euclid(360.0);
                 let (ilat, ilon) = dead_reckon(lat0, lon0, back_m, rev_hdg, 1.0);
                 (ilat.clamp(-85.0, 85.0), wrap_lon(ilon), hdg, spd)
@@ -1550,6 +1585,623 @@ pub fn parse_septa_trainview_json(json: &str, now: DateTime<Utc>) -> Vec<Train> 
             observed_at: now,
             source: "septa".to_string(),
             attribution: "SEPTA Open Data".to_string(),
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 10. Czechia / Prague PID Live Rail & Tram (`https://mapa.pid.cz/getData.php`)
+// ---------------------------------------------------------------------------
+
+/// Parse keyless Prague / Central Bohemia PID live vehicle feed, keeping heavy rail (`routeType == 2`),
+/// metro (`1`), and tram (`0`) vehicles with real GPS coordinates, bearings, and delays.
+pub fn parse_pid_cz_trains(json: &str, now: DateTime<Utc>, max_items: usize) -> Vec<Train> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let Some(trips) = root.get("trips").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(trips.len().min(max_items));
+    for item in trips {
+        if item.get("inactive").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let route_type = item.get("routeType").and_then(Value::as_i64).unwrap_or(3);
+        if !matches!(route_type, 0 | 1 | 2) {
+            continue;
+        }
+        let (Some(lat_deg), Some(lon_deg)) = (
+            item.get("lat").and_then(parse_f64_flexible),
+            item.get("lon").and_then(parse_f64_flexible),
+        ) else {
+            continue;
+        };
+        if !is_valid_lat_lon(lat_deg, lon_deg) {
+            continue;
+        }
+        let trip_id = item
+            .get("tripId")
+            .and_then(value_to_string)
+            .unwrap_or_default();
+        let route = item
+            .get("route")
+            .and_then(value_to_string)
+            .unwrap_or_else(|| "PID".to_string());
+        if trip_id.is_empty() {
+            continue;
+        }
+        let heading_deg = item
+            .get("bearing")
+            .and_then(parse_f64_flexible)
+            .map(normalize_heading)
+            .unwrap_or(0.0);
+        let delay_secs = item
+            .get("delay")
+            .and_then(Value::as_i64)
+            .map(|d| d.clamp(-86_400, 86_400) as i32);
+        let state_pos = item
+            .get("statePosition")
+            .and_then(Value::as_str)
+            .unwrap_or("on_track");
+        let category = match route_type {
+            2 => {
+                let ru = route.to_ascii_uppercase();
+                if ru.starts_with("EC") || ru.starts_with("IC") || ru.starts_with("SC") || ru.starts_with("RJ") {
+                    TrainCategory::InterCity
+                } else if ru.starts_with('R') {
+                    TrainCategory::Regional
+                } else {
+                    TrainCategory::Commuter
+                }
+            }
+            _ => TrainCategory::Metro,
+        };
+        let speed_kmh = if state_pos == "at_stop" {
+            0.0
+        } else if route_type == 2 {
+            72.0
+        } else {
+            30.0
+        };
+        let status_text = match delay_secs {
+            Some(d) if d >= 60 => format!("{}m late", d / 60),
+            Some(d) if d <= -60 => format!("{}m early", (-d) / 60),
+            _ if state_pos == "at_stop" => "At Station".to_string(),
+            _ => "Running".to_string(),
+        };
+        out.push(Train {
+            id: format!("cz-pid:{trip_id}"),
+            number: route.clone(),
+            route_name: if route_type == 2 {
+                format!("ČD / PID {route}")
+            } else {
+                format!("PID Line {route}")
+            },
+            operator: if route_type == 2 {
+                "ČD / PID Czechia".to_string()
+            } else {
+                "DPP / PID Prague".to_string()
+            },
+            country: "CZ".to_string(),
+            category,
+            lat_deg,
+            lon_deg,
+            speed_kmh,
+            heading_deg,
+            delay_secs,
+            next_stop: None,
+            destination: None,
+            status_text,
+            observed_at: now,
+            source: "cz-pid".to_string(),
+            attribution: "PID / Golemio Open Data (CC BY 4.0)".to_string(),
+        });
+        if out.len() >= max_items {
+            break;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 11. Switzerland SBB OpenData (`https://transport.opendata.ch/v1/stationboard`)
+// ---------------------------------------------------------------------------
+
+/// Major Swiss SBB hub station names for keyless live rail coverage.
+pub const SWISS_SBB_HUBS: &[&str] = &[
+    "Zürich HB",
+    "Bern",
+    "Basel SBB",
+    "Genève",
+    "Lausanne",
+    "Luzern",
+];
+
+fn swiss_station_coords(name: &str) -> Option<(f64, f64)> {
+    let l = name.to_ascii_lowercase();
+    let c = if l.contains("zürich") || l.contains("zurich") {
+        (47.3782, 8.5402)
+    } else if l.contains("bern") {
+        (46.9488, 7.4391)
+    } else if l.contains("basel") {
+        (47.5474, 7.5896)
+    } else if l.contains("genève") || l.contains("geneva") || l.contains("geneve") {
+        (46.2102, 6.1424)
+    } else if l.contains("lausanne") {
+        (46.5168, 6.6291)
+    } else if l.contains("luzern") || l.contains("lucerne") {
+        (47.0502, 8.3102)
+    } else if l.contains("winterthur") {
+        (47.5003, 8.7238)
+    } else if l.contains("st. gallen") {
+        (47.4232, 9.3698)
+    } else if l.contains("lugano") {
+        (46.0055, 8.9470)
+    } else if l.contains("chur") {
+        (46.8531, 9.5289)
+    } else if l.contains("olten") {
+        (47.3519, 7.9077)
+    } else if l.contains("biel") || l.contains("bienne") {
+        (47.1329, 7.2429)
+    } else if l.contains("fribourg") || l.contains("freiburg") {
+        (46.8031, 7.1510)
+    } else if l.contains("aarau") {
+        (47.3914, 8.0513)
+    } else if l.contains("brig") {
+        (46.3194, 7.9881)
+    } else if l.contains("interlaken") {
+        (46.6905, 7.8689)
+    } else if l.contains("thun") {
+        (46.7549, 7.6296)
+    } else if l.contains("zug") {
+        (47.1736, 8.5153)
+    } else if l.contains("schaffhausen") {
+        (47.6982, 8.6327)
+    } else if l.contains("neuch") {
+        (46.9967, 6.9358)
+    } else if l.contains("milano") {
+        (45.4859, 9.2043)
+    } else if l.contains("frankfurt") {
+        (50.1071, 8.6638)
+    } else if l.contains("münchen") || l.contains("munich") {
+        (48.1402, 11.5583)
+    } else if l.contains("paris") {
+        (48.8443, 2.3744)
+    } else {
+        return None;
+    };
+    Some(c)
+}
+
+/// Parse keyless `transport.opendata.ch/v1/stationboard` JSON for active Swiss SBB trains
+/// departing within the active window, interpolated cleanly along the corridor to their next stop.
+pub fn parse_swiss_sbb_stationboard(json: &str, now: DateTime<Utc>) -> Vec<Train> {
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let station_coord = root
+        .get("station")
+        .and_then(|s| s.get("coordinate"))
+        .and_then(|c| {
+            let x = c.get("x").and_then(parse_f64_flexible)?;
+            let y = c.get("y").and_then(parse_f64_flexible)?;
+            is_valid_lat_lon(x, y).then_some((x, y))
+        });
+    let Some((hub_lat, hub_lon)) = station_coord else {
+        return Vec::new();
+    };
+    let hub_name = root
+        .get("station")
+        .and_then(|s| s.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("SBB Hub");
+    let Some(board) = root.get("stationboard").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in board {
+        let cat_str = item
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if !matches!(
+            cat_str.as_str(),
+            "IC" | "ICE" | "EC" | "TGV" | "RJX" | "IR" | "RE" | "S" | "SN" | "R" | "PE" | "NJ"
+        ) {
+            continue;
+        }
+        let Some(stop) = item.get("stop") else {
+            continue;
+        };
+        let dep_ts = stop
+            .get("departureTimestamp")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let dt_to_dep = dep_ts - now.timestamp();
+        // Keep trains currently approaching/departing within [-10 min .. +15 min]
+        if !(-600..=900).contains(&dt_to_dep) {
+            continue;
+        }
+        let number = item
+            .get("number")
+            .and_then(value_to_string)
+            .unwrap_or_default();
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(non_empty_owned)
+            .unwrap_or_else(|| format!("{cat_str} {number}"));
+        let dest = item
+            .get("to")
+            .and_then(Value::as_str)
+            .and_then(non_empty_owned);
+        let operator = item
+            .get("operator")
+            .and_then(Value::as_str)
+            .and_then(non_empty_owned)
+            .unwrap_or_else(|| "SBB CFF FFS".to_string());
+        let delay_secs = stop
+            .get("delay")
+            .and_then(Value::as_i64)
+            .map(|m| (m * 60).clamp(-86_400, 86_400) as i32);
+
+        // Try passList for the first downstream station with coordinates to compute true heading
+        let next_coord = item
+            .get("passList")
+            .and_then(Value::as_array)
+            .and_then(|list| {
+                list.iter().skip(1).find_map(|p| {
+                    let c = p.get("station")?.get("coordinate")?;
+                    let x = c.get("x").and_then(parse_f64_flexible)?;
+                    let y = c.get("y").and_then(parse_f64_flexible)?;
+                    let dist = haversine_km(hub_lat, hub_lon, x, y);
+                    (is_valid_lat_lon(x, y) && dist > 0.4).then_some((x, y, p.get("station")?.get("name").and_then(Value::as_str).map(String::from)))
+                })
+            })
+            .or_else(|| {
+                dest.as_deref()
+                    .and_then(swiss_station_coords)
+                    .filter(|&(la, lo)| haversine_km(hub_lat, hub_lon, la, lo) > 0.5)
+                    .map(|(la, lo)| (la, lo, dest.clone()))
+            });
+
+        let (lat_deg, lon_deg, heading_deg, speed_kmh, next_stop) =
+            if let Some((nlat, nlon, nname)) = next_coord {
+                let hdg = initial_bearing_deg(hub_lat, hub_lon, nlat, nlon);
+                let leg_m = haversine_km(hub_lat, hub_lon, nlat, nlon) * 1000.0;
+                if dt_to_dep < -30 {
+                    // Already departed hub: interpolate partway along first leg
+                    let frac = ((-dt_to_dep) as f64 / 600.0).clamp(0.05, 0.45);
+                    let move_m = (leg_m * frac).min(12_000.0);
+                    let (ilat, ilon) = dead_reckon(hub_lat, hub_lon, move_m, hdg as f64, 1.0);
+                    let spd = if matches!(cat_str.as_str(), "IC" | "ICE" | "EC" | "TGV" | "RJX") {
+                        135.0
+                    } else {
+                        82.0
+                    };
+                    (ilat, wrap_lon(ilon), hdg, spd, nname)
+                } else {
+                    // At platform / boarding at hub
+                    (hub_lat, hub_lon, hdg, 0.0, Some(hub_name.to_string()))
+                }
+            } else {
+                (hub_lat, hub_lon, 0.0, 0.0, Some(hub_name.to_string()))
+            };
+
+        let category = match cat_str.as_str() {
+            "ICE" | "TGV" | "RJX" => TrainCategory::HighSpeed,
+            "IC" | "EC" | "NJ" => TrainCategory::InterCity,
+            "IR" | "RE" | "PE" => TrainCategory::Regional,
+            _ => TrainCategory::Commuter,
+        };
+        let status_text = if dt_to_dep < -30 {
+            format!("Departed {hub_name}")
+        } else if dt_to_dep <= 60 {
+            format!("Boarding at {hub_name}")
+        } else {
+            format!("Departs {hub_name} in {}m", (dt_to_dep + 30) / 60)
+        };
+
+        out.push(Train {
+            id: format!("ch-sbb:{cat_str}-{number}-{dep_ts}"),
+            number: if number.is_empty() { name.clone() } else { format!("{cat_str} {number}") },
+            route_name: name,
+            operator,
+            country: "CH".to_string(),
+            category,
+            lat_deg,
+            lon_deg,
+            speed_kmh,
+            heading_deg,
+            delay_secs,
+            next_stop,
+            destination: dest,
+            status_text,
+            observed_at: now,
+            source: "ch-sbb".to_string(),
+            attribution: "SBB / opendata.ch".to_string(),
+        });
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 12. UK National Rail (Great Britain — Rail Data Marketplace LDBWS JSON)
+// ---------------------------------------------------------------------------
+
+/// Core Great Britain National Rail hubs polled when `UK_RAIL_API_KEY` is configured.
+/// Starts with Sheffield (`SHF`) and Yorkshire/Midlands/North/Scotland/Wales/London trunk hubs.
+pub const UK_RDM_HUB_CRS: &[&str] = &[
+    "SHF", "LDS", "MAN", "YRK", "BHM", "DBY", "NOT", "EDB", "GLC", "NCL", "BRI", "CDF", "LIV",
+    "CRE", "KGX", "STP", "EUS", "PAD",
+];
+
+/// Exact WGS-84 coordinates for major UK National Rail stations (CRS -> `(lat, lon)`),
+/// centered on Sheffield / South Yorkshire and Great Britain's mainline corridors.
+pub fn uk_crs_coords(crs: &str) -> Option<(f64, f64)> {
+    Some(match crs.trim().to_ascii_uppercase().as_str() {
+        // South Yorkshire & Sheffield Corridor
+        "SHF" => (53.3781, -1.4622), // Sheffield
+        "MHS" => (53.4170, -1.4128), // Meadowhall
+        "RMC" => (53.4317, -1.3639), // Rotherham Central
+        "BNY" => (53.5535, -1.4773), // Barnsley
+        "DON" => (53.5222, -1.1394), // Doncaster
+        "CHD" => (53.2377, -1.4201), // Chesterfield
+        "DRN" => (53.3033, -1.4624), // Dronfield
+        "DORE" | "DOR" => (53.3264, -1.5144), // Dore & Totley
+        "WRK" => (53.3119, -1.1277), // Worksop
+        "RET" => (53.3150, -0.9465), // Retford
+        "WKF" => (53.6819, -1.5064), // Wakefield Westgate
+        "WKK" => (53.6798, -1.4877), // Wakefield Kirkgate
+        // Yorkshire & North East
+        "LDS" => (53.7950, -1.5476), // Leeds
+        "YRK" => (53.9579, -1.0932), // York
+        "HUD" => (53.6484, -1.7845), // Huddersfield
+        "BDI" => (53.7909, -1.7498), // Bradford Interchange
+        "HUL" => (53.7443, -0.3463), // Hull
+        "SCA" => (54.2797, -0.4046), // Scarborough
+        "DAR" => (54.5206, -1.5478), // Darlington
+        "DHM" => (54.7798, -1.5815), // Durham
+        "NCL" => (54.9685, -1.6173), // Newcastle
+        "BWK" => (55.7745, -2.0110), // Berwick-upon-Tweed
+        // North West
+        "MAN" => (53.4774, -2.2309), // Manchester Piccadilly
+        "MCV" => (53.4875, -2.2423), // Manchester Victoria
+        "MIA" => (53.3652, -2.2727), // Manchester Airport
+        "SPT" => (53.4052, -2.1636), // Stockport
+        "LIV" => (53.4074, -2.9776), // Liverpool Lime Street
+        "WBQ" => (53.3860, -2.6020), // Warrington Bank Quay
+        "WGN" => (53.5432, -2.6345), // Wigan North Western
+        "PRE" => (53.7556, -2.7073), // Preston
+        "LAN" => (54.0487, -2.8077), // Lancaster
+        "CAR" => (54.8908, -2.9336), // Carlisle
+        "CRE" => (53.0890, -2.4337), // Crewe
+        "CTR" => (53.1966, -2.8797), // Chester
+        // East & West Midlands
+        "DBY" => (52.9163, -1.4636), // Derby
+        "NOT" => (52.9471, -1.1467), // Nottingham
+        "LEI" => (52.6311, -1.1249), // Leicester
+        "LBO" => (52.7792, -1.1961), // Loughborough
+        "EMD" => (52.8617, -1.2643), // East Midlands Parkway
+        "LCN" => (53.2261, -0.5393), // Lincoln
+        "NNG" => (53.0815, -0.7998), // Newark Northgate
+        "GRA" => (52.9065, -0.6421), // Grantham
+        "PBO" => (52.5748, -0.2500), // Peterborough
+        "BHM" => (52.4778, -1.8989), // Birmingham New Street
+        "BMO" => (52.4791, -1.8926), // Birmingham Moor Street
+        "WVH" => (52.5877, -2.1197), // Wolverhampton
+        "COV" => (52.4008, -1.5137), // Coventry
+        "RUG" => (52.3788, -1.2512), // Rugby
+        "SOT" => (53.0080, -2.1802), // Stoke-on-Trent
+        "TAM" => (52.6373, -1.6852), // Tamworth
+        "KET" => (52.3977, -0.7315), // Kettering
+        "MKC" => (52.0345, -0.7745), // Milton Keynes Central
+        // Scotland
+        "EDB" => (55.9520, -3.1899), // Edinburgh Waverley
+        "HYM" => (55.9456, -3.2183), // Haymarket
+        "GLC" => (55.8591, -4.2581), // Glasgow Central
+        "GLQ" => (55.8624, -4.2512), // Glasgow Queen Street
+        "ABD" => (57.1431, -2.0985), // Aberdeen
+        "DEE" => (56.4566, -2.9702), // Dundee
+        "INV" => (57.4800, -4.2233), // Inverness
+        // South West, Wales & South
+        "BRI" => (51.4491, -2.5811), // Bristol Temple Meads
+        "BPW" => (51.5137, -2.5422), // Bristol Parkway
+        "CNM" => (51.8965, -2.0998), // Cheltenham Spa
+        "EXD" => (50.7292, -3.5435), // Exeter St Davids
+        "PLY" => (50.3776, -4.1438), // Plymouth
+        "CDF" => (51.4759, -3.1781), // Cardiff Central
+        "NWP" => (51.5886, -3.0010), // Newport
+        "SWA" => (51.6256, -3.9410), // Swansea
+        "OXF" => (51.7534, -1.2700), // Oxford
+        "RDG" => (51.4588, -0.9718), // Reading
+        "SOU" => (50.9077, -1.4136), // Southampton Central
+        "BTN" => (50.8290, -0.1410), // Brighton
+        "CBG" => (52.1943, 0.1375),  // Cambridge
+        "NRW" => (52.6269, 1.3069),  // Norwich
+        "STV" => (51.9017, -0.2070), // Stevenage
+        // London Mainline Termini
+        "KGX" => (51.5309, -0.1233), // London King's Cross
+        "STP" => (51.5319, -0.1263), // London St Pancras
+        "EUS" => (51.5282, -0.1337), // London Euston
+        "PAD" => (51.5154, -0.1755), // London Paddington
+        "WAT" => (51.5031, -0.1132), // London Waterloo
+        "VIC" => (51.4952, -0.1441), // London Victoria
+        "LST" => (51.5178, -0.0823), // London Liverpool Street
+        "LBG" => (51.5052, -0.0861), // London Bridge
+        "MYB" => (51.5225, -0.1631), // London Marylebone
+        _ => return None,
+    })
+}
+
+fn parse_hhmm_delta_secs(hhmm: &str, now: DateTime<Utc>) -> Option<i64> {
+    let s = hhmm.trim();
+    let (hh, mm) = s.split_once(':')?;
+    let h: i64 = hh.parse().ok()?;
+    let m: i64 = mm.parse().ok()?;
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    let now_min = (now.timestamp().rem_euclid(86_400)) / 60;
+    let target_min = h * 60 + m;
+    let mut diff_min = target_min - now_min;
+    if diff_min > 720 {
+        diff_min -= 1440;
+    } else if diff_min < -720 {
+        diff_min += 1440;
+    }
+    Some(diff_min * 60)
+}
+
+/// Parse official UK Rail Data Marketplace LDBWS JSON (`GetDepBoardWithDetails/{CRS}`) into live
+/// Great Britain mainline trains, interpolating between hub and next calling point along the route.
+pub fn parse_uk_rdm_ldbws_trains(hub_crs: &str, json: &str, now: DateTime<Utc>) -> Vec<Train> {
+    let Some((hub_lat, hub_lon)) = uk_crs_coords(hub_crs) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<Value>(json) else {
+        return Vec::new();
+    };
+    let hub_name = root
+        .get("locationName")
+        .and_then(Value::as_str)
+        .unwrap_or(hub_crs);
+    let Some(services) = root.get("trainServices").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for svc in services {
+        if svc.get("isCancelled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let sid = svc
+            .get("serviceID")
+            .or_else(|| svc.get("rsid"))
+            .and_then(Value::as_str)
+            .and_then(non_empty_owned)
+            .unwrap_or_default();
+        if sid.is_empty() {
+            continue;
+        }
+        let operator = svc
+            .get("operator")
+            .and_then(Value::as_str)
+            .and_then(non_empty_owned)
+            .unwrap_or_else(|| "National Rail".to_string());
+        let op_code = svc
+            .get("operatorCode")
+            .and_then(Value::as_str)
+            .unwrap_or("NR");
+        let dest = svc
+            .get("destination")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|d| d.get("locationName"))
+            .and_then(Value::as_str)
+            .and_then(non_empty_owned);
+        let dest_crs = svc
+            .get("destination")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|d| d.get("crs"))
+            .and_then(Value::as_str);
+
+        let std_str = svc.get("std").and_then(Value::as_str).unwrap_or("");
+        let etd_str = svc.get("etd").and_then(Value::as_str).unwrap_or("On time");
+        let sched_delta = parse_hhmm_delta_secs(std_str, now).unwrap_or(300);
+        let eff_delta = if etd_str.contains(':') {
+            parse_hhmm_delta_secs(etd_str, now).unwrap_or(sched_delta)
+        } else {
+            sched_delta
+        };
+        let delay_secs = (eff_delta != sched_delta)
+            .then_some((eff_delta - sched_delta).clamp(-86_400, 86_400) as i32);
+
+        // Pick first subsequent calling point with known CRS coordinates for corridor bearing
+        let next_pt = svc
+            .get("subsequentCallingPoints")
+            .and_then(Value::as_array)
+            .and_then(|lists| lists.first())
+            .and_then(|l| l.get("callingPoint"))
+            .and_then(Value::as_array)
+            .and_then(|pts| {
+                pts.iter().find_map(|p| {
+                    let crs = p.get("crs").and_then(Value::as_str)?;
+                    let (la, lo) = uk_crs_coords(crs)?;
+                    let name = p
+                        .get("locationName")
+                        .and_then(Value::as_str)
+                        .map(String::from);
+                    (haversine_km(hub_lat, hub_lon, la, lo) > 0.5).then_some((la, lo, name))
+                })
+            })
+            .or_else(|| {
+                dest_crs
+                    .and_then(uk_crs_coords)
+                    .filter(|&(la, lo)| haversine_km(hub_lat, hub_lon, la, lo) > 0.5)
+                    .map(|(la, lo)| (la, lo, dest.clone()))
+            });
+
+        let (lat_deg, lon_deg, heading_deg, speed_kmh, next_stop) =
+            if let Some((nlat, nlon, nname)) = next_pt {
+                let hdg = initial_bearing_deg(hub_lat, hub_lon, nlat, nlon);
+                let leg_m = haversine_km(hub_lat, hub_lon, nlat, nlon) * 1000.0;
+                if eff_delta < -20 {
+                    // Departed hub recently: position along leg toward next calling point
+                    let frac = ((-eff_delta) as f64 / 720.0).clamp(0.05, 0.45);
+                    let move_m = (leg_m * frac).min(15_000.0);
+                    let (ilat, ilon) = dead_reckon(hub_lat, hub_lon, move_m, hdg as f64, 1.0);
+                    (ilat, wrap_lon(ilon), hdg, 118.0, nname)
+                } else {
+                    (hub_lat, hub_lon, hdg, 0.0, Some(hub_name.to_string()))
+                }
+            } else {
+                (hub_lat, hub_lon, 0.0, 0.0, Some(hub_name.to_string()))
+            };
+
+        let category = match op_code {
+            "GR" | "VT" | "LD" | "GC" | "HT" => TrainCategory::HighSpeed,
+            "EM" | "XC" | "TP" | "GW" => TrainCategory::InterCity,
+            _ => TrainCategory::Regional,
+        };
+        let plat = svc
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(|p| format!(" · Plat {p}"))
+            .unwrap_or_default();
+        let status_text = format!("{std_str} {etd_str}{plat}");
+        let rsid = svc
+            .get("rsid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(op_code);
+
+        out.push(Train {
+            id: format!("gb-nr:{sid}"),
+            number: rsid.to_string(),
+            route_name: dest
+                .as_ref()
+                .map(|d| format!("{hub_name} → {d}"))
+                .unwrap_or_else(|| format!("{operator} ({hub_crs})")),
+            operator,
+            country: "GB".to_string(),
+            category,
+            lat_deg,
+            lon_deg,
+            speed_kmh,
+            heading_deg,
+            delay_secs,
+            next_stop,
+            destination: dest,
+            status_text,
+            observed_at: now,
+            source: "uk-rdm".to_string(),
+            attribution: "National Rail / Rail Data Marketplace".to_string(),
         });
     }
     out
@@ -1884,32 +2536,41 @@ mod tests {
             category: TrainCategory::InterCity,
             lat_deg: 60.0,
             lon_deg: 24.0,
-            speed_kmh: 108.0, // 30 m/s
+            speed_kmh: 72.0, // 20 m/s
             heading_deg: 0.0, // due North
             delay_secs: None,
             next_stop: None,
             destination: None,
             status_text: "Running".into(),
-            observed_at: now - Duration::seconds(60),
+            observed_at: now - Duration::seconds(10),
             source: "test".into(),
             attribution: "test".into(),
         };
 
         let (lat, lon) = train.current_position(now);
-        // 30 m/s * 60 s = 1800 m north ≈ +0.0162° lat
-        assert!((lat - 60.0162).abs() < 0.002, "unexpected lat {lat}");
+        // 20 m/s * 10 s = 200 m north ≈ +0.0018° lat
+        assert!((lat - 60.0018).abs() < 0.0005, "unexpected lat {lat}");
         assert!((lon - 24.0).abs() < 1e-4, "unexpected lon {lon}");
         assert!(train.is_fresh(now, 120));
-        assert!(!train.is_fresh(now, 30));
+        assert!(!train.is_fresh(now, 5));
 
-        // Smooth damped clamping: full speed to 120s, damped to 360s, clamped past 360s
-        let (lat_120, _) = train.current_position(train.observed_at + Duration::seconds(120));
-        let (lat_240, _) = train.current_position(train.observed_at + Duration::seconds(240));
-        let (lat_360, _) = train.current_position(train.observed_at + Duration::seconds(360));
-        let (lat_clamped, _) = train.current_position(now + Duration::seconds(600));
-        assert!(lat_240 > lat_120, "train should continue advancing smoothly past 120s");
-        assert!(lat_360 > lat_240, "train should continue advancing smoothly to 360s");
-        assert!((lat_clamped - lat_360).abs() < 1e-9);
+        // Railway-safe damped clamping: caps cleanly at <= 450 m / 35 s so trains stay on tracks
+        let (lat_15, _) = train.current_position(train.observed_at + Duration::seconds(15));
+        let (lat_35, _) = train.current_position(train.observed_at + Duration::seconds(35));
+        let (lat_600, _) = train.current_position(train.observed_at + Duration::seconds(600));
+        assert!(lat_35 > lat_15, "train should advance smoothly past 15s");
+        assert!((lat_600 - lat_35).abs() < 1e-9, "train must clamp past 35s");
+        let moved_m = haversine_km(60.0, 24.0, lat_600, 24.0) * 1000.0;
+        assert!(moved_m <= MAX_DEAD_RECKON_DIST_M + 2.0, "moved {moved_m} m");
+
+        // Amtraker coarse cardinal heading ("S" = 180°) never dead-reckons off tracks into a field
+        let amtrak = Train {
+            source: "amtraker".into(),
+            heading_deg: 180.0,
+            observed_at: now - Duration::seconds(120),
+            ..train.clone()
+        };
+        assert_eq!(amtrak.current_position(now), (60.0, 24.0));
 
         // Low speed (<= 2 km/h) does not move
         train.speed_kmh = 1.5;
@@ -2523,5 +3184,55 @@ mod tests {
         assert_eq!(t.country, "US");
         assert_eq!(t.delay_secs, Some(180));
         assert!((t.heading_deg - 21.57).abs() < 0.05);
+    }
+
+    #[test]
+    fn parse_pid_cz_filters_buses_and_keeps_rail() {
+        let now = sample_now();
+        let json = r#"{
+            "trips": [
+                {"lat": 49.4145, "lon": 14.6766, "tripId": "1117_737", "route": "R17", "routeType": 2, "bearing": 141, "delay": 120, "inactive": false, "statePosition": "on_track"},
+                {"lat": 50.0323, "lon": 14.3733, "tripId": "918_1", "route": "918", "routeType": 3, "bearing": 336, "delay": 58, "inactive": false, "statePosition": "at_stop"}
+            ]
+        }"#;
+        let trains = parse_pid_cz_trains(json, now, 50);
+        assert_eq!(trains.len(), 1);
+        assert_eq!(trains[0].country, "CZ");
+        assert_eq!(trains[0].category, TrainCategory::Regional);
+        assert_eq!(trains[0].delay_secs, Some(120));
+    }
+
+    #[test]
+    fn parse_uk_rdm_ldbws_sheffield_interpolates_gb_mainline() {
+        let now = sample_now(); // 20:25 UTC
+        let json = r#"{
+            "locationName": "Sheffield",
+            "crs": "SHF",
+            "trainServices": [
+                {
+                    "serviceID": "1234567SHF",
+                    "rsid": "EM123400",
+                    "operator": "East Midlands Railway",
+                    "operatorCode": "EM",
+                    "std": "20:20",
+                    "etd": "20:22",
+                    "platform": "5",
+                    "destination": [{"locationName": "London St Pancras", "crs": "STP"}],
+                    "subsequentCallingPoints": [
+                        {"callingPoint": [{"locationName": "Chesterfield", "crs": "CHD"}]}
+                    ]
+                }
+            ]
+        }"#;
+        let trains = parse_uk_rdm_ldbws_trains("SHF", json, now);
+        assert_eq!(trains.len(), 1);
+        let t = &trains[0];
+        assert_eq!(t.country, "GB");
+        assert_eq!(t.source, "uk-rdm");
+        assert_eq!(t.operator, "East Midlands Railway");
+        assert_eq!(t.delay_secs, Some(120));
+        // Departed Sheffield 3 min ago heading south toward Chesterfield (lat < 53.3781)
+        assert!(t.lat_deg < 53.3781 && t.lat_deg > 53.2377, "lat={}", t.lat_deg);
+        assert!(t.heading_deg > 140.0 && t.heading_deg < 200.0, "hdg={}", t.heading_deg);
     }
 }
