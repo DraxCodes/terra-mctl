@@ -9,6 +9,15 @@ This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0
 
 ---
 
+## [0.4.0-beta.5] - 2026-12-22
+
+### Changed
+- **Configurable Passive / Wallpaper Clock Badge Position (`src/config.rs`, `src/hud.rs`, `src/main.rs`)**:
+  - Moved the passive/wallpaper `TERRA-MCTL` UTC clock badge default from top-right to **bottom-left** (`ClockBadgePosition::BottomLeft`) so it sits clear of desktop top bars (such as Omarchy's `omarchy-bar`).
+  - Added `--clock-position <bottom-left|bottom-right|top-left|top-right|hidden>` (aliases: `lower-left`, `lower-right`, `upper-left`, `upper-right`, `bl`, `br`, `tl`, `tr`, `off`, and `--badge-position`), automatically offsetting bottom-right map attribution when `bottom-right` is chosen.
+
+---
+
 ## [0.4.0-beta.4] - 2026-12-21
 
 ### Added
