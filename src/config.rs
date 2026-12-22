@@ -871,6 +871,37 @@ impl WallpaperLayer {
     }
 }
 
+/// Corner placement for the subtle UTC clock badge in Passive / Wallpaper mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClockBadgePosition {
+    #[default]
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+    Hidden,
+}
+
+impl ClockBadgePosition {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "bottom-left" | "bottom_left" | "lower-left" | "lower_left" | "bl" => {
+                Some(Self::BottomLeft)
+            }
+            "bottom-right" | "bottom_right" | "lower-right" | "lower_right" | "br" => {
+                Some(Self::BottomRight)
+            }
+            "top-left" | "top_left" | "upper-left" | "upper_left" | "tl" => Some(Self::TopLeft),
+            "top-right" | "top_right" | "upper-right" | "upper_right" | "tr" => {
+                Some(Self::TopRight)
+            }
+            "hidden" | "none" | "off" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub theme: StyleTheme,
@@ -899,6 +930,9 @@ pub struct AppConfig {
     /// Wayland wlr-layer-shell layer for `--wallpaper` mode (`background` or `bottom`).
     #[serde(skip)]
     pub wallpaper_layer: WallpaperLayer,
+    /// Corner placement for the subtle UTC clock badge in Passive / Wallpaper mode.
+    #[serde(default)]
+    pub clock_badge_position: ClockBadgePosition,
     pub borderless: bool,
     pub fullscreen: bool,
     /// Interactive vs Passive HUD mode (Wallpaper mode defaults to Passive, keeping labels & attribution)
@@ -1025,6 +1059,7 @@ impl Default for AppConfig {
             wallpaper_monitor: None,
             wallpaper_pause: WallpaperPauseMode::Auto,
             wallpaper_layer: WallpaperLayer::Background,
+            clock_badge_position: ClockBadgePosition::BottomLeft,
             borderless: false,
             fullscreen: false,
             hud_mode: HudMode::Interactive,
@@ -1753,5 +1788,17 @@ mod tests {
         assert_eq!(cfg.openweather_api_key.as_deref(), Some("owm-test"));
         assert_eq!(cfg.acled_email.as_deref(), Some("user@example.com"));
         assert_eq!(cfg.relay_url.as_deref(), Some("http://127.0.0.1:8787"));
+    }
+
+    #[test]
+    fn clock_badge_position_defaults_bottom_left_and_parses_aliases() {
+        assert_eq!(AppConfig::default().clock_badge_position, ClockBadgePosition::BottomLeft);
+        assert_eq!(ClockBadgePosition::from_name("lower-left"), Some(ClockBadgePosition::BottomLeft));
+        assert_eq!(ClockBadgePosition::from_name("bl"), Some(ClockBadgePosition::BottomLeft));
+        assert_eq!(ClockBadgePosition::from_name("bottom-right"), Some(ClockBadgePosition::BottomRight));
+        assert_eq!(ClockBadgePosition::from_name("top-left"), Some(ClockBadgePosition::TopLeft));
+        assert_eq!(ClockBadgePosition::from_name("top-right"), Some(ClockBadgePosition::TopRight));
+        assert_eq!(ClockBadgePosition::from_name("hidden"), Some(ClockBadgePosition::Hidden));
+        assert_eq!(ClockBadgePosition::from_name("invalid"), None);
     }
 }

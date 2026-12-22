@@ -1,8 +1,8 @@
 use clap::Parser;
 
 use terra_mctl::config::{
-    AppConfig, HudMode, LayerPreset, MapStyle, ProjectionMode, StyleTheme, WallpaperLayer,
-    WallpaperPauseMode,
+    AppConfig, ClockBadgePosition, HudMode, LayerPreset, MapStyle, ProjectionMode, StyleTheme,
+    WallpaperLayer, WallpaperPauseMode,
 };
 use terra_mctl::quality::QualityPreset;
 
@@ -49,6 +49,10 @@ struct Cli {
     /// Wayland wlr-layer-shell layer for --wallpaper mode: background | bottom
     #[arg(long)]
     wallpaper_layer: Option<String>,
+
+    /// Corner position for the passive/wallpaper UTC clock badge: bottom-left | bottom-right | top-left | top-right | hidden
+    #[arg(long, alias = "badge-position")]
+    clock_position: Option<String>,
 
     /// Graphics quality preset override: auto | ultra | high | balanced | eco
     #[arg(long)]
@@ -236,6 +240,11 @@ fn main() {
     if let Some(ref layer) = cli.wallpaper_layer {
         if let Some(parsed) = WallpaperLayer::from_name(layer) {
             config.wallpaper_layer = parsed;
+        }
+    }
+    if let Some(ref pos) = cli.clock_position {
+        if let Some(parsed) = ClockBadgePosition::from_name(pos) {
+            config.clock_badge_position = parsed;
         }
     }
     if let Some(ref q) = cli.quality {

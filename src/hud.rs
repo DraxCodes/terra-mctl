@@ -564,7 +564,7 @@ pub fn draw_hud(
                 &mut action,
             );
         }
-        draw_passive_clock_badge(ctx, config.theme, &pal, now);
+        draw_passive_clock_badge(ctx, config.theme, config.clock_badge_position, &pal, now);
         if config.map_style.uses_satellite() || telemetry.vector_scene.valid {
             draw_satellite_attribution(ctx, config, telemetry, &pal, true);
         }
@@ -838,11 +838,28 @@ fn apply_hud_visuals(ctx: &Context, theme: StyleTheme, pal: &HudPalette) {
 fn draw_passive_clock_badge(
     ctx: &Context,
     theme: StyleTheme,
+    position: crate::config::ClockBadgePosition,
     pal: &HudPalette,
     now: DateTime<Utc>,
 ) {
+    let (anchor, offset) = match position {
+        crate::config::ClockBadgePosition::BottomLeft => {
+            (Align2::LEFT_BOTTOM, Vec2::new(12.0_f32, -12.0_f32))
+        }
+        crate::config::ClockBadgePosition::BottomRight => {
+            (Align2::RIGHT_BOTTOM, Vec2::new(-12.0_f32, -12.0_f32))
+        }
+        crate::config::ClockBadgePosition::TopLeft => {
+            (Align2::LEFT_TOP, Vec2::new(12.0_f32, 12.0_f32))
+        }
+        crate::config::ClockBadgePosition::TopRight => {
+            (Align2::RIGHT_TOP, Vec2::new(-12.0_f32, 12.0_f32))
+        }
+        crate::config::ClockBadgePosition::Hidden => return,
+    };
+
     Area::new(Id::new("terra_passive_clock_badge"))
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0_f32, 12.0_f32))
+        .anchor(anchor, offset)
         .order(Order::Middle)
         .interactable(false)
         .show(ctx, |ui| {
@@ -6926,7 +6943,15 @@ fn draw_satellite_attribution(
     } else {
         "MAP DATA · © OpenStreetMap · OpenFreeMap".to_string()
     };
-    let bottom_y = if passive_mode { -10.0_f32 } else { -58.0_f32 };
+    let bottom_y = if passive_mode {
+        if config.clock_badge_position == crate::config::ClockBadgePosition::BottomRight {
+            -40.0_f32
+        } else {
+            -10.0_f32
+        }
+    } else {
+        -58.0_f32
+    };
     Area::new(Id::new("terra_sat_attribution"))
         .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0_f32, bottom_y))
         .order(Order::Middle)
