@@ -9,6 +9,12 @@ This project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0
 
 ---
 
+## [0.4.0-beta.6] - 2026-12-23
+
+### Added
+
+- **Telemetry** visual style with map-anchored blue land points, a cobalt atmospheric rim, subdued aurora and amber tracking highlights. Select it with **7**, `--theme telemetry`, the HUD or Wallpaper Engine. Existing style IDs are unchanged.
+
 ## [0.4.0-beta.5] - 2026-12-22
 
 ### Changed
