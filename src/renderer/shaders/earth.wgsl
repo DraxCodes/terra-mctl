@@ -1,7 +1,7 @@
 // TERRA-MCTL Earth Surface (WGS-84 Ocean + Triangulated Continents + Tight Atmosphere Shell)
 // Calibrated to GPT 6.3 Astra's Phase 2 spec:
 // - Clean native-DPI MCTL Phosphor palette (zero sine scanline hatch!)
-// - Restrained daylight/night separation across all 6 themes
+// - Restrained daylight/night separation across all 7 themes
 // - Smooth opacity-faded atmosphere during 3D <-> 2D projection morph
 
 struct FrameUniforms {
@@ -10,7 +10,7 @@ struct FrameUniforms {
     camera_right: vec4<f32>,    // xyz = right basis, w = morph (0=3D, 1=2D)
     camera_up: vec4<f32>,       // xyz = up basis, w = time_sec
     sun_dir: vec4<f32>,         // xyz = unit sun direction in ECEF, w = day_night_enabled (0/1)
-    viewport: vec4<f32>,        // xy = width, height, z = theme_id (0..5), w = cable_pulse_speed
+    viewport: vec4<f32>,        // xy = width, height, z = theme_id (0..6), w = cable_pulse_speed
     fx_params: vec4<f32>,       // x = crt_enabled, y = crt_intensity, z = bloom_strength, w = suppress_city_lights
 };
 
@@ -165,6 +165,18 @@ fn vs_surface(in: SurfaceIn) -> SurfaceOut {
     out.lon_lat = in.lon_lat;
     out.surface_kind = in.surface_kind;
     return out;
+}
+
+// Geodetic stippling, anchored to the map rather than the screen. Jitter stays
+// inside each cell so a single distance sample resolves an entire dot.
+fn survey_sample(uv: vec2<f32>, cells: f32, footprint: f32) -> f32 {
+    let grid = uv * cells;
+    let cell = floor(grid);
+    let seed = hash21(cell);
+    let offset = vec2<f32>(seed, hash21(cell.yx + 17.0)) - 0.5;
+    let d = length(fract(grid) - 0.5 - offset * 0.48);
+    let aa = clamp(footprint * cells * 0.52, 0.035, 0.22);
+    return (1.0 - smoothstep(0.135 - aa, 0.135 + aa, d)) * (0.14 + 0.86 * seed * seed);
 }
 
 @fragment
@@ -405,6 +417,22 @@ fn fs_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
         let rim = pow(1.0 - nv, 4.0) * (1.0 - morph);
         let rayleigh_mie_limb = mix(mix(night_sky, day_sky, day), sunset_rgb, clamp(sunset * 0.68 + mie_fwd * 0.25, 0.0, 0.82));
         col += rayleigh_mie_limb * rim * 0.48;
+    } else if (theme == 6) {
+        // Crossfade power-of-two survey grids as the camera zooms. At the
+        // limb and polar caps fade unresolved samples into the blue relief.
+        let footprint = max(max(length(dux), length(duy)), 0.000001);
+        let lod = clamp(log2(0.18 / footprint), 5.0, 16.0);
+        let cells = exp2(floor(lod));
+        let dots = mix(survey_sample(merc_uv, cells, footprint),
+                       survey_sample(merc_uv, cells * 2.0, footprint),
+                       smoothstep(0.0, 1.0, fract(lod)));
+        let resolved = (1.0 - smoothstep(0.006, 0.016, footprint))
+                     * (1.0 - smoothstep(81.0, 85.0, abs(in.lon_lat.y)));
+        let ocean = hex_rgb(3.0, 12.0, 25.0) * (0.65 + 0.65 * bathy_ridge);
+        let land = hex_rgb(9.0, 36.0, 62.0) * (0.55 + topo) * hillshade
+                 + hex_rgb(97.0, 196.0, 255.0) * dots * resolved * (0.40 + h_c);
+        col = select(ocean, land, is_land) * mix(0.58, 1.0, day);
+        col += hex_rgb(48.0, 148.0, 255.0) * pow(1.0 - nv, 5.0) * (1.0 - morph) * 0.76;
     } else {
         // NostromoBlueprint — technical cyan drafting cartography with crisp bathymetry & relief
         let ocean = hex_rgb(7.0, 31.0, 43.0) * mix(0.65, 1.05, day) * (0.90 + 0.18 * bathy_ridge);
@@ -463,7 +491,11 @@ fn fs_surface(in: SurfaceOut) -> @location(0) vec4<f32> {
             var sat_col = sat_rgb * sat_light;
             // Subtle warm golden sunset cast near the terminator
             sat_col += hex_rgb(255.0, 146.0, 78.0) * sunset * 0.035;
-            col = mix(col, sat_col, sat_blend);
+            if (theme == 6) {
+                let luminance = dot(sat_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+                sat_col = hex_rgb(82.0, 171.0, 240.0) * luminance;
+            }
+            col = mix(col, sat_col, sat_blend * select(1.0, 0.38, theme == 6));
         }
     }
 
@@ -498,7 +530,7 @@ struct AtmoOut {
 fn vs_atmosphere(in: SurfaceIn) -> AtmoOut {
     let theme = i32(u.viewport.z + 0.5);
     var shell_scale = 1.010;
-    if (theme == 4) { shell_scale = 1.015; }
+    if (theme == 4 || theme == 6) { shell_scale = 1.015; }
     else if (theme == 3) { shell_scale = 1.006; }
 
     let scaled = in.pos_globe * shell_scale;
@@ -542,6 +574,7 @@ fn fs_atmosphere(in: AtmoOut) -> @location(0) vec4<f32> {
         halo_col = mix(rayleigh, mie_warm, clamp(sunset * 0.65 + mie_fwd * 0.32 * sunset, 0.0, 0.85)) * 0.74;
     }
 
+    if (theme == 6) { halo_col = hex_rgb(52.0, 148.0, 255.0); }
     let alpha = rim * (0.20 + 0.54 * day + 0.20 * sunset * (0.5 + 0.5 * mie_fwd)) * fade;
     return vec4<f32>(halo_col * alpha, alpha);
 }

@@ -92,7 +92,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         else if (theme == 1) { col = hex_rgb(255.0, 178.0, 44.0) * 0.50; alpha = 0.07; }
         else if (theme == 2) { col = hex_rgb(0.0, 255.0, 90.0) * 0.42;   alpha = 0.07; }
         else if (theme == 3) { col = hex_rgb(96.0, 198.0, 255.0) * 0.48; alpha = 0.07; }
-        else if (theme == 4) { col = hex_rgb(120.0, 200.0, 255.0) * 0.42; alpha = 0.06; }
+        else if (theme == 4 || theme == 6) { col = hex_rgb(120.0, 200.0, 255.0) * 0.42; alpha = 0.06; }
         else                 { col = hex_rgb(64.0, 232.0, 232.0) * 0.62; alpha = 0.13; }
     } else if (in.kind == 1u) {
         // Major graticule (Equator / Prime Meridian)
@@ -100,7 +100,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         else if (theme == 1) { col = hex_rgb(255.0, 178.0, 44.0) * 0.68; alpha = 0.18; }
         else if (theme == 2) { col = hex_rgb(0.0, 255.0, 90.0) * 0.62;   alpha = 0.16; }
         else if (theme == 3) { col = hex_rgb(96.0, 198.0, 255.0) * 0.62; alpha = 0.16; }
-        else if (theme == 4) { col = hex_rgb(120.0, 200.0, 255.0) * 0.56; alpha = 0.14; }
+        else if (theme == 4 || theme == 6) { col = hex_rgb(120.0, 200.0, 255.0) * 0.56; alpha = 0.14; }
         else                 { col = hex_rgb(64.0, 232.0, 232.0) * 0.80; alpha = 0.26; }
     } else if (in.kind == 2u) {
         // Country borders (#32C77A @ 24% in MCTL)
@@ -108,15 +108,15 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         else if (theme == 1) { col = hex_rgb(225.0, 152.0, 38.0) * 0.62; alpha = 0.24; }
         else if (theme == 2) { col = hex_rgb(14.0, 210.0, 82.0) * 0.55;  alpha = 0.22; }
         else if (theme == 3) { col = hex_rgb(126.0, 162.0, 198.0) * 0.62; alpha = 0.26; }
-        else if (theme == 4) { col = hex_rgb(170.0, 198.0, 222.0) * 0.52; alpha = 0.18; }
+        else if (theme == 4 || theme == 6) { col = hex_rgb(170.0, 198.0, 222.0) * 0.52; alpha = 0.18; }
         else                 { col = hex_rgb(64.0, 216.0, 224.0) * 0.68; alpha = 0.28; }
     } else if (in.kind == 3u) {
-        // Pixel-perfect coastlines — crisp separation over Doppler radar & cloud veils across all 6 themes
+        // Pixel-perfect coastlines — crisp separation over Doppler radar & cloud veils across all themes
         if (theme == 0)      { col = hex_rgb(64.0, 255.0, 146.0) * 0.84; alpha = 0.78; }
         else if (theme == 1) { col = hex_rgb(255.0, 184.0, 56.0) * 0.84; alpha = 0.78; }
         else if (theme == 2) { col = hex_rgb(16.0, 255.0, 102.0) * 0.82; alpha = 0.78; }
         else if (theme == 3) { col = hex_rgb(112.0, 210.0, 255.0) * 0.84; alpha = 0.80; }
-        else if (theme == 4) { col = hex_rgb(138.0, 212.0, 255.0) * 0.66; alpha = 0.44; }
+        else if (theme == 4 || theme == 6) { col = hex_rgb(138.0, 212.0, 255.0) * 0.66; alpha = 0.44; }
         else                 { col = hex_rgb(76.0, 240.0, 240.0) * 0.86; alpha = 0.82; }
     } else if (in.kind == 4u) {
         // Maritime shipping corridors (clean 4-on / 7-off dashes)
@@ -129,7 +129,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         else if (theme == 1) { col = hex_rgb(245.0, 146.0, 56.0) * 0.45; alpha = 0.22 * dash; }
         else if (theme == 2) { col = hex_rgb(18.0, 210.0, 132.0) * 0.42; alpha = 0.20 * dash; }
         else if (theme == 3) { col = hex_rgb(60.0, 212.0, 196.0) * 0.50; alpha = 0.22 * dash; }
-        else if (theme == 4) { col = hex_rgb(76.0, 224.0, 206.0) * 0.50; alpha = 0.22 * dash; }
+        else if (theme == 4 || theme == 6) { col = hex_rgb(76.0, 224.0, 206.0) * 0.50; alpha = 0.22 * dash; }
         else                 { col = hex_rgb(92.0, 238.0, 208.0) * 0.50; alpha = 0.24 * dash; }
     } else if (in.kind == 5u) {
         // TeleGeography Submarine Cables — capacity-weighted optical throughput (in.seed = 0.12..1.0 normalized Tbps!)
@@ -161,7 +161,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         } else if (theme == 3) {
             base_c = hex_rgb(73.0, 202.0, 255.0);
             head_c = hex_rgb(225.0, 248.0, 255.0);
-        } else if (theme == 4) {
+        } else if (theme == 4 || theme == 6) {
             base_c = hex_rgb(57.0, 206.0, 255.0);
             head_c = hex_rgb(230.0, 250.0, 255.0);
         } else if (theme == 5) {
@@ -183,6 +183,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         let pulse = 0.90 + 0.10 * sin(in.phase * 24.0 - time * 2.5);
         col = hex_rgb(255.0, 241.0, 166.0) * 1.08 * pulse;
         if (theme == 5) { col = hex_rgb(255.0, 136.0, 186.0) * 1.15 * pulse; }
+        if (theme == 6) { col = hex_rgb(255.0, 183.0, 63.0) * pulse; }
         alpha = 0.90;
     } else if (in.kind == 8u) {
         // Horizon visibility footprint ring
@@ -215,7 +216,7 @@ fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
         else if (theme == 1) { col = hex_rgb(255.0, 214.0, 118.0) * 0.78; alpha = 0.44 * cadence; }
         else if (theme == 2) { col = hex_rgb(108.0, 255.0, 168.0) * 0.68; alpha = 0.40 * cadence; }
         else if (theme == 3) { col = hex_rgb(255.0, 186.0, 92.0) * 0.76; alpha = 0.46 * cadence; }
-        else if (theme == 4) { col = hex_rgb(255.0, 196.0, 108.0) * 0.72; alpha = 0.42 * cadence; }
+        else if (theme == 4 || theme == 6) { col = hex_rgb(255.0, 196.0, 108.0) * 0.72; alpha = 0.42 * cadence; }
         else                 { col = hex_rgb(255.0, 188.0, 104.0) * 0.78; alpha = 0.48 * cadence; }
     } else if (in.kind == 12u) {
         // NOAA NWS Severe / Tornado Warning Polygon Perimeter (#FF49B2)

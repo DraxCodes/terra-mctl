@@ -162,7 +162,7 @@ fn fs_aurora(in: AuroraOut) -> @location(0) vec4<f32> {
     let curtain_view = mix(0.75 + 0.95 * pow(1.0 - nv, 1.6), 1.0, morph);
 
     let flat_weight = select(layer_weight, 0.42, morph > 0.7);
-    let strength = activity * darkness * curtain * curtain_view * flat_weight * 1.15;
+    let strength = activity * darkness * curtain * curtain_view * flat_weight * select(1.15, 0.13, u.viewport.z == 6.0);
 
     return vec4<f32>(emit_col * strength, clamp(strength, 0.0, 0.85));
 }

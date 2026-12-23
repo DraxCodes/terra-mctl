@@ -1,6 +1,6 @@
 {
   "title": "TERRA-MCTL Planetary Telemetry",
-  "description": "1:1 WGS-84 real-time planetary telemetry & multi-style globe visualization engine (MCTL / Matrix / Crisp Modern / Ultra Orbital / Nostromo Blueprint).",
+  "description": "1:1 WGS-84 real-time planetary telemetry & multi-style globe visualization engine (MCTL / Matrix / Crisp Modern / Ultra Orbital / Nostromo Blueprint / Telemetry).",
   "file": "index.html",
   "preview": "preview.jpg",
   "type": "web",
@@ -31,7 +31,8 @@
           { "label": "Matrix Construct", "value": "matrix" },
           { "label": "Crisp Modern", "value": "crisp-modern" },
           { "label": "Ultra Orbital", "value": "ultra-orbital" },
-          { "label": "Nostromo Blueprint", "value": "nostromo-blueprint" }
+          { "label": "Nostromo Blueprint", "value": "nostromo-blueprint" },
+          { "label": "Telemetry", "value": "telemetry" }
         ]
       },
       "projection": {

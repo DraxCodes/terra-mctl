@@ -1081,6 +1081,7 @@ impl TerraApp {
             KeyCode::Digit4 => self.set_theme(StyleTheme::CrispModern),
             KeyCode::Digit5 => self.set_theme(StyleTheme::UltraOrbital),
             KeyCode::Digit6 => self.set_theme(StyleTheme::NostromoBlueprint),
+            KeyCode::Digit7 => self.set_theme(StyleTheme::Telemetry),
             KeyCode::Tab | KeyCode::KeyP => {
                 self.camera.exit_flight_view();
                 self.config.projection = match self.config.projection {

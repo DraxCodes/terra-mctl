@@ -78,7 +78,7 @@ Inspired by Liam Droog's [`mctl`](https://github.com/LiamDroog/mctl) mission-con
 ## Key Capabilities in `v0.2.0-beta.3`
 
 - **Hardware-Probed Quality Engine (`[GFX]`):** Auto-selects `DesktopUltra` / `DesktopHigh` / `WebStandard` / `WallpaperEco` from real VRAM & runtime host, with live MSAA, bloom, 3D buildings, and preset overrides.
-- **Map & Zoom Legibility Overhaul:** Linear HDR road palettes with dark casings across all 6 visual styles (zero blinding white road blowout when zoomed in), unified single-list haloed label engine (`CITY · TEMP` merges, altitude density budgets, repeat spacing, cross-layer city dedup), 5-level satellite mipmaps + 8× anisotropy, bathymetry/hillshade/sun glint, and numeric-height 3D extruded buildings (`0°–55°` orbital tilt).
+- **Map & Zoom Legibility Overhaul:** Linear HDR road palettes with dark casings across all visual styles (zero blinding white road blowout when zoomed in), unified single-list haloed label engine (`CITY · TEMP` merges, altitude density budgets, repeat spacing, cross-layer city dedup), 5-level satellite mipmaps + 8× anisotropy, bathymetry/hillshade/sun glint, and numeric-height 3D extruded buildings (`0°–55°` orbital tilt).
 - **Live Nadir `"VIEW BELOW"` Optical Sensor (All Targets · Alongside 3D Wireframe):** Persisted **`[VIEW | 3D MODEL | BOTH]`** inspector toggle plus a full-width **`VIEW BELOW`** Dossier tab streaming 60 FPS sub-meter aerial orthophotos (**8 open 8–30 cm national providers**: swisstopo CH, PDOK NL, IGN FR, basemap.at AT, PNOA ES, GUGiK PL, GSI JP, USGS US cached on `antax` NVMe; client-direct **Esri World Imagery / Clarity 0.3 m** globally; plus **NASA GIBS VIIRS NRT** daily clouds & automatic **Black Marble** night lights for orbital passes) with optical zoom (`0.5×–16×`), North-Up / Track-Up heading chevron, and nadir crosshair.
 - **Curated Real-World 3D Wireframes & Tabbed Engineering Dossiers:** Metre-scale closed-surface blueprints with hidden-line occlusion, silhouette edges, and interactive **`[WIRE | X-RAY | SKINNED]`** modes across flagship nuclear & power sites (**Sizewell B**, **Hinkley Point C**, **Heysham 1 & 2**, **Torness**, **Gravelines**, **Flamanville**, **Chooz B**, **Byron**, **Bruce**, **Zaporizhzhia**, **Palo Verde**, **Kashiwazaki-Kariwa**, **Barakah**), arch/gravity dams, CSP/PV solar, offshore wind + HVDC, carrier hotels vs. hyperscale datacenters, AIS-scaled ships, JWST, and ocean gliders — paired with per-family engineering process schematics and worldwide free grid telemetry (**UK Elexon BMRS**, **Canada IESO**, **EU Energy-Charts `/public_power`**, **UK Carbon Intensity**, **US NRC**).
 - **32 Upgraded Airframes + GGX PBR Exterior + 3D Cockpit:** All 32 aircraft wireframes upgraded first, then re-skinned to 3,200–7,000 triangles each with UVs, vertex AO, Cook-Torrance GGX PBR shading, 63 calibrated global airline liveries, procedural single/double-deck/747-hump cabin windows, and HDR aviation lights. Includes 4 dedicated `0.04 m` near-plane 3D cockpit families (`Airliner`, `BizjetGa`, `Fighter`, `Helicopter`), damped Chase Camera presets (`REAR 3/4 | CLOSE | WING | TOP`), true-FOV pitch ladder + Flight Path Marker, Mode-S EHS telemetry (IAS/TAS/Mach/FL Wind/Headwind/OAT/QNH/Autopilot), `adsb.lol/routeset`, and Planespotters attribution.
@@ -130,6 +130,7 @@ cargo run --release
 
 # Start directly in another visual style, preset, tilted city view, or relay
 cargo run --release -- --theme ultra-orbital --map-style hybrid
+cargo run --release -- --theme telemetry --preset orbital --map-style vector
 cargo run --release -- --theme mctl-green --preset news
 cargo run --release -- --theme crisp-modern --lat 40.7128 --lon -74.006 --altitude-km 3.5 --tilt 40
 
@@ -138,6 +139,18 @@ cargo run --release -- --wallpaper --theme mctl-green
 
 # Render a 1920x1080 headless PNG snapshot after waiting for live feeds
 cargo run --release -- --theme mctl-green --preset news --render-hud --wait-live-secs 8 --screenshot previews/live.png
+```
+
+#### Telemetry
+
+![Telemetry globe with blue survey points and amber tracking markers](previews/telemetry.png)
+
+Press **7** or select **Telemetry** in the visual style picker. The renderer draws an ice-blue point pattern over the existing land mesh. Points follow the map as you pan, rotate and zoom. The pattern is procedural and does not represent measured LiDAR elevations. Amber marks the priority orbit and selected targets. Satellite and hybrid views blend blue-tinted imagery into the surface.
+
+For a quiet live wallpaper on Wayland, use the orbital preset with the clock hidden. Add `--monitor DP-1` to target a specific output.
+
+```bash
+terra-mctl --wallpaper --theme telemetry --map-style vector --preset orbital --clock-position hidden --lat 49 --lon 5 --altitude-km 17000
 ```
 
 ### Option 3 — Browser &amp; Wallpaper Engine (WebAssembly)
@@ -164,7 +177,7 @@ cargo run --release --bin terra-relay
 | `Q` / `E` or `PageDown` / `PageUp` | Tilt 3D orbital camera (`0°–55°`) for 3D building &amp; horizon inspection (`R` resets tilt / look) |
 | `Left Click` | Pick &amp; inspect any Satellite, Aircraft, Ship, Nuclear/Power Site, Datacenter, Cable, Buoy, Quake, News Pin, Weather Station, or EW Hex |
 | `C` | Cycle **Orbital → 3D Cockpit View → PBR Chase Cam 3D → Orbital** on selected aircraft |
-| `1` – `6` | Switch visual style (**MCTL Phosphor**, **MCTL Amber**, **Matrix**, **Crisp Modern**, **Ultra Orbital**, **Nostromo**) |
+| `1` – `7` | Switch visual style (**MCTL Phosphor**, **MCTL Amber**, **Matrix**, **Crisp Modern**, **Ultra Orbital**, **Nostromo**, **Telemetry**) |
 | `Tab` / `P` | Smoothly morph between **3D 1:1 WGS-84 Globe** and **2D MCTL Projection** |
 | `Home` | Reset camera to default view |
 | `I` | Lock / unlock live camera tracking onto **ISS (ZARYA)** |

@@ -380,7 +380,7 @@ impl CockpitRenderer {
         };
         let accent_lin = [srgb_lin(ar), srgb_lin(ag), srgb_lin(ab)];
         let glow_intensity = match theme {
-            StyleTheme::CrispModern | StyleTheme::UltraOrbital => 0.88,
+            StyleTheme::CrispModern | StyleTheme::UltraOrbital | StyleTheme::Telemetry => 0.88,
             StyleTheme::NostromoBlueprint => 0.94,
             _ => 1.05,
         };

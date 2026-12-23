@@ -1,6 +1,6 @@
 //! TERRA-MCTL Phase 2 Mission Control HUD (GPT 6.3 Astra UX Specification).
 //!
-//! Renders dynamic 6-theme palettes, HiDPI-aware projected 3D/2D screen-space callouts,
+//! Renders dynamic theme palettes, HiDPI-aware projected 3D/2D screen-space callouts,
 //! a razor-sharp top telemetry header bar, a 252pt collapsible categorized layer browser
 //! with quick presets and live feed provenance, an auto-hiding 280pt contextual target
 //! inspector for all 12 telemetry entity types, a 26pt live alert ticker, and an authentic
@@ -199,13 +199,17 @@ impl HudPalette {
                 net_col: Color32::from_rgb(122, 186, 255),
                 dsn_col: Color32::from_rgb(184, 168, 255),
             },
-            StyleTheme::UltraOrbital => Self {
+            StyleTheme::UltraOrbital | StyleTheme::Telemetry => Self {
                 bg: bg_col,
                 bg_deep,
                 bg_hover,
                 bg_active,
                 accent,
-                accent_bright: Color32::from_rgb(190, 232, 255),
+                accent_bright: if theme == StyleTheme::Telemetry {
+                    Color32::from_rgb(255, 187, 76)
+                } else {
+                    Color32::from_rgb(190, 232, 255)
+                },
                 border: Color32::from_rgba_unmultiplied(ar, ag, ab, 120),
                 border_dim: Color32::from_rgba_unmultiplied(140, 178, 214, 46),
                 text: Color32::from_rgb(238, 244, 252),
@@ -407,7 +411,7 @@ pub(crate) fn panel_frame_margin(theme: StyleTheme, pal: &HudPalette, margin: Ma
                 color: Color32::from_black_alpha(115),
             })
             .inner_margin(margin),
-        StyleTheme::UltraOrbital => Frame::new()
+        StyleTheme::UltraOrbital | StyleTheme::Telemetry => Frame::new()
             .fill(Color32::from_rgba_unmultiplied(9, 14, 24, 206))
             .stroke(Stroke::new(
                 1.0_f32,
@@ -456,7 +460,7 @@ pub(crate) fn paint_panel_chrome(
             }
             draw_corner_brackets(painter, rect, 6.0_f32, Stroke::new(1.5_f32, pal.accent));
         }
-        StyleTheme::CrispModern | StyleTheme::UltraOrbital => {
+        StyleTheme::CrispModern | StyleTheme::UltraOrbital | StyleTheme::Telemetry => {
             // Refined top glass specular highlight line (no militaristic corner brackets)
             if rect.width() > 20.0_f32 {
                 let spec = Color32::from_rgba_unmultiplied(210, 235, 255, 42);
@@ -790,7 +794,7 @@ pub fn draw_hud(
 
 fn apply_hud_visuals(ctx: &Context, theme: StyleTheme, pal: &HudPalette) {
     let radius = match theme {
-        StyleTheme::CrispModern | StyleTheme::UltraOrbital => CornerRadius::same(4),
+        StyleTheme::CrispModern | StyleTheme::UltraOrbital | StyleTheme::Telemetry => CornerRadius::same(4),
         StyleTheme::NostromoBlueprint => CornerRadius::ZERO,
         StyleTheme::MctlGreen | StyleTheme::MctlAmber | StyleTheme::Matrix => CornerRadius::same(1),
     };
@@ -1154,7 +1158,7 @@ fn draw_top_bar(
                     .min_size(Vec2::new(0.0_f32, 18.0_f32));
                     if ui
                         .add(theme_pill)
-                        .on_hover_text("Click to cycle visual style [1-6]")
+                        .on_hover_text("Click to cycle visual style [1-7]")
                         .clicked()
                     {
                         let next_idx = (config.theme as usize + 1) % StyleTheme::ALL.len();
@@ -2912,19 +2916,20 @@ fn draw_left_layer_browser(
                                     ui.end_row();
                                 });
 
-                            // 2x3 Theme Switcher [1-6]
+                            // Theme Switcher [1-7]
                             ui.label(
-                                RichText::new("VISUAL STYLE [1-6]")
+                                RichText::new("VISUAL STYLE [1-7]")
                                     .font(FontId::monospace(9.0_f32))
                                     .color(pal.text_dim),
                             );
-                            let style_short: [(StyleTheme, &str); 6] = [
+                            let style_short: [(StyleTheme, &str); 7] = [
                                 (StyleTheme::MctlGreen, "1 PHOSPHOR"),
                                 (StyleTheme::MctlAmber, "2 AMBER"),
                                 (StyleTheme::Matrix, "3 MATRIX"),
                                 (StyleTheme::CrispModern, "4 MODERN"),
                                 (StyleTheme::UltraOrbital, "5 ORBITAL"),
                                 (StyleTheme::NostromoBlueprint, "6 NOSTROMO"),
+                                (StyleTheme::Telemetry, "7 TELEMETRY"),
                             ];
                             Grid::new("terra_style_grid_p2")
                                 .num_columns(2)
@@ -5916,7 +5921,7 @@ fn draw_bottom_fkey_bar(
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                 ui.spacing_mut().item_spacing.y = 3.0_f32;
 
-                if fkey_pill(ui, "[1-6]", "STYLE", true, pal) {
+                if fkey_pill(ui, "[1-7]", "STYLE", true, pal) {
                     let next_idx = (config.theme as usize + 1) % StyleTheme::ALL.len();
                     let next = StyleTheme::from_index(next_idx);
                     config.theme = next;

@@ -10,7 +10,7 @@ use terra_mctl::quality::QualityPreset;
 #[derive(Parser, Debug)]
 #[command(name = "terra-mctl", version, about)]
 struct Cli {
-    /// Visual style theme: mctl-green, mctl-amber, matrix, crisp-modern, ultra-orbital, nostromo
+    /// Visual style theme: mctl-green, mctl-amber, matrix, crisp-modern, ultra-orbital, nostromo, telemetry
     #[arg(short, long)]
     theme: Option<String>,
 

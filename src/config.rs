@@ -27,16 +27,19 @@ pub enum StyleTheme {
     UltraOrbital = 4,
     /// Nostromo / sci-fi technical telemetry blueprint
     NostromoBlueprint = 5,
+    /// Geodetic point cloud with amber tracking cues.
+    Telemetry = 6,
 }
 
 impl StyleTheme {
-    pub const ALL: [StyleTheme; 6] = [
+    pub const ALL: [StyleTheme; 7] = [
         StyleTheme::MctlGreen,
         StyleTheme::MctlAmber,
         StyleTheme::Matrix,
         StyleTheme::CrispModern,
         StyleTheme::UltraOrbital,
         StyleTheme::NostromoBlueprint,
+        StyleTheme::Telemetry,
     ];
 
     pub fn from_index(idx: usize) -> Self {
@@ -51,6 +54,7 @@ impl StyleTheme {
             "3" | "modern" | "crisp" | "crisp-modern" => Some(Self::CrispModern),
             "4" | "orbital" | "ultra" | "ultra-orbital" | "realistic" => Some(Self::UltraOrbital),
             "5" | "nostromo" | "blueprint" | "nostromo-blueprint" => Some(Self::NostromoBlueprint),
+            "6" | "telemetry" => Some(Self::Telemetry),
             _ => None,
         }
     }
@@ -63,6 +67,7 @@ impl StyleTheme {
             Self::CrispModern => "CRISP MODERN",
             Self::UltraOrbital => "ULTRA ORBITAL",
             Self::NostromoBlueprint => "NOSTROMO BLUEPRINT",
+            Self::Telemetry => "TELEMETRY",
         }
     }
 
@@ -79,6 +84,7 @@ impl StyleTheme {
             Self::CrispModern => [96, 198, 255],
             Self::UltraOrbital => [120, 200, 255],
             Self::NostromoBlueprint => [64, 232, 232],
+            Self::Telemetry => [114, 199, 255],
         }
     }
 
@@ -90,6 +96,7 @@ impl StyleTheme {
             Self::CrispModern => [11, 15, 22, 224],
             Self::UltraOrbital => [8, 12, 20, 214],
             Self::NostromoBlueprint => [5, 16, 24, 222],
+            Self::Telemetry => [6, 13, 24, 235],
         }
     }
 }
@@ -1564,6 +1571,20 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_preserves_style_indices_and_round_trips() {
+        for (idx, theme) in StyleTheme::ALL.into_iter().enumerate() {
+            assert_eq!(theme as usize, idx);
+            assert_eq!(StyleTheme::from_name(&idx.to_string()), Some(theme));
+        }
+        let theme = StyleTheme::Telemetry;
+        assert_eq!(StyleTheme::from_index(6), theme);
+        assert_eq!(StyleTheme::from_name(" Telemetry "), Some(theme));
+        assert_eq!(StyleTheme::from_index(7), StyleTheme::MctlGreen);
+        assert_eq!(serde_json::to_string(&theme).unwrap(), r#""telemetry""#);
+        assert_eq!(serde_json::from_str::<StyleTheme>(r#""telemetry""#).unwrap(), theme);
+    }
 
     #[test]
     fn all_presets_apply_cleanly_and_parse_from_names() {

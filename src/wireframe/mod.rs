@@ -999,7 +999,7 @@ pub fn draw_wireframe_viewport(
 
     // Theme-adaptive phosphor bloom & crisp stroke weights
     let (glow_alpha, stroke_mul) = match theme {
-        StyleTheme::CrispModern => (0u8, 1.04_f32),
+        StyleTheme::CrispModern | StyleTheme::Telemetry => (0u8, 1.04_f32),
         StyleTheme::NostromoBlueprint => (14u8, 1.14_f32),
         StyleTheme::Matrix => (44u8, 1.06_f32),
         StyleTheme::UltraOrbital => (34u8, 1.04_f32),

@@ -319,6 +319,7 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         outline_mask = smoothstep(0.16, 0.045, d_all);
         fill_col = hex_rgb(255.0, 241.0, 166.0) * 1.45 * pulse;
         if (theme == 5) { fill_col = hex_rgb(255.0, 136.0, 186.0) * 1.48 * pulse; }
+        if (theme == 6) { fill_col = hex_rgb(255.0, 183.0, 63.0) * 1.45 * pulse; }
     }
     case 4u: {
         // Cable Landing Station: hollow circle
@@ -326,7 +327,7 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.10, -0.06, d_ring) * 0.55;
         outline_mask = smoothstep(0.24, 0.10, d_ring) * 0.40;
         fill_col = hex_rgb(37.0, 218.0, 177.0) * 0.55;
-        if (theme == 3 || theme == 4) { fill_col = hex_rgb(73.0, 202.0, 255.0) * 0.58; }
+        if (theme == 3 || theme == 4 || theme == 6) { fill_col = hex_rgb(73.0, 202.0, 255.0) * 0.58; }
     }
     case 5u: {
         // Tier-1 IXP Hub: diamond + center dot
@@ -336,7 +337,7 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.07, -0.03, d_ixp);
         outline_mask = smoothstep(0.20, 0.07, d_ixp);
         fill_col = hex_rgb(56.0, 255.0, 210.0) * 0.85;
-        if (theme == 3 || theme == 4) { fill_col = hex_rgb(96.0, 210.0, 255.0) * 0.85; }
+        if (theme == 3 || theme == 4 || theme == 6) { fill_col = hex_rgb(96.0, 210.0, 255.0) * 0.85; }
     }
     case 6u: {
         // Selected target tactical corner brackets
@@ -347,6 +348,7 @@ fn fs_entity(in: EntityOut) -> @location(0) vec4<f32> {
         fill_mask = smoothstep(0.09, 0.025, abs(outer - 0.84)) * corner_mask;
         outline_mask = smoothstep(0.18, 0.08, abs(outer - 0.84)) * corner_mask;
         fill_col = hex_rgb(255.0, 245.0, 185.0) * 1.25;
+        if (theme == 6) { fill_col = hex_rgb(255.0, 183.0, 63.0); }
     }
     case 7u: {
         // NDBC Ocean Weather Buoy: hollow circle + vertical antenna mast (#70D9FF)

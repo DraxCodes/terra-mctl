@@ -170,7 +170,7 @@ pub fn map_screen_click_to_scene(
     config: &AppConfig,
 ) -> glam::Vec2 {
     let theme = config.theme as u32;
-    let crt_on = config.layers.crt_fx && theme != 3 && theme != 4 && theme != 5;
+    let crt_on = config.layers.crt_fx && theme < 3;
     if !crt_on {
         return glam::Vec2::new(px, py);
     }
@@ -1803,8 +1803,8 @@ impl PlanetRenderer {
                 runway_col: [0.180, 0.340, 0.420, 0.94],
                 outline_col: [0.055, 0.105, 0.175, 0.34 * outline_zoom_fade],
             },
-            crate::config::StyleTheme::UltraOrbital => VectorMapUniforms {
-                params: [vec_opacity, 4.0, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
+            crate::config::StyleTheme::UltraOrbital | crate::config::StyleTheme::Telemetry => VectorMapUniforms {
+                params: [vec_opacity, config.theme as u32 as f32, px_scale, if telemetry.vector_scene.valid { 1.0 } else { 0.0 }],
                 building_params,
                 water_col: [0.010, 0.026, 0.058, 0.95],
                 park_col: [0.018, 0.048, 0.044, 0.48],
@@ -3990,7 +3990,8 @@ impl PlanetRenderer {
             // In Satellite / Hybrid mode once ALL 16 global z=2 tiles are resident, the seamless continuous WGS-84
             // sphere carries photorealistic coastlines/terrain at exact runway datum with zero 110m land steps!
             let skip_land_for_sat =
-                config.map_style.uses_satellite() && self.sat_atlas.global_z2_complete;
+                config.map_style.uses_satellite() && self.sat_atlas.global_z2_complete
+                    && config.theme != crate::config::StyleTheme::Telemetry;
             if config.layers.continents && self.land_index_count > 0 && !skip_land_for_sat {
                 rpass.set_vertex_buffer(0, self.land_vb.slice(..));
                 rpass.set_index_buffer(self.land_ib.slice(..), wgpu::IndexFormat::Uint32);

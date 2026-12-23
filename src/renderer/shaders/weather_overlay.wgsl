@@ -288,7 +288,7 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
         if (theme == 1) { c_tint = hex_rgb(196.0, 146.0, 88.0) * 0.58; } // MCTL Amber
         else if (theme == 2) { c_tint = hex_rgb(68.0, 192.0, 122.0) * 0.56; } // Matrix
         else if (theme == 3) { c_tint = hex_rgb(162.0, 188.0, 222.0) * 0.56; } // Crisp Modern
-        else if (theme == 4) { c_tint = hex_rgb(188.0, 208.0, 232.0) * 0.66; } // Ultra Orbital
+        else if (theme == 4 || theme == 6) { c_tint = hex_rgb(188.0, 208.0, 232.0) * 0.66; } // Ultra Orbital
         else if (theme == 5) { c_tint = hex_rgb(104.0, 182.0, 208.0) * 0.58; } // Nostromo
 
         let shade = 0.72 + 0.44 * mix(n2, sat.g, step(0.05, sat_cloud) * 0.65);

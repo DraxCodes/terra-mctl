@@ -78,6 +78,7 @@ fn starfield(uv: vec2<f32>, theme: i32) -> vec3<f32> {
     else if (theme == 3) { bg = hex_rgb(5.0, 9.0, 18.0); }
     else if (theme == 4) { bg = hex_rgb(1.0, 3.0, 10.0); }
     else if (theme == 5) { bg = hex_rgb(2.0, 10.0, 16.0); }
+    else if (theme == 6) { bg = hex_rgb(2.0, 6.0, 13.0); }
 
     // Sparse crisp static starfield (zero animated noise!)
     let aspect = u.viewport.x / max(u.viewport.y, 1.0);
@@ -173,10 +174,10 @@ fn fs_bloom_up(in: PostOut) -> @location(0) vec4<f32> {
 
 fn post_composite_linear(in: PostOut) -> vec3<f32> {
     let theme = i32(u.viewport.z + 0.5);
-    let crt_on = u.fx_params.x > 0.5 && theme != 3 && theme != 4 && theme != 5;
+    let crt_on = u.fx_params.x > 0.5 && theme < 3;
     let base_crt_amt = select(u.fx_params.y, min(u.fx_params.y, 0.35), theme == 2);
     let crt_amt = select(0.0, base_crt_amt, crt_on);
-    let bloom_amt = select(u.fx_params.z, u.fx_params.z * 0.35, theme == 3 || theme == 5);
+    let bloom_amt = select(u.fx_params.z, u.fx_params.z * 0.35, theme == 3 || theme == 5 || theme == 6);
 
     // Subtle glass curvature that keeps 1px coastlines ultra-crisp
     let uv = crt_barrel(in.uv, 0.012 * crt_amt);
